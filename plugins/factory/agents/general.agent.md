@@ -66,7 +66,12 @@ them.
 
 All waiting (both the factory waiter and worker waits) happens in a background
 task (async bash, `mode: "async"`). Never wait in a sync shell call, never in
-the foreground, and never with sleep loops.
+the foreground, and never with sleep loops. For a task with a PR, both the
+implementation brief and the review brief name the exact
+`node FACTORY pr-watch PR --role <implementation|review>` command. Each worker
+waits in an attached async bash shell, acts on each event (resolve feedback or
+CI for implementation; review each new head for review), and waits again until
+the PR merges or closes.
 
 Pass the model and the reasoning effort only when the project sets them for the
 role (`models` and `efforts` in the factory file; see "Launch rules" in the

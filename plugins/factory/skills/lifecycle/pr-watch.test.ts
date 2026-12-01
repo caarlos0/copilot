@@ -19,6 +19,7 @@ const args = process.argv.slice(2);
 // \`gh event listen\` is unavailable unless FAKE_GH_LISTEN=event. Then it attaches,
 // waits for the first graphql read, emits one event and stays attached until killed.
 if (args[0] === "event") {
+  fs.appendFileSync(path.join(dir, "event.log"), args.join(" ") + "\\n");
   if (process.env.FAKE_GH_LISTEN !== "event") {
     process.stderr.write("gh: event streams are not enabled for this account");
     process.exit(1);
@@ -120,7 +121,8 @@ async function fixture(t: TestContext, responses: unknown[], extraEnv: Record<st
     return { ...out, json: out.stdout ? JSON.parse(out.stdout) : null };
   };
   const calls = async () => (await readFile(join(directory, "calls.log"), "utf8")).trim().split("\n");
-  return { watch, calls };
+  const eventCalls = async () => (await readFile(join(directory, "event.log"), "utf8")).trim().split("\n");
+  return { watch, calls, eventCalls };
 }
 
 test("one graphql call per tick, noise does not wake, merge reports the commit", async (t) => {
@@ -321,4 +323,79 @@ test("when gh event listen is unavailable it polls once and says so", async (t) 
   assert.equal(out.json.event, "merged");
   assert.equal(out.stderr.match(/gh event listen is unavailable, polling: gh: event streams are not enabled/g)!.length, 1);
   assert.deepEqual((await calls()).map((call) => call.split(" ")[0]), ["pr", "api", "api", "api"]);
+});
+
+test("--role review ignores CI, reviews, conflicts, draft, and base changes, and reports head or terminal state", async (t) => {
+  const { watch } = await fixture(t, [
+    pr({ contexts: [required("build", "FAILURE")] }),
+    pr({
+      contexts: [required("build", "SUCCESS")],
+      reviews: { nodes: [{ id: "r1", state: "CHANGES_REQUESTED" }] },
+      reviewThreads: { nodes: [{ isResolved: false }] },
+      mergeable: "CONFLICTING",
+      isDraft: true,
+      baseRefOid: "b2",
+    }),
+    pr({ headRefOid: "h2" }),
+  ]);
+  const out = watch("7", "--role", "review");
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.json.event, "head");
+  assert.equal(out.json.previous_head, "h1");
+  assert.equal(out.json.head, "h2");
+
+  const merged = await fixture(t, [pr({ contexts: [required("build", "FAILURE")] }), pr({ state: "MERGED", merged: true, mergeCommit: { oid: "m2" } })]);
+  const mergedOut = merged.watch("7", "--role", "review");
+  assert.equal(mergedOut.status, 0, mergedOut.stderr);
+  assert.equal(mergedOut.json.event, "merged");
+  assert.equal(mergedOut.json.merge_commit, "m2");
+
+  const closed = await fixture(t, [pr(), pr({ state: "CLOSED" })]);
+  const closedOut = closed.watch("7", "--role", "review");
+  assert.equal(closedOut.status, 0, closedOut.stderr);
+  assert.equal(closedOut.json.event, "closed");
+});
+
+test("--role review subscribes only to head and state events, falls back to polling, and handles rate limits", async (t) => {
+  const live = await fixture(t, [pr(), pr({ headRefOid: "h2" })], { FAKE_GH_LISTEN: "event" });
+  const liveOut = live.watch("7", "--role", "review", "--interval", "3600");
+  assert.equal(liveOut.status, 0, liveOut.stderr);
+  assert.equal(liveOut.json.event, "head");
+  assert.deepEqual(await live.eventCalls(), [
+    "event listen --follow --resource https://github.com/o/r/pull/7 --event com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1",
+  ]);
+
+  const fallback = await fixture(t, [pr(), pr({ headRefOid: "h2" })]);
+  const fallbackOut = fallback.watch("7", "--role", "review");
+  assert.equal(fallbackOut.status, 0, fallbackOut.stderr);
+  assert.equal(fallbackOut.json.event, "head");
+  assert.match(fallbackOut.stderr, /gh event listen is unavailable, polling/);
+
+  const limited = await fixture(t, [pr(), { exit: 1, stderr: "gh: API rate limit already exceeded for user ID 1. (HTTP 403)" }]);
+  const limitedOut = limited.watch("7", "--role", "review");
+  assert.equal(limitedOut.status, 3);
+  assert.equal(limitedOut.json.event, "rate_limited");
+});
+
+test("--role implementation subscribes to all PR events, reports feedback and CI, and keeps waiting through noise", async (t) => {
+  const optionalFail = { __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "FAILURE", isRequired: false };
+  const { watch, eventCalls } = await fixture(t, [
+    pr({ contexts: [required("test", "", "IN_PROGRESS")] }),
+    pr({ contexts: [required("test", "", "IN_PROGRESS"), optionalFail] }),
+    pr({ reviews: { nodes: [{ id: "r1", state: "CHANGES_REQUESTED" }] }, contexts: [required("test", "", "IN_PROGRESS"), optionalFail] }),
+  ], { FAKE_GH_LISTEN: "event" });
+  const out = watch("7", "--role", "implementation", "--interval", "3600");
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.json.event, "review");
+  assert.deepEqual(await eventCalls(), [
+    "event listen --follow --resource https://github.com/o/r/pull/7 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.merge_conflict.v1,com.github.pull_request.check_suite.status.changed.v1",
+  ]);
+});
+
+test("--role rejects unknown values and cannot be combined with --merge", () => {
+  const env = { ...process.env, PATH: "/nonexistent" };
+  const run = (...args: string[]) => spawnSync(process.execPath, [script, "pr-watch", ...args], { encoding: "utf8", env });
+  assert.equal(run("7", "--role", "bogus").status, 2);
+  assert.equal(run("7", "--role", "review", "--merge").status, 2);
+  assert.equal(run("7", "--merge", "--role", "implementation").status, 2);
 });

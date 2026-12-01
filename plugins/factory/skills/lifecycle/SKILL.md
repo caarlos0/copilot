@@ -1049,9 +1049,22 @@ node factory.mjs broker emit /abs/state/owner.repo-factory.json pr.merged --task
 ```
 
 The `pr.merged` command goes in the brief of every implementation worker on a
-task with a PR. Put the absolute path of `factory.mjs` (beside this skill) in the brief.
-An implementation brief also has the absolute path of `factory.mjs` (beside
-this skill), written as `FACTORY` in the watcher rules. `worker.result`
+task with a PR. Put the absolute path of `factory.mjs` (beside this skill),
+written as `FACTORY`, in both the implementation brief and the review brief of
+a task with a PR. Name the exact watcher command for the role:
+
+- Implementation brief (task with a PR): `node FACTORY pr-watch PR --role implementation`.
+  Start it in a background task (attached async bash, `mode: "async"`), never
+  sync and never with a sleep loop. On each feedback, CI, conflict, or head
+  event, resolve the cause (fix, push, reply), emit `worker.result`, then start
+  the watcher again. Stop when the PR merges or closes.
+- Review brief (task with a PR): `node FACTORY pr-watch PR --role review`.
+  Start it in a background task (attached async bash, `mode: "async"`), never
+  sync and never with a sleep loop. On each new `head` event, review the new
+  head, save the result, emit `worker.result`, then start the watcher again.
+  Stop when the PR merges or closes.
+
+`worker.result`
 needs `data.role`, `data.outcome` (`working`, `waiting`, `complete`, or `blocked`), and
 `data.result`. `data.result` is the result file name in the state directory. `emit` refuses
 the event (exit 1, nothing appended) unless that file parses and its `task`, `role` and
@@ -1257,8 +1270,8 @@ It writes `blocked` only for a user decision or an outside action.
 
 Watch the PR with `factory.mjs pr-watch` (the absolute path of `factory.mjs` is in your brief).
 Always start it in a background task (attached async bash, `mode: "async"`):
-`node FACTORY pr-watch PR`. Never wait in a sync shell call, never in the
-foreground, and never with sleep loops.
+`node FACTORY pr-watch PR --role implementation`. Never wait in a sync shell
+call, never in the foreground, and never with sleep loops.
 It makes one GraphQL call per tick and covers PR changes and required checks
 (fail-fast). It prints one JSON line on the first event and then exits. The
 event is one of: `merged`,
@@ -1268,12 +1281,15 @@ event is one of: `merged`,
 next tick retries a transient gh failure (502, 503, 504, connection reset,
 timeout, EOF). Only the 5th failure in a row prints `error`. On github.com the
 watcher wakes on `gh event listen` (preview) instead of the interval. It polls
-if that fails. `passed` means that every reported required check succeeded.
+if that fails, and keeps waiting through events that need no action. `passed`
+means that every reported required check succeeded.
 Confirm with `gh pr checks --required` once before you land. While a merge is
-pending, `--merge` reports only `merged` or `closed`. Run one watcher per PR.
-Restart it after each event, and stop it before you go idle. You are the only
-worker that watches the PR. The review worker does not. Feed each event into a
-bounded shepherd pass. Do not also create an automation or a scheduled poller.
+pending, `--merge` reports only `merged` or `closed`.
+Run this loop unattended: on each feedback, CI failure, conflict, or head event,
+resolve the cause yourself (fix, push, reply), emit `worker.result`, then start
+`node FACTORY pr-watch PR --role implementation` in an attached async bash shell
+again. Stop the watcher when the PR merges or closes. Do not also create an
+automation or a scheduled poller.
 If a watcher fails with a rate-limit error, follow the rate-limit rule in
 "Brief the workers". When a task includes a code review, check its result on
 the current head before you land. A clean model review never replaces GitHub's
@@ -1332,12 +1348,19 @@ merged and `resolved`, or until the user tells the factory to close it.
 
 The worker must never check out, switch, reset, or clean a shared
 implementation worktree. It reads the exact remote PR head, not uncommitted
-worker edits. For a task without a PR, it reads the recorded local `head`
-commit. It runs no `factory.mjs pr-watch` watcher. The implementation worker is the
-only watcher of a PR. Two watchers on one PR double the GraphQL use and
-trigger rate limits.
-The review worker reads the PR on each `worker.result` or head change that the
-factory passes to it. It saves a result for each review.
+worker edits. For a task with a PR, watch the PR in a background task
+(attached async bash, `mode: "async"`): `node FACTORY pr-watch PR --role review`.
+Never wait in a sync shell call, never in the foreground, and never with sleep
+loops. On github.com `--role review` wakes on `gh event listen` (`head.changed.v1`
+and `state.changed.v1`), falls back to polling if `gh event listen` fails, and
+reports only `head`, `merged`, or `closed` (it ignores comments and CI). Run
+this loop unattended: after reviewing the current head and emitting
+`worker.result`, start `node FACTORY pr-watch PR --role review` in an attached
+async bash shell. On each `head` event, review the new head, save the result,
+emit `worker.result`, then wait again. Stop when the PR merges or closes. If the
+watcher hits a rate limit (exit 3), follow the rate-limit rule in "Brief the
+workers". For a task without a PR, read the recorded local `head` commit when
+the factory notifies you, and save a result for each review.
 Publish only when authorized. A clean precision review posts nothing.
 If the review skips a draft, record the PR as unreviewed and resume when it
 becomes ready. A skipped or failed review is not a clean result.

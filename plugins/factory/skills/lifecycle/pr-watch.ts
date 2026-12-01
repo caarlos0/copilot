@@ -9,7 +9,8 @@ import { parseArgs, promisify } from "node:util";
 
 const run = promisify(execFile);
 
-type Options = { pr: string | null; repo: string | null; merge: boolean; interval: number; timeout: number | null };
+type Mode = "implementation" | "review" | "merge";
+type Options = { pr: string | null; repo: string | null; mode: Mode; interval: number; timeout: number | null };
 type Target = { host: string; owner: string; repo: string; number: number; url: string };
 type Node = {
   __typename: string;
@@ -37,13 +38,17 @@ type Snapshot = {
 type Limit = { cost: number; remaining: number; resetAt: string };
 type Event = { event: string; [key: string]: unknown };
 
-const USAGE = `Usage: node factory.mjs pr-watch [PR] [--repo OWNER/REPO] [--merge] [--interval S] [--timeout S]
+const USAGE = `Usage: node factory.mjs pr-watch [PR] [--repo OWNER/REPO] [--role implementation|review] [--merge] [--interval S] [--timeout S]
 
 Watch a pull request. Print one JSON line at the first event.
 
   PR               number or URL. Default: the PR of the current branch
   --repo, -R REPO  repository, OWNER/REPO (the command also reads GH_REPO)
-  --merge          report only merged or closed
+  --role ROLE      implementation (default) or review.
+                   implementation reports checks, review, conflict, head, draft,
+                   base, merged, or closed.
+                   review reports only head, merged, or closed
+  --merge          report only merged or closed (cannot be used with --role)
   --interval S     seconds between checks. Default 30, minimum 15
                    (PR_WATCH_MIN_INTERVAL changes the minimum). The command
                    uses it only when "gh event listen" is not available
@@ -55,8 +60,8 @@ passed), head, review, conflict, draft, base, timeout, rate_limited, error.
 Exit codes: 0 event, 1 error, 2 usage, 3 rate limited (retry_at in the JSON).
 The next check retries a transient failure (HTTP 502/503/504, connection reset,
 timeout, EOF). The fifth failure in a row is an error.
-If the PR is already merged or closed, or a required check failed, the command
-exits at once.
+If the PR is already merged or closed, or (in implementation mode) a required
+check failed, the command exits at once.
 On github.com, "gh event listen" (preview) starts each check. It replaces the
 interval, with a safety check every 5 minutes. If "gh event listen" fails, the
 command polls on the interval.`;
@@ -89,13 +94,18 @@ const TRANSIENT = /HTTP 50[234]\b|bad gateway|service unavailable|gateway time-?
 const MAX_TRANSIENT = 5;
 const RETRY_AFTER = 5 * 60;
 const SAFETY_CHECK = 5 * 60 * 1000;
-const EVENTS = [
-  "review.submitted.v1",
-  "state.changed.v1",
-  "head.changed.v1",
-  "merge_conflict.v1",
-  "check_suite.status.changed.v1",
-].map((type) => `com.github.pull_request.${type}`).join(",");
+const eventTypes = (types: string[]) => types.map((type) => `com.github.pull_request.${type}`).join(",");
+const EVENTS_BY_MODE: Record<Mode, string> = {
+  implementation: eventTypes([
+    "review.submitted.v1",
+    "state.changed.v1",
+    "head.changed.v1",
+    "merge_conflict.v1",
+    "check_suite.status.changed.v1",
+  ]),
+  review: eventTypes(["head.changed.v1", "state.changed.v1"]),
+  merge: eventTypes(["state.changed.v1"]),
+};
 
 function usageError(message: string): never {
   process.stderr.write(`pr-watch: ${message}\n${USAGE}\n`);
@@ -103,7 +113,9 @@ function usageError(message: string): never {
 }
 
 function parseOptions(argv: string[]): Options {
-  const opts: Options = { pr: null, repo: null, merge: false, interval: 30, timeout: null };
+  const opts: Options = { pr: null, repo: null, mode: "implementation", interval: 30, timeout: null };
+  let merge = false;
+  let role: "implementation" | "review" | null = null;
   const minimum = process.env.PR_WATCH_MIN_INTERVAL === undefined ? 15 : Number(process.env.PR_WATCH_MIN_INTERVAL);
   const number = (flag: string, value: string | boolean | undefined, min: number) => {
     const n = Number(value);
@@ -120,6 +132,7 @@ function parseOptions(argv: string[]): Options {
     options: {
       help: { type: "boolean", short: "h" },
       merge: { type: "boolean" },
+      role: { type: "string" },
       repo: { type: "string", short: "R" },
       interval: { type: "string" },
       timeout: { type: "string" },
@@ -135,19 +148,24 @@ function parseOptions(argv: string[]): Options {
       continue;
     }
     const { name, rawName, value } = token;
-    const known = ["help", "merge", "repo", "interval", "timeout"].includes(name);
+    const known = ["help", "merge", "role", "repo", "interval", "timeout"].includes(name);
     const boolean = name === "help" || name === "merge";
     if (!known || (boolean && token.inlineValue)) usageError(`unknown flag ${rawName}${token.inlineValue ? `=${value}` : ""}`);
     if (name === "help") {
       process.stdout.write(`${USAGE}\n`);
       process.exit(0);
-    } else if (name === "merge") opts.merge = true;
-    else if (name === "repo") {
+    } else if (name === "merge") merge = true;
+    else if (name === "role") {
+      if (value !== "implementation" && value !== "review") usageError(`${rawName} must be implementation or review`);
+      role = value;
+    } else if (name === "repo") {
       if (typeof value !== "string" || !value) usageError(`${rawName} needs OWNER/REPO`);
       opts.repo = value;
     } else if (name === "interval") opts.interval = number(rawName, value, minimum);
     else opts.timeout = number(rawName, value, 0);
   }
+  if (merge && role !== null) usageError("--merge cannot be used with --role");
+  opts.mode = merge ? "merge" : (role ?? "implementation");
   return opts;
 }
 
@@ -275,10 +293,11 @@ async function fetchSnapshot(target: Target): Promise<{ snapshot: Snapshot; limi
 // Compares a tick with the startup snapshot. Terminal states win, then a failed
 // required check, then the rest. Noise (updatedAt, title, body, labels,
 // comments, non-required checks) is not in the snapshot, so it never wakes.
-function detect(base: Snapshot, now: Snapshot, mergeOnly: boolean): Event | null {
+function detect(base: Snapshot, now: Snapshot, mode: Mode): Event | null {
   if (now.state === "MERGED") return { event: "merged" };
   if (now.state === "CLOSED") return { event: "closed" };
-  if (mergeOnly) return null;
+  if (mode === "merge") return null;
+  if (mode === "review") return now.head !== base.head ? { event: "head", previous_head: base.head } : null;
   if (now.checks.state === "failed" && base.checks.state !== "failed") return { event: "checks" };
   if (now.head !== base.head) return { event: "head", previous_head: base.head };
   if (now.checks.state === "cancelled" && base.checks.state !== "cancelled") return { event: "checks" };
@@ -294,10 +313,11 @@ function detect(base: Snapshot, now: Snapshot, mergeOnly: boolean): Event | null
   return null;
 }
 
-// A PR that is already terminal or has a failed required check is not a wait.
-function startupEvent(snapshot: Snapshot, mergeOnly: boolean): Event | null {
-  if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") return detect(snapshot, snapshot, mergeOnly);
-  if (!mergeOnly && snapshot.checks.state === "failed") return { event: "checks" };
+// A PR that is already terminal or has a failed required check (in
+// implementation mode) is not a wait.
+function startupEvent(snapshot: Snapshot, mode: Mode): Event | null {
+  if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") return detect(snapshot, snapshot, mode);
+  if (mode === "implementation" && snapshot.checks.state === "failed") return { event: "checks" };
   return null;
 }
 
@@ -333,8 +353,8 @@ class Listener {
   child: ChildProcess;
   #wake: (() => void) | null = null;
 
-  constructor(url: string) {
-    this.child = spawn("gh", ["event", "listen", "--follow", "--resource", url, "--event", EVENTS], {
+  constructor(url: string, events: string) {
+    this.child = spawn("gh", ["event", "listen", "--follow", "--resource", url, "--event", events], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.child.stdout?.on("data", () => {
@@ -392,7 +412,7 @@ async function watch(opts: Options) {
       try {
         target ??= await resolve(opts);
         if (listener === undefined) {
-          listener = target.host === "github.com" ? new Listener(target.url) : null;
+          listener = target.host === "github.com" ? new Listener(target.url, EVENTS_BY_MODE[opts.mode]) : null;
           await listener?.until(() => listener!.attached, Math.min(deadline - Date.now(), SAFETY_CHECK));
         }
         fetched = await fetchSnapshot(target);
@@ -408,10 +428,10 @@ async function watch(opts: Options) {
         let event: Event | null;
         if (base === null) {
           base = snapshot;
-          event = startupEvent(snapshot, opts.merge);
+          event = startupEvent(snapshot, opts.mode);
         } else {
           if (base.mergeable === "UNKNOWN") base.mergeable = snapshot.mergeable;
-          event = detect(base, snapshot, opts.merge);
+          event = detect(base, snapshot, opts.mode);
         }
         if (event) return report(target, snapshot, event);
         if (limit.remaining < limit.cost * 2) {

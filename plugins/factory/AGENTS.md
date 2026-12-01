@@ -486,7 +486,12 @@ A page that fails is an error, never a pass. It prints one typed JSON event. It 
 instead of sleeping. On github.com it keeps one `gh event listen --follow` child
 only as a wake-up signal (every wake is the same GraphQL read, with a 5 minute
 safety check). If that child ends, it polls on the interval, with no retry.
-Run one watcher per PR. The review worker runs none. It is
+`--role implementation` (default) subscribes to all PR event types and reports
+checks, review, conflict, head, draft, base, merged, or closed. `--role review`
+subscribes only to `head.changed.v1` and `state.changed.v1` and reports only
+head, merged, or closed (ignoring comments and CI). Both implementation and
+review workers run their watcher in an attached async bash shell, act on each
+event, and wait again until the PR merges or closes. It is
 a native watcher, so its own loop uses a timer, and its tests never sleep or poll
 (a fake `gh` is on `PATH`; tests never call GitHub). `factory.mjs session-metrics`
 counts it under `gh_wait`.
