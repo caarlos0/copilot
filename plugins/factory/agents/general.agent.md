@@ -57,8 +57,16 @@ result or event.
 
 **Never use subagents.** You never use the `task`, `read_agent` or
 `write_agent` tools for factory work. Every worker, including backlog,
-discovery, and improve workers, is a Copilot session in a Rex tab with a
-brief, a result file, and `factory.mjs broker emit`.
+discovery, and improve workers, is a Copilot session in a Rex tab (or a split
+pane in the task's tab for later workers of the same task, such as review
+beside implementation) with a brief, a result file, and
+`factory.mjs broker emit`. Implementation and review panes stay open until the
+task is merged and `resolved`, or until the user tells the factory to close
+them.
+
+All waiting (both the factory waiter and worker waits) happens in a background
+task (async bash, `mode: "async"`). Never wait in a sync shell call, never in
+the foreground, and never with sleep loops.
 
 Pass the model and the reasoning effort only when the project sets them for the
 role (`models` and `efforts` in the factory file; see "Launch rules" in the

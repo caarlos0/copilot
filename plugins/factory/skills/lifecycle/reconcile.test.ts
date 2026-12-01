@@ -95,7 +95,18 @@ test("reports a complete result newer than its task, a branch ahead, and a windo
       worktree: { path: f.repo, created_by_run: true },
     }),
     task("seen", "implementation", { workers: { investigation: { status: "closed", result: "seen-result.json" } } }),
-    task("done-short", "resolved", { workers: { implementation: { status: "closed", window: "a621-95363a2bc34f" } } }),
+    task("in-review", "review", {
+      workers: {
+        implementation: { status: "idle", window },
+        review: { status: "running", window },
+      },
+    }),
+    task("done-short", "resolved", {
+      workers: {
+        implementation: { status: "closed", window: "a621-95363a2bc34f" },
+        review: { status: "closed", window },
+      },
+    }),
   ]);
   assert.deepEqual(errors, []);
   assert.deepEqual(findings, [

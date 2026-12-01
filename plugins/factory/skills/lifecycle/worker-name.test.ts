@@ -9,51 +9,55 @@ async function load() {
   return (await import("./worker-name.ts")).workerName;
 }
 
-test("maps each role to its verb", async () => {
+test("maps each role to its lowercase label in parentheses", async () => {
   const workerName = await load();
-  const verbs = {
-    investigation: "Investigate",
-    implementation: "Implement",
-    review: "Review",
-    backlog: "Find work",
-    improve: "Improve",
+  const labels = {
+    investigation: "investigate",
+    implementation: "implement",
+    review: "review",
+    backlog: "find work",
+    improve: "improve",
   };
-  for (const [role, verb] of Object.entries(verbs)) {
-    assert.equal(workerName({ role, ref: "#7", summary: "S" }), `${verb} #7: S`);
+  for (const [role, label] of Object.entries(labels)) {
+    assert.equal(workerName({ role, ref: "#7", summary: "S" }), `#7: S (${label})`);
   }
 });
 
 test("keeps #N, owner/repo#N and task-ID refs, and reads a bare number as #N", async () => {
   const workerName = await load();
-  assert.equal(workerName({ role: "review", ref: "#42", summary: "Fix login" }), "Review #42: Fix login");
-  assert.equal(workerName({ role: "review", ref: "octo/api#9", summary: "Fix" }), "Review octo/api#9: Fix");
-  assert.equal(workerName({ role: "review", ref: "42", summary: "Fix" }), "Review #42: Fix");
+  assert.equal(
+    workerName({ role: "review", ref: "#57", summary: "Add retry to pr-watch" }),
+    "#57: Add retry to pr-watch (review)",
+  );
+  assert.equal(workerName({ role: "review", ref: "octo/api#9", summary: "Fix" }), "octo/api#9: Fix (review)");
+  assert.equal(workerName({ role: "review", ref: "42", summary: "Fix" }), "#42: Fix (review)");
   assert.equal(
     workerName({ role: "implementation", ref: "favicon", summary: "Add a dashboard favicon" }),
-    "Implement favicon: Add a dashboard favicon",
+    "favicon: Add a dashboard favicon (implement)",
   );
 });
 
 test("omits the colon when the summary is empty", async () => {
   const workerName = await load();
-  assert.equal(workerName({ role: "improve", ref: "improve-rule", summary: "  " }), "Improve improve-rule");
+  assert.equal(workerName({ role: "improve", ref: "improve-rule", summary: "  " }), "improve-rule (improve)");
 });
 
 test("collapses whitespace and strips quotes", async () => {
   const workerName = await load();
   const name = workerName({ role: "implementation", ref: "#1", summary: "  Fix \"the\"\n  user's\t`bug` \u201Chere\u201D " });
-  assert.equal(name, "Implement #1: Fix the users bug here");
+  assert.equal(name, "#1: Fix the users bug here (implement)");
 });
 
-test("truncates the summary to 100 characters with an ellipsis", async () => {
+test("truncates the title to 100 characters with an ellipsis and keeps ref and role intact", async () => {
   const workerName = await load();
   const name = workerName({ role: "implementation", ref: "octo/api#123", summary: "x".repeat(300) });
   assert.equal(Array.from(name).length, 100);
-  assert.ok(name.startsWith("Implement octo/api#123: x"));
-  assert.ok(name.endsWith("x…"));
-  const exact = workerName({ role: "review", ref: "#1", summary: "y".repeat(100 - "Review #1: ".length) });
+  assert.ok(name.startsWith("octo/api#123: x"));
+  assert.ok(name.endsWith("x… (implement)"));
+  const exact = workerName({ role: "review", ref: "#1", summary: "y".repeat(100 - "#1:  (review)".length) });
   assert.equal(Array.from(exact).length, 100);
-  assert.ok(!exact.endsWith("…"));
+  assert.ok(exact.endsWith("y (review)"));
+  assert.ok(!exact.includes("…"));
 });
 
 test("rejects an unknown role and a missing ref", async () => {
@@ -69,7 +73,7 @@ test("CLI prints the name", () => {
     { encoding: "utf8" },
   );
   assert.equal(run.status, 0);
-  assert.equal(run.stdout, "Implement #42: Fix login redirect\n");
+  assert.equal(run.stdout, "#42: Fix login redirect (implement)\n");
 });
 
 test("CLI exits 1 with usage on a bad role", () => {

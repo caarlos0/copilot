@@ -250,9 +250,13 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
 
   if (resolved.some((task) => Object.values(task.workers ?? {}).some((w) => w?.window))) {
     for (const task of resolved) {
+      const seen = new Set<string>();
       for (const [role, worker] of Object.entries(task.workers ?? {})) {
         const window = openWindows().find((id) => worker?.window && sameId(id, worker.window));
-        if (window) findings.push({ kind: "open-window", task: task.id, role, window });
+        if (window && !seen.has(window)) {
+          seen.add(window);
+          findings.push({ kind: "open-window", task: task.id, role, window });
+        }
       }
     }
   }

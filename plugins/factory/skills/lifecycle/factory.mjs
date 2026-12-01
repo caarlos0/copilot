@@ -3981,10 +3981,13 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   }
   if (resolved.some((task) => Object.values(task.workers ?? {}).some((w) => w?.window))) {
     for (const task of resolved) {
+      const seen = new Set;
       for (const [role, worker] of Object.entries(task.workers ?? {})) {
         const window = openWindows().find((id) => worker?.window && sameId(id, worker.window));
-        if (window)
+        if (window && !seen.has(window)) {
+          seen.add(window);
           findings.push({ kind: "open-window", task: task.id, role, window });
+        }
       }
     }
   }
@@ -5516,23 +5519,24 @@ __export(exports_worker_name, {
 });
 import { parseArgs as parseArgs8 } from "node:util";
 function workerName({ role, ref, summary }) {
-  const verb = VERBS[role];
-  if (!verb)
-    throw new Error(`unknown role "${role}"; use ${Object.keys(VERBS).join(", ")}`);
+  const label = ROLES[role];
+  if (!label)
+    throw new Error(`unknown role "${role}"; use ${Object.keys(ROLES).join(", ")}`);
   let id = clean2(ref);
   if (!id)
     throw new Error("ref is required");
   if (/^\d+$/.test(id))
     id = `#${id}`;
-  const head = `${verb} ${id}`;
-  if (Array.from(head).length > MAX)
-    throw new Error(`"${head}" is longer than ${MAX} characters`);
+  const suffix = ` (${label})`;
+  const base = `${id}${suffix}`;
+  if (Array.from(base).length > MAX)
+    throw new Error(`"${base}" is longer than ${MAX} characters`);
   const chars = Array.from(clean2(summary));
-  const room = MAX - Array.from(`${head}: `).length;
+  const room = MAX - Array.from(`${id}: ${suffix}`).length;
   if (!chars.length || room < 1)
-    return head;
+    return base;
   const text = chars.length <= room ? chars.join("") : `${chars.slice(0, room - 1).join("").trimEnd()}…`;
-  return `${head}: ${text}`;
+  return `${id}: ${text}${suffix}`;
 }
 function main8(argv) {
   try {
@@ -5552,17 +5556,19 @@ ${usage5}`);
 var usage5 = `Usage:
   node factory.mjs worker-name --role ROLE --ref REF [--summary TEXT]
 
-Prints the --name of a worker Copilot session: "<Verb> <ref>: <summary>".
-ROLE is investigation, implementation, review, backlog (Find work) or improve.
-REF is "#N", "owner/repo#N", a bare number (read as "#N"), a task ID, or a
-rule ID. The name has at most 100 characters; a long summary ends with "…".`, MAX = 100, VERBS, clean2 = (text) => String(text ?? "").replace(/["'`\u2018\u2019\u201c\u201d]/g, "").replace(/\s+/g, " ").trim();
+Prints the --name of a worker Copilot session: "<ref>: <summary> (<role>)".
+ROLE is investigation (investigate), implementation (implement), review
+(review), backlog (find work) or improve (improve).
+REF is "#N" (PR number when open, else issue number), "owner/repo#N", a bare
+number (read as "#N"), a task ID, or a rule ID. The name has at most 100
+characters; a long title ends with "…", and the ref and role never get cut.`, MAX = 100, ROLES, clean2 = (text) => String(text ?? "").replace(/["'`\u2018\u2019\u201c\u201d]/g, "").replace(/\s+/g, " ").trim();
 var init_worker_name = __esm(() => {
-  VERBS = {
-    investigation: "Investigate",
-    implementation: "Implement",
-    review: "Review",
-    backlog: "Find work",
-    improve: "Improve"
+  ROLES = {
+    investigation: "investigate",
+    implementation: "implement",
+    review: "review",
+    backlog: "find work",
+    improve: "improve"
   };
 });
 

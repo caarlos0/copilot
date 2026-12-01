@@ -70,17 +70,16 @@ If you use `session_store_sql`, obey these rules:
    | Permission prompts | `attention.requested` with `kind` `sandbox-bypass` or `permission`, per `role` and per command name or path (step 4) | Fix the prompt, skill, or agent; or a narrow `grant` |
    | Stops | `stop.recorded` per `cause` and `role`, and the state of its cause task (step 5) | A prevention: a guard rule, a brief line, or a skill text |
 
-   Four of these signals have a standing line in every implementation brief
+   Three of these signals have a standing line in every implementation brief
    ("Standing cost lines" in the skill). If the signal is still high, the brief
    does not have the line, or the worker ignores it. Say which one. Do not
    propose the line again:
 
    | Signal | Standing line |
    | --- | --- |
-   | `commands.sleep`, `commands.status_reads`, `tools.manage_schedule.calls` | Never poll: no sleep loops, no self-wake under 20 minutes; wait with `factory.mjs pr-watch` or the blocking waiter |
+   | `commands.sleep`, `commands.status_reads`, `tools.manage_schedule.calls` | Never poll, and always wait in a background task (async bash, `mode: "async"`): no sync waits, no foreground waits, no sleep loops, no self-wake under 20 minutes; wait with `factory.mjs pr-watch` or the blocking waiter |
    | `tools.create.failures`, `tools.edit.failures` | View a file before editing it; edit, not create, for a file that exists |
    | `user_messages` per worker (steering) | The brief has the default for every decision; the factory batches its nudges into one message |
-   | `idle.over_10_minutes`, high `idle.minutes` in an implementation session after the PR goes to review | Save a `waiting` result; the factory closes the pane and starts a fresh worker for follow-ups |
 
    The event log does not record the run times of tools. Do not claim that a
    tool was slow. "Idle" is the time between turns, so it includes the waits for

@@ -13,9 +13,11 @@ branch is not a fast-forward of the default branch, the coordinator sends it bac
 to a worker to run `git rebase main`. The coordinator never uses
 the `task`, `read_agent` or `write_agent` tools for factory work. Every worker,
 including backlog, discovery, and improve workers, is a Copilot session in a
-Rex tab. Each worker has a brief, a result file, and `factory.mjs broker emit`. Keep this
-rule the same in `agents/general.agent.md` and in the lifecycle skill's
-"Delegate every task to workers" section.
+Rex tab (or a split pane in the task's tab for later workers of the same task,
+such as review beside implementation). Each worker has a brief, a result file,
+and `factory.mjs broker emit`. Keep this rule the same in
+`agents/general.agent.md` and in the lifecycle skill's "Delegate every task to
+workers" section.
 
 `blocked` is only for a user decision or an outside action. Its `--blocker` JSON
 carries a `class` (`user-decision`, `outside-action`, `external-wait`,
@@ -57,14 +59,17 @@ the reasoning effort of each worker role in the factory file (`models` and
 sets a value for that role. With no value, it adds no flag, so the default of the
 user applies. A larger model costs more: two opus sessions caused 32% of spend.
 
-Every implementation brief also carries the four standing cost lines from the
-lifecycle skill's "Brief the workers". First, never poll: use no sleep loops and
-no self-wake under 20 minutes, and wait with `factory.mjs pr-watch` or the blocking waiter.
-Second, view a file before you edit it, and use edit, not create, for an existing
-file. Third, give a default for every decision, and combine nudges into one message.
-Fourth, save a `waiting` result at hand-off to review. Then the factory closes the
-pane and starts a fresh worker for follow-ups. `improve.md` maps each line to the
-metric it addresses.
+Every implementation brief also carries the three standing cost lines from the
+lifecycle skill's "Brief the workers". First, never poll, and always wait in a
+background task (async bash, `mode: "async"`): never wait in a sync shell call,
+in the foreground, with sleep loops, or with a self-wake under 20 minutes, and
+wait with `factory.mjs pr-watch` or the blocking waiter in an attached async
+shell. Second, view a file before you edit it, and use edit, not create, for an
+existing file. Third, give a default for every decision, and combine nudges
+into one message. `improve.md` maps each line to the metric it addresses.
+Implementation and review panes stay open until the task is merged and
+`resolved`, or until the user tells the factory to close them. A worker may be
+idle, but its pane stays open.
 
 Every implementation brief for a UI change also carries this line: "For a UI
 change, when a browser is available, run `factory.mjs shot` and name the screenshot path in
@@ -96,8 +101,15 @@ local `HEAD`, never from `origin`, so it keeps unpushed local commits. The helpe
 reads `worktreePathTemplate` from `$COPILOT_HOME/settings.json` and prints the
 path and branch that the factory records. It needs no other tool.
 `factory.mjs worker-name` prints each worker's `--name` as
-`<Verb> <ref>: <summary>` (see "Launch rules" in the lifecycle skill). The
-factory never formats a name by hand.
+`<ref>: <summary> (<role>)` (`#N: Title (role)`, or `<task-id>: Title (role)`
+when a task has no issue or PR; see "Launch rules" in the lifecycle skill). The
+factory starts with the issue number and title, and renames the live session
+(`/rename`) and Rex tab (`rex window rename`) to the PR number and title once
+the PR is open. The factory never formats a name by hand. `rex window new` is
+for the first worker of a task only; later workers of the same task (such as
+review beside implementation) open with `rex split` in that same window and
+record the shared window ID. Release closes the shared window once when the
+task is `resolved` or on explicit user close.
 
 `hooks.json` ships a `sessionStart` hook that gives every session the Rex
 terminal context (`rex __internal session-start`). It runs at every session
@@ -584,8 +596,10 @@ notifications and the worker-to-factory channel. The factory must arm
 emit never fails a state write. `factory.mjs reconcile` catches whatever an event
 missed.
 
-Every turn of a non-finished factory ends with exactly one armed `factory.mjs broker
-wait` (async bash, latest cursor). This applies after a wake, a merge, a test run, a tool
+All waiting (both the factory waiter and worker waits) happens in a background
+task (async bash, `mode: "async"`), never in a sync shell call, in the
+foreground, or with sleep loops. Every turn of a non-finished factory ends with
+exactly one armed `factory.mjs broker wait` (async bash, latest cursor). This applies after a wake, a merge, a test run, a tool
 completion, and a user message alike. In a turn with a long step, arm it first, not last.
 `wait` records its PID in `<owner.repo>-factory-waiter.pid` beside
 the factory file and removes it on exit. A second `wait` for the same factory

@@ -133,11 +133,15 @@ started. Do not create, select, or rename a Rex session.
 1. Read `$REX_SESSION`. If it is empty, run `rex whoami --json` and use the
    session ID from the output. If neither works, stop and report the blocker.
 2. Save it once with `--rex-session "$REX_SESSION"`.
-3. Open each worker as a background tab in that session:
-   `rex window new -s "$REX_SESSION" --focus=false --json 'NAME' -- COMMAND`,
-   where NAME is the worker name from "Launch rules".
-   Record the returned window and pane IDs. Use a split only if the user
-   requests it.
+3. Open the first worker of a task as a background tab in that session:
+   `rex window new -s "$REX_SESSION" --focus=false --json "$NAME" -c "$WORKER_DIR" -- COMMAND`,
+   where `NAME` is the worker name from "Launch rules".
+   Open any later worker of the same task (such as a review worker beside an
+   implementation worker, or an implementation worker beside an existing review
+   worker) as a split pane in that same tab:
+   `rex split -s "$REX_SESSION" -b "$TASK_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- COMMAND`.
+   Record the returned pane ID (`.block_ids[0]`) and the window ID (`.window_id`
+   for `rex window new`, or the shared window ID for `rex split`).
 4. After a restart, read `rex_session`. Check with `rex ls --json` that the
    session still exists before you use its panes.
 
@@ -418,7 +422,9 @@ leave work undone. Treat each finding as unfinished work:
   more than 10 minutes old. The finding names `task`, `role` and
   `idle_minutes`. Send the worker one follow-up: "save your result, or a blocked
   result with the cause". If the log has no new event 10 minutes later,
-  relaunch the worker in its worktree.
+  relaunch the worker in its worktree. Never close an open implementation or
+  review pane for `worker-quiet` before the task is merged and `resolved` (or
+  the user tells the factory to close it).
 - `stop`: a task or worker stopped, and no cause task holds its `stop_id` yet
   and no `stop.dismissed` event exists for it.
   The sweep records each stop once as a `stop.recorded` event. For
@@ -887,7 +893,9 @@ of `factory.mjs reconcile`:
 
 1. Park the worker when `cause` is `worker-quiet`, `repeated-permission` or
    `repeated-conflict`, so it cannot spend more. Verify that it is idle with
-   nothing unpushed. Then write `--workers` with status `idle`.
+   nothing unpushed. Then write `--workers` with status `idle`. Keep the pane
+   open: never close an implementation or review pane before the task is merged
+   and `resolved` (or the user tells the factory to close it).
 2. Create the cause task. Run the `command` of the finding as it is. It makes
    the task `cause-HASH` (one task for each `stop_id`) with `--issue null` and
    `details.stop_id`. The task goes through `initial` and `investigation` like
@@ -967,29 +975,27 @@ Tests that run git in a temp repo must ignore the global git config (signing, ho
 
 Every implementation brief also carries this block, word for word (the
 "standing cost lines"). They reduce the largest costs in the factory's own
-metrics: polling, failed edits, steering messages, and idle workers.
+metrics: polling, foreground waits, failed edits, and steering messages.
 
 ```text
 Standing cost lines:
-1. Never poll. No sleep loops and no self-wake schedule shorter than 20
-   minutes. Wait with `node FACTORY pr-watch` or the blocking waiter.
+1. Never poll, and always wait in a background task (async bash, mode async).
+   Never wait in a sync shell call, never in the foreground, never with sleep
+   loops, and never with a self-wake schedule shorter than 20 minutes. Wait
+   with `node FACTORY pr-watch` or the blocking waiter in an attached async
+   shell.
 2. View a file before you edit it. Use edit, not create, for a file that
    exists.
 3. This brief has the default for every decision you may face. Use it and do
    not ask. The factory sends all its nudges in one message.
-4. When the PR is handed to review and you have nothing to do, save a
-   `waiting` result, emit it, and stop. The factory closes your pane and starts
-   a fresh worker with a short handoff for any follow-up. Do not stay active
-   for hours while you wait.
 ```
 
 Write line 3 with real content. Put a default in the brief for each decision
 that the worker can meet (naming, scope edge, failing unrelated test, flaky
 check, which base to use). Send follow-ups to a worker as one batched message,
-never as a stream of messages. When a `waiting` result arrives for a task in
-`review`, close the worker's pane in the step that records the result. Then
-launch a fresh worker with a short handoff (task, PR, head, what changed) for
-any later follow-up.
+never as a stream of messages. An implementation worker may become idle while
+the task is in `review`, but its pane stays open until the task is merged and
+`resolved`, or until the user tells the factory to close it.
 
 Every implementation brief for a UI change (the dashboard or any page) also has
 this standing line: "For a UI change, when a browser is available, run
@@ -1121,6 +1127,11 @@ Tell every worker:
   reconciliation. Do not infer permission from a dashboard comment. Include
   the ID that you used in every result. Never copy a newer ID onto work that
   you did under an older direction.
+- All waiting happens in a background task (async bash, `mode: "async"`). Never
+  wait in a sync shell call, never in the foreground, and never with a sleep
+  loop. Start `factory.mjs pr-watch` and any other waiter in an attached async
+  shell, then end your turn or do other work until the completion notification
+  arrives.
 - Never rename the Rex session. Do not run `rex session rename`, even if
   startup context asks for automatic task naming.
 - Run every command, build, test, and server with your own shell tool. Never
@@ -1202,6 +1213,11 @@ printf '%s\n' "$SOURCES" | jq -e --arg source "$SOURCE" 'any(.[]; .sourcePath ==
 rex window new -c "$WORKER_DIR" -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK=fix-login FACTORY_ROLE=implementation FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
 ```
 
+If the task already has an open review worker pane (for example a PR given for
+review), replace `rex window new ...` with
+`rex split -s "$REX_SESSION" -b "$REVIEW_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- ...`
+and record the returned `.block_ids[0]` pane with the shared window ID.
+
 `$STATE_DIR` is the factory state directory. Replace `$HOME/Developer/worktrees`
 with the worktree root from `worktreePathTemplate` when it differs. Add the
 deny flags from "Launch rules" before `-i`. Add `--model` and
@@ -1240,7 +1256,9 @@ a new task.
 It writes `blocked` only for a user decision or an outside action.
 
 Watch the PR with `factory.mjs pr-watch` (the absolute path of `factory.mjs` is in your brief).
-Start it with your shell tool in an attached async shell: `node FACTORY pr-watch PR`.
+Always start it in a background task (attached async bash, `mode: "async"`):
+`node FACTORY pr-watch PR`. Never wait in a sync shell call, never in the
+foreground, and never with sleep loops.
 It makes one GraphQL call per tick and covers PR changes and required checks
 (fail-fast). It prints one JSON line on the first event and then exits. The
 event is one of: `merged`,
@@ -1297,6 +1315,20 @@ request, so launch this worker when the task is created in `review`.
 Launch a named Copilot worker in the PR worktree. Use `coding:caarlos0` and a
 read-only brief that explicitly invokes `cross-model-review`. Keep the model
 choice within the user's preferences and the resolved spend budget.
+
+Open the review worker as a split pane in the same Rex tab (window) as the
+implementation worker of the task, using `rex split` (not `rex window new`):
+
+```sh
+rex split -s "$REX_SESSION" -b "$IMPL_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK="$TASK" FACTORY_ROLE=review FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
+```
+
+Record the new pane ID (`.block_ids[0]`) and the shared window ID of the
+implementation worker in the factory file. If the task has no implementation
+worker yet (for example a PR given for review), open the review worker in its
+own tab with `rex window new`, and split any later implementation worker into
+that tab with `rex split`. The review worker also stays open until the task is
+merged and `resolved`, or until the user tells the factory to close it.
 
 The worker must never check out, switch, reset, or clean a shared
 implementation worktree. It reads the exact remote PR head, not uncommitted
@@ -1427,39 +1459,55 @@ and plain absolute paths are allowed. Sessions outside the factory are untouched
 The hook sees only the command line, so a launcher script hides what it runs:
 the script must enforce the same flags itself.
 
-Name every worker `<Verb> <ref>: <short summary>`. Do not write it by hand;
-run `factory.mjs worker-name --role ROLE --ref REF --summary TEXT` and pass its output
-as one quoted argument: `--name "$NAME"`. The Rex tab label is the same text.
+Name every Copilot session and Rex tab `#N: Title (role)` (or
+`<task-id>: Title (role)` when the task has no issue or PR). Do not write it by
+hand; run `factory.mjs worker-name --role ROLE --ref REF --summary TEXT` and
+pass its output as one quoted argument: `--name "$NAME"`.
 
-- Verb by role: `Investigate` (investigation), `Implement` (implementation),
-  `Review` (review), `Find work` (backlog rule), `Improve` (improve rule).
-- Ref: `#N` for the task's issue, or the PR number for a review (and for
-  implementation when the task has a PR and no issue); `owner/repo#N` for
-  another repository. A task without an issue or PR uses its task ID; a rule
-  worker uses the rule ID.
-- Summary: the issue or PR title, or a short summary. The whole name is at most
-  100 characters, the Copilot limit. The helper ends a long summary with `…`.
-  It never cuts the verb or the ref. It removes quotes and newlines.
+- Ref (`#N` or ID): the PR number when the task has a PR, else the issue number
+  (`owner/repo#N` for another repository). A task without an issue or PR uses
+  its task ID instead of `#N`; a rule worker uses the rule ID.
+- Title: the PR or issue title, or a short summary.
+- Role: written in lower case in parentheses at the end: `investigate`
+  (investigation), `implement` (implementation), `review` (review), `find work`
+  (backlog rule), `improve` (improve rule).
+- Length: the whole name is at most 100 characters, the Copilot limit. A long
+  title ends with `…`; the number (ref) and the role never get cut. The helper
+  removes quotes and newlines.
+- Rename on PR open: start with the issue number and title. Once the PR is open,
+  compute the new name with `factory.mjs worker-name --role implementation --ref '#PR' --summary 'PR title'`.
+  Send `/rename <new name>` to the idle implementation pane with `rex send`
+  (after verifying pane identity), rename the Rex tab with
+  `rex window rename -s "$REX_SESSION" "$WINDOW_ID" "$NEW_NAME"`, and update
+  `workers.implementation.name` in the factory file. On any later relaunch,
+  pass the new `--name "$NEW_NAME"`.
 
 ```sh
 NAME=$(node /abs/path/to/factory.mjs worker-name --role review --ref '#57' --summary 'Add retry to pr-watch')
-# Review #57: Add retry to pr-watch
-# Investigate #12: Login redirect loops on expired sessions
-# Implement favicon: Add a dashboard favicon   (task ID, no issue)
+# #57: Add retry to pr-watch (review)
+# #12: Login redirect loops on expired sessions (investigate)
+# favicon: Add a dashboard favicon (implement)   (task ID, no issue)
 ```
 
-Open the tab in the factory's session with the worker name as its label. Verify
-the visible label. Pass the first message in the launch command with
-`-i`/`--interactive`: `copilot ... -i 'Read <absolute brief path> and do it.'`.
-The brief that it names carries the standing cost lines for an implementation
-worker. The command starts the interactive session and runs the prompt at once.
+Use `rex window new` for the first worker of a task only, with the worker name
+as the tab label. Open any later worker of the same task (such as a review
+worker beside an implementation worker, or an implementation worker beside an
+existing review worker) with
+`rex split -s "$REX_SESSION" -b "$TASK_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- ...`
+in that same window, and record the new pane ID (`.block_ids[0]`) and the
+shared window ID. Verify the visible label. Pass the first message in the launch
+command with `-i`/`--interactive`: `copilot ... -i 'Read <absolute brief path> and do it.'`.
+The brief that it names carries the three standing cost lines for an
+implementation worker. The command starts the interactive session and runs the
+prompt at once.
 Do not use a fixed sleep. Do not wait for the input prompt. Do not use
 `rex send` for the first message.
-Use `rex send` only for follow-ups to an idle worker that you created. Run the
-launch command in the foreground of the new tab. A backgrounded launch once
-lost the brief. Never type into a pane that you did not create, or whose
-recorded identity no longer matches. Pane IDs can be reused, so verify the
-identity first. If a launch fails, inspect the new panes once before you retry.
+Use `rex send` only for follow-ups (including `/rename` when a PR opens) to an
+idle worker that you created. Run the launch command in the foreground of the
+new pane. A backgrounded launch once lost the brief. Never type into a pane that
+you did not create, or whose recorded identity no longer matches. Pane IDs can
+be reused, so verify the identity first. If a launch fails, inspect the new panes
+once before you retry.
 
 Record the Copilot session ID, pane, window, name, brief, result, and worktree
 with `--workers` and `--worktree` right after launch. The worker is already
@@ -1560,7 +1608,9 @@ Rules:
    process that died leaves a stale file. A PID that another command reuses
    also leaves a stale file. A waiter whose parent is gone (ppid 1, an orphan)
    leaves a stale file too. A stale file counts as no waiter.
-   Run `wait` only as async bash. Never add `&`, `nohup`, `setsid`, `disown`
+   Run `wait` only in a background task (async bash, `mode: "async"`). Never
+   wait in a sync shell call, never in the foreground, and never with sleep
+   loops. Never add `&`, `nohup`, `setsid`, `disown`
    or an output redirect. Nobody reads that output, so the wake never reaches
    you. `wait` refuses to start with stdout sent to a file or `/dev/null`.
    The guard hook denies the other forms.
@@ -1701,12 +1751,16 @@ written and the panes are closed, or the reason they stay is recorded. The
 
 - **Investigation:** Verify the saved result and make sure that the worker is
   idle, with no running tool or watcher. Then close its pane.
-- **Implementation and review:** Keep the panes until the task is `resolved`.
-  An idle prompt, a passed review, a created PR, passing CI, or enabled
-  auto-merge is not a release condition. Close both panes when GitHub confirms the
-  merge and the final result is verified. A `pr.merged` event starts this
-  release at once, after the GitHub check in "Merge". Without the event, the
-  reconcile sweep starts it.
+- **Implementation and review:** Keep both panes open until the task is merged
+  and `resolved`, or until the user tells the factory to close them. A worker
+  may be idle, but its pane stays open. An idle prompt, a `waiting` result, a
+  `worker-quiet` finding, a passed review, a created PR, passing CI, or enabled
+  auto-merge is not a release condition. Because implementation and review share
+  one Rex window, close the whole window once (`rex window close -s "$REX_SESSION" "$WINDOW_ID"`)
+  when GitHub confirms the merge (or local `--ff-only` lands) and the final
+  result is verified, or when the user asks to close it. A `pr.merged` event
+  starts this release at once, after the GitHub check in "Merge". Without the
+  event, the reconcile sweep starts it.
 - **Resolved without a merge** (`already-fixed`, `duplicate`, `invalid`,
   `cancelled`, `completed`): Verify that each pane is idle and that nothing is
   unpushed. Then close the panes.
