@@ -1639,6 +1639,12 @@ function validateEvent({ type, task, source, data }) {
   if (type === "worker.result" && !workerOutcomes.includes(data.outcome)) {
     throw new UsageError(`worker.result outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
+  if (type === "worker.renamed") {
+    if (typeof data.role !== "string" || data.role === "")
+      throw new UsageError('worker.renamed data "role" must be a non-empty string.');
+    if (typeof data.name !== "string" || data.name === "")
+      throw new UsageError('worker.renamed data "name" must be a non-empty string.');
+  }
   if (type.startsWith("attention."))
     validateAttention(type, data);
   if (type.startsWith("improve."))
@@ -2074,6 +2080,7 @@ var init_broker = __esm(() => {
     "task.updated": { task: true, data: ["revision"] },
     "worker.result": { task: true, data: ["role", "outcome"] },
     "worker.blocked": { task: true, data: ["role", "reason"] },
+    "worker.renamed": { task: true, data: ["role", "name"] },
     "pr.merged": { task: true, data: ["pr", "merge_commit"] },
     "feedback.pending": { task: true, data: ["feedback_id"] },
     "budget.updated": { task: false, data: ["max_parallel_workers"] },
@@ -7377,6 +7384,403 @@ var init_stop_hook = __esm(() => {
   skippedStopClasses = new Set(["user-decision", "approval"]);
 });
 
+// plugins/factory/hooks/pr-title.ts
+var exports_pr_title = {};
+__export(exports_pr_title, {
+  extractPrFromOutput: () => extractPrFromOutput,
+  main: () => main15,
+  parseGhPrCommand: () => parseGhPrCommand
+});
+import { execFileSync as execFileSync5 } from "node:child_process";
+import { readFileSync as readFileSync7 } from "node:fs";
+import { basename as basename10 } from "node:path";
+function splitSegments(script) {
+  const segments = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0;i < script.length; i++) {
+    const ch = script[i];
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'")
+        quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === "\\" && i + 1 < script.length)
+        cur += script[++i];
+      else if (ch === '"')
+        quote = "";
+      continue;
+    }
+    if (ch === "\\" && i + 1 < script.length) {
+      cur += ch + script[++i];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === `
+` || ch === ";") {
+      if (cur.trim())
+        segments.push(cur);
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && script[i + 1] === "&" || ch === "|" && script[i + 1] === "|") {
+      if (cur.trim())
+        segments.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      if (cur.trim())
+        segments.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim())
+    segments.push(cur);
+  return segments;
+}
+function tokenize2(segment) {
+  const tokens = [];
+  let cur = "";
+  let inWord = false;
+  let dynamic = false;
+  let quote = "";
+  const flush = () => {
+    if (!inWord)
+      return;
+    tokens.push({ value: cur, dynamic });
+    cur = "";
+    inWord = false;
+    dynamic = false;
+  };
+  for (let i = 0;i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'")
+        quote = "";
+      else
+        cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"')
+        quote = "";
+      else if (ch === "\\" && i + 1 < segment.length && '"\\$`\n'.includes(segment[i + 1]))
+        cur += segment[++i];
+      else {
+        if (ch === "$" || ch === "`")
+          dynamic = true;
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      cur += segment[++i];
+      inWord = true;
+      continue;
+    }
+    if (ch === "#" && !inWord)
+      break;
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === "$" || ch === "`")
+      dynamic = true;
+    cur += ch;
+    inWord = true;
+  }
+  flush();
+  return tokens;
+}
+function parseSegment(segment) {
+  const tokens = tokenize2(segment);
+  let i = 0;
+  while (i < tokens.length) {
+    const word = tokens[i].value;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || WRAPPERS.has(word)) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i + 2 >= tokens.length)
+    return null;
+  if (basename10(tokens[i].value) !== "gh")
+    return null;
+  if (tokens[i + 1].value !== "pr")
+    return null;
+  const action = tokens[i + 2].value;
+  if (action !== "create" && action !== "edit")
+    return null;
+  let title;
+  let titleDynamic = false;
+  let repo;
+  let ref;
+  let dryRun = false;
+  let afterDash = false;
+  for (let j = i + 3;j < tokens.length; j++) {
+    const tok = tokens[j];
+    const w = tok.value;
+    if (!afterDash && w === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && w.startsWith("-") && w !== "-") {
+      if (w === "--dry-run") {
+        dryRun = true;
+        continue;
+      }
+      if (w === "-t" || w === "--title") {
+        const next = tokens[++j];
+        if (next) {
+          title = next.value;
+          titleDynamic = next.dynamic;
+        }
+        continue;
+      }
+      if (w.startsWith("--title=") || w.startsWith("-t=")) {
+        title = w.slice(w.indexOf("=") + 1);
+        titleDynamic = tok.dynamic;
+        continue;
+      }
+      if (w === "-R" || w === "--repo") {
+        const next = tokens[++j];
+        if (next && !next.dynamic)
+          repo = next.value;
+        continue;
+      }
+      if (w.startsWith("--repo=") || w.startsWith("-R=")) {
+        if (!tok.dynamic)
+          repo = w.slice(w.indexOf("=") + 1);
+        continue;
+      }
+      if (VALUE_FLAGS.has(w)) {
+        j++;
+        continue;
+      }
+      continue;
+    }
+    if (ref === undefined && !tok.dynamic)
+      ref = w;
+  }
+  if (action === "create" && dryRun)
+    return null;
+  if (action === "edit" && title === undefined)
+    return null;
+  return { action, title, titleDynamic, repo, ref };
+}
+function parseGhPrCommand(script) {
+  let match = null;
+  for (const segment of splitSegments(script)) {
+    const parsed = parseSegment(segment);
+    if (parsed)
+      match = parsed;
+  }
+  return match;
+}
+function extractPrFromOutput(text) {
+  let match = null;
+  for (const hit of text.matchAll(/https?:\/\/[^\s/]+\/[^/\s]+\/[^/\s]+\/pull\/(\d+)/g)) {
+    const number = Number.parseInt(hit[1], 10);
+    if (Number.isInteger(number) && number > 0)
+      match = { number, url: hit[0] };
+  }
+  return match;
+}
+function extractPrNumberFromRef(ref) {
+  if (!ref)
+    return null;
+  const bare = ref.match(/^#?(\d+)$/);
+  if (bare)
+    return Number.parseInt(bare[1], 10);
+  const url = ref.match(/\/pull\/(\d+)(?:[/?#]|$)/);
+  return url ? Number.parseInt(url[1], 10) : null;
+}
+function succeededOutput(toolResult) {
+  let output = "";
+  if (toolResult && typeof toolResult === "object") {
+    const result = toolResult;
+    const type = result.resultType ?? result.result_type;
+    if (typeof type === "string" && type !== "success")
+      return null;
+    const text = result.textResultForLlm ?? result.text_result_for_llm;
+    if (typeof text === "string")
+      output = text;
+  } else if (typeof toolResult === "string") {
+    output = toolResult;
+  }
+  const exit = output.match(/<(?:exited with exit code|shellId:[^>\n]*completed with exit code)\s+(\d+)>/);
+  if (exit && exit[1] !== "0")
+    return null;
+  return output;
+}
+function viewPr(cwd, ref, repo) {
+  const args = ["pr", "view"];
+  if (ref)
+    args.push(ref);
+  if (repo)
+    args.push("--repo", repo);
+  args.push("--json", "number,title,url");
+  try {
+    const raw = execFileSync5("gh", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: 1e4,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const parsed = JSON.parse(raw);
+    if (!Number.isInteger(parsed?.number) || parsed.number <= 0)
+      return null;
+    if (typeof parsed?.title !== "string" || !parsed.title.trim())
+      return null;
+    return {
+      number: parsed.number,
+      title: parsed.title,
+      url: typeof parsed.url === "string" ? parsed.url : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+async function run6(env = process.env) {
+  if (env.FACTORY_COORDINATOR === "0")
+    return;
+  const taskId = env.FACTORY_TASK;
+  const role = env.FACTORY_ROLE;
+  const file = env.FACTORY_FILE;
+  if (!taskId || !role || !file || !TASK_ROLES.has(role))
+    return;
+  const input = JSON.parse(readFileSync7(0, "utf8"));
+  if (!input || typeof input !== "object")
+    return;
+  const toolName = input.toolName ?? input.tool_name;
+  if (toolName !== "bash" && toolName !== "Bash")
+    return;
+  const rawArgs = input.toolArgs ?? input.tool_input;
+  const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+  if (!args || typeof args !== "object" || typeof args.command !== "string")
+    return;
+  const output = succeededOutput(input.toolResult ?? input.tool_result);
+  if (output === null)
+    return;
+  const parsed = parseGhPrCommand(args.command);
+  if (!parsed)
+    return;
+  const factory = JSON.parse(readFileSync7(file, "utf8"));
+  const task = (factory?.tasks ?? []).find((candidate) => candidate?.id === taskId);
+  if (!task)
+    return;
+  const worker = task.workers && Object.hasOwn(task.workers, role) ? task.workers[role] : undefined;
+  const session = hookSession(input);
+  if (typeof worker?.session === "string" && worker.session && session && worker.session !== session)
+    return;
+  const fromOut = extractPrFromOutput(output);
+  let number = fromOut?.number ?? (parsed.action === "edit" ? extractPrNumberFromRef(parsed.ref) : null);
+  let prUrl = fromOut?.url;
+  let title = parsed.title && !parsed.titleDynamic ? parsed.title : undefined;
+  if (!number || !title) {
+    const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : process.cwd();
+    const viewed = viewPr(cwd, parsed.ref ?? (number ? String(number) : undefined), parsed.repo);
+    if (viewed) {
+      number = viewed.number;
+      title = viewed.title;
+      prUrl = prUrl ?? viewed.url;
+    }
+  }
+  if (!number || !title)
+    return;
+  const name = workerName({ role, ref: `#${number}`, summary: title });
+  if (worker?.name === name)
+    return;
+  const values = {
+    task: taskId,
+    workers: JSON.stringify({ [role]: { name } })
+  };
+  if (task.feedback && task.feedback.acknowledged_id === task.feedback.id) {
+    values["expected-revision"] = String(task.revision ?? 0);
+    values["feedback-id"] = task.feedback.id;
+  }
+  await Promise.resolve().then(() => init_tasks());
+  try {
+    await update(file, values, { source: "coordinator" });
+  } catch {}
+  const data = {
+    role,
+    name,
+    pr_number: number,
+    pr_title: title
+  };
+  if (prUrl)
+    data.pr = prUrl;
+  const pane = env.REX_BLOCK || worker?.pane;
+  if (typeof pane === "string" && pane)
+    data.pane = pane;
+  if (typeof worker?.window === "string" && worker.window)
+    data.window = worker.window;
+  await Promise.resolve().then(() => init_broker());
+  await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
+}
+async function main15(_argv) {
+  try {
+    await run6();
+  } catch {}
+}
+var TASK_ROLES, WRAPPERS, VALUE_FLAGS;
+var init_pr_title = __esm(() => {
+  init_gate();
+  init_worker_name();
+  TASK_ROLES = new Set(["investigation", "implementation", "review"]);
+  WRAPPERS = new Set(["env", "command", "exec", "time", "nohup"]);
+  VALUE_FLAGS = new Set([
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-B",
+    "--base",
+    "-H",
+    "--head",
+    "-a",
+    "--assignee",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "-p",
+    "--project",
+    "-r",
+    "--reviewer",
+    "-T",
+    "--template",
+    "--recover",
+    "--add-assignee",
+    "--remove-assignee",
+    "--add-label",
+    "--remove-label",
+    "--add-project",
+    "--remove-project",
+    "--add-reviewer",
+    "--remove-reviewer",
+    "--remove-milestone"
+  ]);
+});
+
 // plugins/factory/skills/lifecycle/factory.ts
 var commands2 = {
   write: () => Promise.resolve().then(() => (init_tasks(), exports_tasks)),
@@ -7394,7 +7798,8 @@ var commands2 = {
 var hooks = {
   guard: () => Promise.resolve().then(() => (init_guard(), exports_guard)),
   attention: () => Promise.resolve().then(() => (init_attention2(), exports_attention)),
-  stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook))
+  stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
+  "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
 var usage7 = `Run a factory command.
 
@@ -7414,11 +7819,12 @@ Commands:
   session-metrics FILE      Count the events of the factory sessions
   migrate                   Move legacy handoffs into a factory file
   pr-watch                  Watch a pull request
-  hook guard|attention|stop Run a Copilot hook (the payload comes on stdin)
+  hook guard|attention|stop|pr-title
+                            Run a Copilot hook (the payload comes on stdin)
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main15(argv) {
+async function main16(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
     (name === undefined ? console.error : console.log)(usage7);
@@ -7429,12 +7835,12 @@ async function main15(argv) {
     const [hook, ...args] = rest;
     const load = hooks[hook ?? ""];
     if (!load) {
-      console.error(`Unknown hook "${hook ?? ""}". Use guard, attention or stop.`);
+      console.error(`Unknown hook "${hook ?? ""}". Use guard, attention, stop or pr-title.`);
       process.exitCode = 2;
       return;
     }
     await (await load()).main(args);
-    if (hook === "attention")
+    if (hook === "attention" || hook === "pr-title")
       process.exit(0);
     return;
   }
@@ -7455,4 +7861,4 @@ ${usage7}`);
     process.exitCode = 1;
   }
 }
-await main15(process.argv.slice(2));
+await main16(process.argv.slice(2));

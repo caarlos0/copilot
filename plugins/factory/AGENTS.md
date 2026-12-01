@@ -253,6 +253,24 @@ not unwrap a launcher script). It allows every other call and any call it cannot
 parse. The script path comes from `PLUGIN_ROOT`. If no root variable is set, the
 hook allows the call and prints a warning on stderr.
 
+`hooks.json` also ships a `postToolUse` hook (`factory.mjs hook pr-title`,
+`matcher: "bash"`). A shell guard exits 0 at once unless `FACTORY_TASK`,
+`FACTORY_ROLE`, and `FACTORY_FILE` are set and the payload mentions `gh` and
+`pr`. The hook acts only for a factory task worker (`investigation`,
+`implementation`, `review`; skipped when the factory file records a different
+session for that role or `FACTORY_COORDINATOR=0`), and only after a successful
+`gh pr create` (not `--dry-run`) or `gh pr edit` with `-t`/`--title`. It reads
+the PR number and title from the command and `toolResult.textResultForLlm`, or
+runs one `gh pr view --json number,title,url` when either is absent or uses
+shell expansion. It computes `#N: Title (role)` with `worker-name`, writes
+`workers.<role>.name` through the shared `tasks.ts` writer when the name
+changed, and emits `worker.renamed` (source `pr-title`, with `role`, `name`,
+`pr_number`, `pr_title`, and optional `pr`, `pane`, `window`). Workers never
+run `rex` commands (and their sandbox blocks the Rex socket), so the hook does
+not rename the Rex tab itself; the `worker.renamed` event wakes the coordinator
+to rename the Rex tab and send `/rename` to the idle pane. It always exits 0
+and prints nothing on stdout. Tests are in `hooks/pr-title.test.ts`.
+
 Every worker brief starts with this literal path rule. Each per-worker
 `worker.instructions.md` puts it first in its body, after the `applyTo: "**"`
 front matter (never buried in a shared file):
@@ -540,7 +558,7 @@ totals of a long session are cumulative over its whole life.
 The factory waits with `factory.mjs broker wait`. The broker keeps one
 append-only JSONL log, `<owner.repo>-factory-events.jsonl` (mode 0600), beside
 the factory file. Events are typed notifications (`task.moved`, `task.updated`,
-`feedback.pending`, `budget.updated`, `limits.updated`, `lever.updated`, `models.updated`, `efforts.updated`, `worker.result`, `worker.blocked`, `pr.merged`, `attention.requested`, `attention.resolved`, `stop.recorded`, `stop.dismissed`, `improve.proposed`, `improve.decided`; `rule.due` and `reconcile.due` are computed by
+`feedback.pending`, `budget.updated`, `limits.updated`, `lever.updated`, `models.updated`, `efforts.updated`, `worker.result`, `worker.blocked`, `worker.renamed`, `pr.merged`, `attention.requested`, `attention.resolved`, `stop.recorded`, `stop.dismissed`, `improve.proposed`, `improve.decided`; `rule.due` and `reconcile.due` are computed by
 `wait --due` and never stored), each with a `source`. A cursor is a byte offset,
 so no event is lost between two `wait` calls. `factory.mjs write` emits after every
 successful write (source `coordinator`, or `dashboard` for operator moves). The
@@ -746,7 +764,8 @@ or scheduled rule remains actionable.
 ## Generated modules
 
 All factory code is TypeScript, checked with `strict` on: the modules in
-`skills/lifecycle/` and the hooks `guard`, `attention` and `stop-hook` in `hooks/`.
+`skills/lifecycle/` and the hooks `guard`, `attention`, `stop-hook`, and
+`pr-title` in `hooks/`.
 Edit the `.ts`, run `bun run build` in `plugins/factory`, and commit the `.ts` and
 the two generated bundles together. Do not edit a `.mjs` file. Only two `.mjs`
 files are committed, and both are generated:
@@ -762,7 +781,7 @@ needs no sibling file, no Bun and no `node_modules`. It loads the module of each
 command with `await import()` only when the command runs. The commands are
 `write` (the writer, in `tasks.ts`), `broker`, `reconcile`, `serve`, `worktree`,
 `worker-name`, `shot`, `archive`, `session-metrics`, `migrate` and `pr-watch`.
-`hook guard|attention|stop` runs a hook. Each module exports `main(argv)`, and the
+`hook guard|attention|stop|pr-title` runs a hook. Each module exports `main(argv)`, and the
 dispatcher calls it. A module has no `process.argv[1]` guard. An unknown first
 argument prints the usage and exits 2. Hooks, docs, usage text and tests call
 `factory.mjs`. Tests import the `.ts` sources, or spawn `factory.mjs`. The process

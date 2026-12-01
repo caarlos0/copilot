@@ -22,6 +22,7 @@ const hooks: Record<string, Command> = {
   guard: () => import("../../hooks/guard.ts"),
   attention: () => import("../../hooks/attention.ts"),
   stop: () => import("../../hooks/stop-hook.ts"),
+  "pr-title": () => import("../../hooks/pr-title.ts"),
 };
 
 const usage = `Run a factory command.
@@ -42,7 +43,8 @@ Commands:
   session-metrics FILE      Count the events of the factory sessions
   migrate                   Move legacy handoffs into a factory file
   pr-watch                  Watch a pull request
-  hook guard|attention|stop Run a Copilot hook (the payload comes on stdin)
+  hook guard|attention|stop|pr-title
+                            Run a Copilot hook (the payload comes on stdin)
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
@@ -58,13 +60,13 @@ async function main(argv: string[]) {
     const [hook, ...args] = rest;
     const load = hooks[hook ?? ""];
     if (!load) {
-      console.error(`Unknown hook "${hook ?? ""}". Use guard, attention or stop.`);
+      console.error(`Unknown hook "${hook ?? ""}". Use guard, attention, stop or pr-title.`);
       process.exitCode = 2;
       return;
     }
     await (await load()).main(args);
-    // The attention hook must not keep the process alive.
-    if (hook === "attention") process.exit(0);
+    // The attention and pr-title hooks must not keep the process alive.
+    if (hook === "attention" || hook === "pr-title") process.exit(0);
     return;
   }
   const load = Object.hasOwn(commands, name) ? commands[name] : undefined;

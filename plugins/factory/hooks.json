@@ -20,6 +20,14 @@
         "timeoutSec": 25
       }
     ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "matcher": "bash",
+        "bash": "[ -n \"$FACTORY_TASK\" ] && [ -n \"$FACTORY_ROLE\" ] && [ -n \"$FACTORY_FILE\" ] || exit 0; input=$(cat); case \"$input\" in *gh*pr*) ;; *) exit 0 ;; esac; command -v node >/dev/null || exit 0; root=\"${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$COPILOT_PLUGIN_ROOT}}\"; [ -f \"$root/skills/lifecycle/factory.mjs\" ] || exit 0; printf '%s' \"$input\" | node \"$root/skills/lifecycle/factory.mjs\" hook pr-title; exit 0",
+        "timeoutSec": 25
+      }
+    ],
     "permissionRequest": [
       {
         "type": "command",

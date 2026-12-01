@@ -1497,13 +1497,15 @@ pass its output as one quoted argument: `--name "$NAME"`.
 - Length: the whole name is at most 100 characters, the Copilot limit. A long
   title ends with `…`; the number (ref) and the role never get cut. The helper
   removes quotes and newlines.
-- Rename on PR open: start with the issue number and title. Once the PR is open,
-  compute the new name with `factory.mjs worker-name --role implementation --ref '#PR' --summary 'PR title'`.
-  Send `/rename <new name>` to the idle implementation pane with `rex send`
-  (after verifying pane identity), rename the Rex tab with
-  `rex window rename -s "$REX_SESSION" "$WINDOW_ID" "$NEW_NAME"`, and update
-  `workers.implementation.name` in the factory file. On any later relaunch,
-  pass the new `--name "$NEW_NAME"`.
+- Rename on PR open or title edit: start with the issue number and title.
+  When a worker runs `gh pr create` or `gh pr edit` with `-t`/`--title`, the
+  `postToolUse` hook (`factory.mjs hook pr-title`) computes the new name with
+  `worker-name`, writes `workers.<role>.name`, and emits `worker.renamed`.
+  Workers never run `rex` commands, so on `worker.renamed` (or when you see a
+  new PR directly), rename the Rex tab with
+  `rex window rename -s "$REX_SESSION" "$WINDOW_ID" "$NEW_NAME"`, and send
+  `/rename <new name>` to the idle worker pane with `rex send` (after verifying
+  pane identity). On any later relaunch, pass the new `--name "$NEW_NAME"`.
 
 ```sh
 NAME=$(node /abs/path/to/factory.mjs worker-name --role review --ref '#57' --summary 'Add retry to pr-watch')
@@ -1587,6 +1589,7 @@ the cursor. Each event has `id`, `at`, `type`, `task`, `source`, and `data`:
 | `feedback.pending` | `factory.mjs write` on a dashboard move | `feedback_id` |
 | `worker.result` | a worker after each result write | `role`, `outcome`, `head`, `result`, `feedback_id`, `summary` |
 | `worker.blocked` | a worker that cannot continue | `role`, `reason` |
+| `worker.renamed` | the `postToolUse` hook (`--source pr-title`) after a worker runs `gh pr create` or `gh pr edit` with a title change | `role`, `name`, `pr_number`, `pr_title`, optional `pr`, `pane`, `window` |
 | `pr.merged` | the implementation worker after its final `merged: true` result | `role`, `pr`, `merge_commit`, `head` |
 | `attention.requested` | a hook (`--source attention`) when a Copilot session waits for the user; no `--task` | `session`, `kind` (`permission`, `sandbox-bypass`, `ask-user`; `other` is accepted for old logs but no hook writes it), `text` (at most 2000 characters), optional `role`, `pane`, `options` (strings; only `ask-user` has them, because no hook payload holds the rows of a permission prompt; the dashboard adds the one `sandbox-bypass` option itself) |
 | `attention.resolved` | a hook (`--source attention`) when that wait ends; no `--task` | `session` |
@@ -1642,6 +1645,8 @@ Rules:
    read the result file named in `data.result`. Verify its feedback ID and
    evidence, mirror it with `factory.mjs write`, then write the state change.
    The event is a hint. The result file and Git are the evidence. For a
+   `worker.renamed`, rename the Rex tab (`rex window rename`) and send
+   `/rename <name>` to the idle pane after you verify pane identity. For a
    `pr.merged`, follow "Merge" and "Release panes": verify, resolve, release,
    and re-arm at once.
 5. `--due` also returns `rule.due` when an enabled rule with `every` is due

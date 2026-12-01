@@ -44,6 +44,7 @@ const eventTypes = {
   "task.updated": { task: true, data: ["revision"] },
   "worker.result": { task: true, data: ["role", "outcome"] },
   "worker.blocked": { task: true, data: ["role", "reason"] },
+  "worker.renamed": { task: true, data: ["role", "name"] },
   "pr.merged": { task: true, data: ["pr", "merge_commit"] },
   "feedback.pending": { task: true, data: ["feedback_id"] },
   "budget.updated": { task: false, data: ["max_parallel_workers"] },
@@ -160,6 +161,10 @@ function validateEvent({ type, task, source, data }: { type: string; task: strin
   }
   if (type === "worker.result" && !workerOutcomes.includes(data.outcome)) {
     throw new UsageError(`worker.result outcome must be one of: ${workerOutcomes.join(", ")}.`);
+  }
+  if (type === "worker.renamed") {
+    if (typeof data.role !== "string" || data.role === "") throw new UsageError('worker.renamed data "role" must be a non-empty string.');
+    if (typeof data.name !== "string" || data.name === "") throw new UsageError('worker.renamed data "name" must be a non-empty string.');
   }
   if (type.startsWith("attention.")) validateAttention(type, data);
   if (type.startsWith("improve.")) validateImprove(type, data);

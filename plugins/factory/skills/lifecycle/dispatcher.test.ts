@@ -37,7 +37,7 @@ for (const [args, status, text] of commands) {
   });
 }
 
-for (const hook of ["guard", "attention", "stop"]) {
+for (const hook of ["guard", "attention", "stop", "pr-title"]) {
   test(`hook ${hook} allows an empty payload`, () => {
     const { status, stdout, stderr } = run(["hook", hook], "{}");
     assert.equal(status, 0, stderr);
