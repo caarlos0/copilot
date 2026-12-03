@@ -587,6 +587,16 @@ function githubKind(value, kind, field) {
   }
   return url.href;
 }
+function taskSlug(title) {
+  return title.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
+}
+function validateTaskId(value, field = "id") {
+  const id = text(value, field).trim();
+  if (id.length > maxTaskIdLength || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes("..")) {
+    throw new Error(`${field} must start with a letter or digit, contain no '..', and use at most ${maxTaskIdLength} letters, digits, dots, underscores, or hyphens.`);
+  }
+  return id;
+}
 function fullSHA(value, field) {
   if (value != null && !/^[a-f0-9]{40}$/.test(value)) {
     throw new Error(`${field} must be a full 40-character lowercase commit SHA or null.`);
@@ -977,7 +987,7 @@ function countByState(tasks) {
     counts[task.state] += 1;
   return counts;
 }
-var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
+var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskNoteLength = 4000, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
 var init_factory_data = __esm(() => {
   states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"];
   transitions = {
@@ -2731,7 +2741,7 @@ async function announce(file, source, events) {
     }
   }
 }
-async function writeFactory(file, values, operator, source) {
+async function writeFactory(file, values, operator, source, createOnly = false) {
   const original = await readOptional(file);
   const isNew = original === null;
   const now = new Date().toISOString();
@@ -2857,6 +2867,9 @@ async function writeFactory(file, values, operator, source) {
   const directory = archiveDirectory(file);
   const restoring = values.restore === true;
   const live = values.task !== undefined && tasks.some((task) => task.id === values.task);
+  if (createOnly && live) {
+    throw new ConflictError(`Task ${values.task} already exists.`);
+  }
   if (restoring) {
     if (values.task === undefined || values.state !== "initial" || typeof values.note !== "string" || !values.note.trim()) {
       throw new Error("--restore needs --task ID, --state initial, and --note WHY.");
@@ -3154,7 +3167,7 @@ async function takeLock(lockFile) {
   }
   throw new ConflictError("Factory write is locked by another writer. Read the factory again before you try again.");
 }
-async function update(file, values, { operator = false, source = operator ? "dashboard" : "coordinator" } = {}) {
+async function update(file, values, { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false } = {}) {
   try {
     file = await realpath3(file);
   } catch (error) {
@@ -3165,7 +3178,7 @@ async function update(file, values, { operator = false, source = operator ? "das
   const lockFile = `${file}.write.lock`;
   const lock = await takeLock(lockFile);
   try {
-    return await writeFactory(file, values, operator, source);
+    return await writeFactory(file, values, operator, source, createOnly);
   } finally {
     try {
       await lock.close();
@@ -4883,9 +4896,9 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return Buffer.concat(chunks).toString("utf8");
   }
   const readJSONBody = async (request) => JSON.parse(await readBody(request, "application/json"));
-  async function write(file, values, operator = true) {
+  async function write(file, values, operator = true, createOnly = false) {
     try {
-      return await update(await localFile(file), values, { operator, source: "dashboard" });
+      return await update(await localFile(file), values, { operator, source: "dashboard", createOnly });
     } catch (error) {
       if (error instanceof ConflictError)
         throw new HttpError(409, error.message);
@@ -4893,6 +4906,63 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
         throw error;
       throw new HttpError(400, errorMessage2(error));
     }
+  }
+  async function createTask(request, file) {
+    const body = await readJSONBody(request);
+    const allowed = ["title", "id", "issue", "pr", "note"];
+    if (!isObject(body) || Object.keys(body).some((key) => !allowed.includes(key)) || typeof body.title !== "string" || !body.title.trim() || ["id", "issue", "pr", "note"].some((key) => body[key] !== undefined && body[key] !== null && typeof body[key] !== "string")) {
+      throw new HttpError(400, "The request needs a title that is not empty. The id, issue, pr, and note fields are optional strings.");
+    }
+    const title = body.title.trim();
+    if (title.length > maxTaskTitleLength) {
+      throw new HttpError(400, `Title must be at most ${maxTaskTitleLength} characters.`);
+    }
+    const rawId = typeof body.id === "string" ? body.id.trim() : "";
+    let id;
+    if (rawId) {
+      try {
+        id = validateTaskId(rawId, "Task ID");
+      } catch (error) {
+        throw new HttpError(400, errorMessage2(error));
+      }
+    } else {
+      id = taskSlug(title);
+      if (!id)
+        throw new HttpError(400, "Enter a task ID. The server cannot build an ID from this title.");
+    }
+    let issue = null;
+    if (typeof body.issue === "string" && body.issue.trim()) {
+      try {
+        issue = issueURL(body.issue.trim(), "Issue URL");
+      } catch (error) {
+        throw new HttpError(400, errorMessage2(error));
+      }
+    }
+    let pr = null;
+    if (typeof body.pr === "string" && body.pr.trim()) {
+      try {
+        pr = prURL(body.pr.trim(), "Pull request URL");
+      } catch (error) {
+        throw new HttpError(400, errorMessage2(error));
+      }
+    }
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+    if (note.length > maxTaskNoteLength) {
+      throw new HttpError(400, `Note must be at most ${maxTaskNoteLength} characters.`);
+    }
+    await loadFactory(file);
+    const values = {
+      task: id,
+      title,
+      state: "initial",
+      issue: issue ?? "null",
+      "next-action": "Start the investigation worker"
+    };
+    if (pr)
+      values.pr = pr;
+    if (note)
+      values.details = JSON.stringify({ note });
+    return write(file, values, false, true);
   }
   async function moveTask(request, file) {
     const body = await readJSONBody(request);
@@ -5135,7 +5205,9 @@ p{margin:0;color:#f87171}
         url.searchParams.delete("token");
         return loginPage(response, url.pathname === "/login" ? "/" : safeNext(url.pathname + url.search), queryToken);
       }
-      if (request.method === "POST" && url.pathname === "/api/move") {
+      if (request.method === "POST" && url.pathname === "/api/tasks") {
+        send(response, 201, await createTask(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/move") {
         send(response, 200, await moveTask(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/settings") {
         send(response, 200, await setSettings(request, url.searchParams.get("file")));
@@ -5148,7 +5220,7 @@ p{margin:0;color:#f87171}
       } else if (request.method === "POST" && url.pathname === "/api/stops/cause-task") {
         send(response, 200, await createStopCauseTask(request, url.searchParams.get("file")));
       } else if (request.method !== "GET") {
-        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
+        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
       } else if (url.pathname === "/" || url.pathname === "/dashboard.html") {
         await sendAsset(request, response, "dashboard.html", "text/html; charset=utf-8");
       } else if (url.pathname === "/dashboard.mjs") {

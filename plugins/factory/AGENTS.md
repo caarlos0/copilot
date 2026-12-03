@@ -416,7 +416,7 @@ The dashboard sorts and groups factories in the sidebar with `compareFactories`
 and `factorySection` in `factory-data.ts`. `paused`, `blocked`, and `finished`
 show in the Find work panel note ("Scheduled rules do not run while the factory
 is ..."). The dashboard opens task lists, and the read-only "Find work" rules and
-skipped list, in one panel docked on the right edge. The dashboard can move a task back or
+skipped list, in one panel docked on the right edge. The dashboard can create a task in `initial` through the "Create task" button in the header, the `ga` keybind (`g` then `a`), or the Cmd+K palette. The form takes a required title, an optional ID (built as a slug from the title when empty), an optional issue URL, an optional PR URL, and an optional note stored in `details.note`. It sends `POST /api/tasks?file=` (same-origin JSON) and writes through the shared writer with `--next-action "Start the investigation worker"`. The server rejects duplicate IDs (409), archived matches, duplicate URLs, and invalid IDs, and emits the existing `task.moved` event with source `dashboard`. The dashboard can move a task back or
 directly to `resolved` with an operator comment. Manual resolution requires a
 non-merge outcome. It does not merge or close GitHub items. The factory does not archive resolved
 tasks with pending feedback. Archived tasks go to

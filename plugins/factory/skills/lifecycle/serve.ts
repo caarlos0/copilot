@@ -8,7 +8,10 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import writeFileAtomic from "write-file-atomic";
-import { briefName as checkBriefName, countByState, isObject, modelRoles, validate } from "./factory-data.ts";
+import {
+  briefName as checkBriefName, countByState, isObject, issueURL, maxTaskNoteLength, maxTaskTitleLength,
+  modelRoles, prURL, taskSlug, validate, validateTaskId,
+} from "./factory-data.ts";
 import type { Factory, Worker } from "./factory-data.ts";
 import { resolveAttention, scanStamp, sendAnswer } from "./attention.ts";
 import type { AttentionItem } from "./attention.ts";
@@ -453,14 +456,71 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
   const readJSONBody = async (request: IncomingMessage): Promise<any> =>
     JSON.parse(await readBody(request, "application/json"));
 
-  async function write(file: string | null, values: Json, operator = true) {
+  async function write(file: string | null, values: Json, operator = true, createOnly = false) {
     try {
-      return await update(await localFile(file), values, { operator, source: "dashboard" });
+      return await update(await localFile(file), values, { operator, source: "dashboard", createOnly });
     } catch (error) {
       if (error instanceof ConflictError) throw new HttpError(409, error.message);
       if (errorCode(error)) throw error;
       throw new HttpError(400, errorMessage(error));
     }
+  }
+
+  async function createTask(request: IncomingMessage, file: string | null) {
+    const body = await readJSONBody(request);
+    const allowed = ["title", "id", "issue", "pr", "note"];
+    if (!isObject(body) || Object.keys(body).some((key) => !allowed.includes(key)) ||
+        typeof body.title !== "string" || !body.title.trim() ||
+        ["id", "issue", "pr", "note"].some((key) => body[key] !== undefined && body[key] !== null && typeof body[key] !== "string")) {
+      throw new HttpError(400, "The request needs a title that is not empty. The id, issue, pr, and note fields are optional strings.");
+    }
+    const title = body.title.trim();
+    if (title.length > maxTaskTitleLength) {
+      throw new HttpError(400, `Title must be at most ${maxTaskTitleLength} characters.`);
+    }
+    const rawId = typeof body.id === "string" ? body.id.trim() : "";
+    let id: string;
+    if (rawId) {
+      try {
+        id = validateTaskId(rawId, "Task ID");
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    } else {
+      id = taskSlug(title);
+      if (!id) throw new HttpError(400, "Enter a task ID. The server cannot build an ID from this title.");
+    }
+    let issue: string | null = null;
+    if (typeof body.issue === "string" && body.issue.trim()) {
+      try {
+        issue = issueURL(body.issue.trim(), "Issue URL");
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    }
+    let pr: string | null = null;
+    if (typeof body.pr === "string" && body.pr.trim()) {
+      try {
+        pr = prURL(body.pr.trim(), "Pull request URL");
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    }
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+    if (note.length > maxTaskNoteLength) {
+      throw new HttpError(400, `Note must be at most ${maxTaskNoteLength} characters.`);
+    }
+    await loadFactory(file);
+    const values: Json = {
+      task: id,
+      title,
+      state: "initial",
+      issue: issue ?? "null",
+      "next-action": "Start the investigation worker",
+    };
+    if (pr) values.pr = pr;
+    if (note) values.details = JSON.stringify({ note });
+    return write(file, values, false, true);
   }
 
   async function moveTask(request: IncomingMessage, file: string | null) {
@@ -726,7 +786,9 @@ p{margin:0;color:#f87171}
         url.searchParams.delete("token");
         return loginPage(response, url.pathname === "/login" ? "/" : safeNext(url.pathname + url.search), queryToken);
       }
-      if (request.method === "POST" && url.pathname === "/api/move") {
+      if (request.method === "POST" && url.pathname === "/api/tasks") {
+        send(response, 201, await createTask(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/move") {
         send(response, 200, await moveTask(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/settings") {
         send(response, 200, await setSettings(request, url.searchParams.get("file")));
@@ -739,7 +801,7 @@ p{margin:0;color:#f87171}
       } else if (request.method === "POST" && url.pathname === "/api/stops/cause-task") {
         send(response, 200, await createStopCauseTask(request, url.searchParams.get("file")));
       } else if (request.method !== "GET") {
-        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
+        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
       } else if (url.pathname === "/" || url.pathname === "/dashboard.html") {
         await sendAsset(request, response, "dashboard.html", "text/html; charset=utf-8");
       } else if (url.pathname === "/dashboard.mjs") {

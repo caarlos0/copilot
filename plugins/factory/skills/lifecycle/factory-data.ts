@@ -276,8 +276,31 @@ function githubKind(value: unknown, kind: string, field: string) {
   return url.href;
 }
 
-const issueURL = (value: unknown, field = "issue") => githubKind(value, "issues", field);
+export const issueURL = (value: unknown, field = "issue") => githubKind(value, "issues", field);
 export const prURL = (value: unknown, field = "pr") => githubKind(value, "pull", field);
+
+export const maxTaskIdLength = 80;
+export const maxTaskTitleLength = 300;
+export const maxTaskNoteLength = 4000;
+
+export function taskSlug(title: string) {
+  return title
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/, "");
+}
+
+export function validateTaskId(value: unknown, field = "id") {
+  const id = text(value, field).trim();
+  if (id.length > maxTaskIdLength || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes("..")) {
+    throw new Error(`${field} must start with a letter or digit, contain no '..', and use at most ${maxTaskIdLength} letters, digits, dots, underscores, or hyphens.`);
+  }
+  return id;
+}
 
 function fullSHA(value: unknown, field: string) {
   if (value != null && !/^[a-f0-9]{40}$/.test(value as string)) {

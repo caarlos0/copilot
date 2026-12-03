@@ -1882,7 +1882,7 @@ device. The server then requires a token and prints how to use it. See
 `AGENTS.md` for the rules.
 
 The page shows the flow with a task count per state, task lists, the read-only
-"Find work" panel, the "Waiting for you" list (an `ask_user` question has one button per option; the user's click, never the coordinator, types it into the pane; a proposed `improve` change has Accept and Decline buttons that record `improve.decided`), Move and Unblock, settings, a Cmd+K palette, and an `r` refresh key (see
+"Find work" panel, the "Waiting for you" list (an `ask_user` question has one button per option; the user's click, never the coordinator, types it into the pane; a proposed `improve` change has Accept and Decline buttons that record `improve.decided`), Create task (`ga`), Move and Unblock, settings, a Cmd+K palette, and an `r` refresh key (see
 `AGENTS.md`). It rereads the file every 30 seconds and shows saved state, not
 live worker status. The server accepts writes only from its own origin, with
 JSON, through the shared writer. Do not add a polling schedule only for the

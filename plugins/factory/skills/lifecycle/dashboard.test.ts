@@ -59,6 +59,11 @@ const settings = (url: string, body: unknown, file = factoryFile, headers: Recor
   headers: { Origin: new URL(url).origin, "Content-Type": "application/json", ...headers },
   body: JSON.stringify(body),
 });
+const createTaskReq = (url: string, body: unknown, file = factoryFile, headers: Record<string, string> = {}) => get(url, `/api/tasks?file=${encodeURIComponent(file)}`, {
+  method: "POST",
+  headers: { Origin: new URL(url).origin, "Content-Type": "application/json", ...headers },
+  body: JSON.stringify(body),
+});
 const unblocked = { task: "issue-5", state: "initial", comment: "This is now unblocked.", revision: 0 };
 
 test("serves the dashboard and the shared data module without caching", async (t) => {
@@ -762,6 +767,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     .map((id) => elements.get(id)));
   elements.get("settings-dialog").append(...["settings-title", "close-settings", "settings-body"].map((id) => elements.get(id)));
   elements.get("move-dialog").append(...["move-title", "close-move", "move-body"].map((id) => elements.get(id)));
+  elements.get("create-dialog").append(...["create-title", "close-create", "create-body"].map((id) => elements.get(id)));
   const location = new URL(`?file=${factoryFile}`, url);
   class ClockDate extends Date {
     constructor(...args: any[]) { super(...((args.length ? args : [now]) as [number])); }
@@ -2390,10 +2396,10 @@ test("Cmd+K and Ctrl+K toggle the task palette, and other dialogs keep it closed
   assert.equal(palette.open, false);
   ui.press("k", { ctrlKey: true });
   assert.equal(palette.open, true);
-  assert.equal(ui.get("palette-list").children.length, 5);
+  assert.equal(ui.get("palette-list").children.length, 6);
   palette.open = false;
 
-  for (const id of ["settings-dialog", "move-dialog"]) {
+  for (const id of ["settings-dialog", "move-dialog", "create-dialog"]) {
     ui.get(id).open = true;
     assert.equal(ui.press("k", { metaKey: true }).defaultPrevented, false, id);
     assert.equal(palette.open, false, id);
@@ -2580,12 +2586,12 @@ test("palette arrows wrap and Enter docks the task's list and focuses its row", 
   ui.press("k", { metaKey: true });
   const input = ui.get("palette-input");
   const options = () => ui.get("palette-list").children.map((option) => option["aria-selected"]);
-  assert.deepEqual(options(), ["true", "false", "false", "false", "false"]);
+  assert.deepEqual(options(), ["true", "false", "false", "false", "false", "false"]);
   assert.equal((await input.fire("keydown", { key: "ArrowUp" })).defaultPrevented, true);
-  assert.deepEqual(options(), ["false", "false", "false", "false", "true"]);
+  assert.deepEqual(options(), ["false", "false", "false", "false", "false", "true"]);
   await input.fire("keydown", { key: "ArrowDown" });
   await input.fire("keydown", { key: "ArrowDown" });
-  assert.deepEqual(options(), ["false", "true", "false", "false", "false"]);
+  assert.deepEqual(options(), ["false", "true", "false", "false", "false", "false"]);
 
   input.value = "issue-3";
   await input.fire("input");
@@ -2649,7 +2655,7 @@ test("the palette button opens the palette, but not over another dialog", async 
   const ui = await dashboard(t);
   await ui.get("open-palette").fire("click");
   assert.equal(ui.get("palette-dialog").open, true);
-  assert.equal(ui.get("palette-list").children.length, 5);
+  assert.equal(ui.get("palette-list").children.length, 6);
   ui.get("palette-dialog").open = false;
   ui.get("move-dialog").open = true;
   await ui.get("open-palette").fire("click");
@@ -3799,5 +3805,144 @@ test("history shows model and cost chips across investigation, implementation, a
   const [, startedStep] = newRow.querySelector("ol").children;
   assert.doesNotMatch(startedStep.textContent, /0 in \/ 0 out|claude-sonnet-5\.5/, "Zero-usage session shows no fake cost or unbilled model.");
   assert.doesNotMatch(newRow.querySelector(".chips").textContent, /Tokens: 0 in \/ 0 out/, "Header hides empty zero-token chip.");
+});
+
+test("POST /api/tasks creates tasks in initial, emits dashboard task.moved, and validates input", async (t) => {
+  const { url, directory } = await server(t);
+
+  // Derived slug from title
+  const derived = await createTaskReq(url, { title: "Fix café login bug!" });
+  assert.equal(derived.status, 201);
+  const body = await derived.json() as Json;
+  const created = body.tasks.find((item: Json) => item.id === "fix-cafe-login-bug");
+  assert.ok(created);
+  assert.equal(created.state, "initial");
+  assert.equal(created.title, "Fix café login bug!");
+  assert.equal(created.next_action, "Start the investigation worker");
+  assert.deepEqual(created.details, {});
+
+  const eventsFile = join(directory, "owner.repo-factory-events.jsonl");
+  const events = (await readFile(eventsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(events.some((ev: Json) => ev.type === "task.moved" && ev.task === "fix-cafe-login-bug" && ev.source === "dashboard" && ev.data?.from === null && ev.data?.to === "initial"));
+
+  // Explicit ID with optional issue, PR, and note
+  const explicit = await createTaskReq(url, {
+    id: "custom-task-42",
+    title: "Add health check",
+    issue: "https://github.com/owner/repo/issues/42",
+    pr: "https://github.com/owner/repo/pull/43",
+    note: "Check timeout edge case.",
+  });
+  assert.equal(explicit.status, 201);
+  const explicitBody = await explicit.json() as Json;
+  const task42 = explicitBody.tasks.find((item: Json) => item.id === "custom-task-42");
+  assert.ok(task42);
+  assert.equal(task42.issue, "https://github.com/owner/repo/issues/42");
+  assert.equal(task42.pr, "https://github.com/owner/repo/pull/43");
+  assert.deepEqual(task42.details, { note: "Check timeout edge case." });
+
+  // Duplicate active ID returns 409
+  const duplicate = await createTaskReq(url, { id: "custom-task-42", title: "Another title" });
+  assert.equal(duplicate.status, 409);
+
+  // Duplicate issue URL returns 400
+  const dupIssue = await createTaskReq(url, { title: "Dup issue", issue: "https://github.com/owner/repo/issues/42" });
+  assert.equal(dupIssue.status, 400);
+
+  // Archived ID match returns 400
+  const archiveDir = join(directory, "owner.repo-factory-archive");
+  await mkdir(archiveDir, { recursive: true });
+  await writeFile(join(archiveDir, "2026-05-01.json"), JSON.stringify({
+    tasks: [{ id: "archived-one", title: "Old", issue: null, pr: null, state: "resolved" }],
+  }));
+  const archived = await createTaskReq(url, { id: "archived-one", title: "Reuse archived" });
+  assert.equal(archived.status, 400);
+
+  // Invalid inputs return 400; foreign origin returns 403
+  assert.equal((await createTaskReq(url, { title: "   " })).status, 400);
+  assert.equal((await createTaskReq(url, { title: "!!!" })).status, 400);
+  assert.equal((await createTaskReq(url, { id: "--flag", title: "Bad id" })).status, 400);
+  assert.equal((await createTaskReq(url, { id: "../escape", title: "Bad path" })).status, 400);
+  assert.equal((await createTaskReq(url, { id: "a/b", title: "Slash" })).status, 400);
+  assert.equal((await createTaskReq(url, { title: "Extra", extra: true })).status, 400);
+  assert.equal((await createTaskReq(url, { title: "Bad URL", issue: "not-a-url" })).status, 400);
+  assert.equal((await createTaskReq(url, { title: "Foreign" }, factoryFile, { Origin: "http://evil.example" })).status, 403);
+});
+
+test("Create task button, ga keybind, Cmd+K entry, and form submit work end-to-end", async (t) => {
+  const ui = await dashboard(t);
+  const dialog = ui.get("create-dialog");
+  assert.equal(dialog.open, false);
+
+  // Header button opens dialog and focuses title; Escape (cancel) closes
+  await ui.get("create-task").fire("click");
+  assert.equal(dialog.open, true);
+  assert.equal(ui.document.activeElement?.name, "title");
+  await dialog.fire("cancel");
+  assert.equal(dialog.open, false);
+
+  // ga keybind opens dialog; interrupted chord and modifiers do not
+  ui.press("g", { metaKey: true });
+  ui.press("a");
+  assert.equal(dialog.open, false);
+  ui.press("g");
+  ui.press("x");
+  ui.press("a");
+  assert.equal(dialog.open, false);
+  ui.press("g");
+  const ga = ui.press("a");
+  assert.equal(ga.defaultPrevented, true);
+  assert.equal(dialog.open, true);
+  await dialog.fire("cancel");
+  assert.equal(dialog.open, false);
+
+  // ga is ignored while typing in an input
+  ui.get("palette-dialog").open = true;
+  ui.document.activeElement = ui.get("palette-input");
+  ui.press("g");
+  ui.press("a");
+  assert.equal(dialog.open, false);
+  ui.get("palette-dialog").open = false;
+  ui.document.activeElement = null;
+
+  // Cmd+K palette lists Create task and runs it
+  ui.press("k", { metaKey: true });
+  const input = ui.get("palette-input");
+  input.value = "create task";
+  await input.fire("input");
+  assert.equal(ui.get("palette-list").children.length, 1);
+  assert.match(ui.get("palette-list").children[0].textContent, /Create task/);
+  await input.fire("keydown", { key: "Enter" });
+  assert.equal(ui.get("palette-dialog").open, false);
+  assert.equal(dialog.open, true);
+
+  // Form submit on Enter in title creates task and closes dialog
+  const form = ui.get("create-body").querySelector("form");
+  const titleInput = form.querySelectorAll("input").find((node: Json) => node.name === "title");
+  const idInput = form.querySelectorAll("input").find((node: Json) => node.name === "id");
+  const noteInput = form.querySelector("textarea");
+  titleInput.value = "Add create button";
+  await titleInput.fire("input");
+  assert.equal(idInput.placeholder, "add-create-button");
+  noteInput.value = "Initial note";
+  await form.fire("keydown", { key: "Enter", target: titleInput });
+  await form.submitted;
+  assert.equal(dialog.open, false);
+
+  // Task now appears in initial list
+  ui.run("choose('initial')");
+  const createdRow = ui.get("task-list").children.find((node: Json) => node.dataset.taskId === "add-create-button");
+  assert.ok(createdRow);
+  assert.match(createdRow.textContent, /Add create button/);
+
+  // Duplicate ID surfaces server error inline and keeps input
+  await ui.get("create-task").fire("click");
+  const form2 = ui.get("create-body").querySelector("form");
+  const title2 = form2.querySelectorAll("input").find((node: Json) => node.name === "title");
+  title2.value = "Add create button";
+  await form2.fire("submit");
+  assert.equal(dialog.open, true);
+  assert.match(form2.querySelector(".save-error").textContent, /already exists/i);
+  assert.equal(title2.value, "Add create button");
 });
 

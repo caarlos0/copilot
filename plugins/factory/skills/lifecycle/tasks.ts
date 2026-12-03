@@ -280,7 +280,7 @@ async function announce(file: string, source: string, events: WriteEvent[]) {
   }
 }
 
-async function writeFactory(file: string, values: Values, operator: boolean, source: string) {
+async function writeFactory(file: string, values: Values, operator: boolean, source: string, createOnly = false) {
   const original = await readOptional(file);
   const isNew = original === null;
   const now = new Date().toISOString();
@@ -395,6 +395,9 @@ async function writeFactory(file: string, values: Values, operator: boolean, sou
   const directory = archiveDirectory(file);
   const restoring = values.restore === true;
   const live = values.task !== undefined && tasks.some((task) => task.id === values.task);
+  if (createOnly && live) {
+    throw new ConflictError(`Task ${values.task} already exists.`);
+  }
   if (restoring) {
     if (values.task === undefined || values.state !== "initial" ||
         typeof values.note !== "string" || !values.note.trim()) {
@@ -738,7 +741,7 @@ async function takeLock(lockFile: string) {
 
 export async function update(
   file: string, values: Values,
-  { operator = false, source = operator ? "dashboard" : "coordinator" }: { operator?: boolean; source?: string } = {},
+  { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false }: { operator?: boolean; source?: string; createOnly?: boolean } = {},
 ) {
   try {
     file = await realpath(file);
@@ -749,7 +752,7 @@ export async function update(
   const lockFile = `${file}.write.lock`;
   const lock = await takeLock(lockFile);
   try {
-    return await writeFactory(file, values, operator, source);
+    return await writeFactory(file, values, operator, source, createOnly);
   } finally {
     try {
       await lock.close();
