@@ -57,7 +57,7 @@ an atomic `mkdir` of `<project>-<role>.lock` in the state directory and record
 the owner's Copilot session and terminal pane IDs inside it. If already
 claimed, verify the owner and send new work to that coordinator; do not start
 a second writer. Reclaim a lock only after verifying the previous owner has
-stopped, never just because the lock is old. If ownership is uncertain, stop
+stopped, never solely because the lock is old. If ownership is uncertain, stop
 and report the blocker. Release only your own lock when coordination stops.
 Before publishing a staged update, verify ownership and reread the canonical
 file. If it appeared or changed since the update was prepared, merge into its
@@ -234,7 +234,7 @@ caching, and retains the last valid snapshot with an error on failed reads.
 The server serves only the board assets, validated handoffs, and their
 referenced brief/result files. It does not inspect workers or grant monitoring
 authority. Update JSON when worker events arrive or during authorized
-scheduled passes; do not add a watcher or schedule just for the board.
+scheduled passes; do not add a watcher or schedule solely for the board.
 
 Use one shared server for all runs. Before reusing a listener, verify it is this
 server. When asked to keep it available, use the host's supported long-lived
@@ -347,10 +347,10 @@ to `rex window new`, not a worktree name or an ID such as `review-123` or
 Record the name and window ID, then verify both the launch's `--name` argument
 and the visible Rex label. For a `review` wrapper that cannot forward `--name`,
 record its generated Copilot name and use `/rename` only at a verified idle
-Copilot prompt; do not interrupt a review just to rename it. Keep the Rex tab
+Copilot prompt; do not interrupt a review only to rename it. Keep the Rex tab
 title correct from launch. Correct an existing tab with `rex window rename`
 using its recorded session/window IDs; do not restart or interrupt its worker
-just to fix the label.
+only to fix the label.
 
 Use `wt --pr N` for an existing PR. Keep `--sandbox`: `--yolo` skips tool
 permission prompts, not sandbox restrictions. Keep startup errors visible.
