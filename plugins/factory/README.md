@@ -1,7 +1,43 @@
 # factory
 
-A task factory for Copilot. Each task has a GitHub issue. Workers run as tabs
-in your Rex session. A dashboard shows the state of every task.
+A task factory for Copilot. Each task has a GitHub issue or runs as a local
+branch task. Workers run as tabs in your Rex session. A dashboard shows the
+state of every task.
+
+## How it works
+
+The `factory:general` coordinator delegates all work to Copilot workers in Rex
+tabs and records every task in `<owner.repo>-factory.json` under
+`~/.local/state/copilot-factory/`. Workers write atomic result files and wake
+the coordinator through typed broker events, with a 5-minute reconcile sweep as
+backstop. Lever's `autonomy-dial` gates merges, abnormal stops create
+root-cause tasks, and human prompts go straight to the dashboard.
+
+Editable source: [docs/how-it-works.html](docs/how-it-works.html).
+
+### Task lifecycle and merge authority
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/01-task-flow-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/figures/01-task-flow-light.png">
+  <img alt="Task lifecycle from initial through investigation, implementation, review, and resolved, with blocked as a side state and Lever autonomy-dial controlling merge authority." src="docs/figures/01-task-flow-light.png">
+</picture>
+
+### Coordinator, Rex workers, and single-file state
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/02-coordinator-workers-state-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/figures/02-coordinator-workers-state-light.png">
+  <img alt="Ownership boundaries between the factory:general coordinator, the single factory.json tracker, Rex worker tabs in one session, and the local flowchart dashboard." src="docs/figures/02-coordinator-workers-state-light.png">
+</picture>
+
+### Event broker, Jidoka stops, and human attention
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/03-broker-stops-attention-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/figures/03-broker-stops-attention-light.png">
+  <img alt="Three event paths: workers emit validated broker events to wake the single async waiter with a 5-minute reconcile backstop; abnormal stops create cause tasks and improve proposals; attention hooks route human prompts directly to the dashboard." src="docs/figures/03-broker-stops-attention-light.png">
+</picture>
 
 ## Install
 
@@ -27,21 +63,6 @@ Start the factory in a Rex session with `copilot --agent factory:general`.
 
 The agent preloads its private `lifecycle` skill, and the Lever skills
 `autonomy-dial` and `progress-contract`.
-
-## How it works
-
-A task moves through `initial`, `investigation`, `implementation`, `review`,
-and `resolved`. `blocked` is a side state. Every task has a GitHub issue.
-
-- Workers use Lever's brief template. Implementation workers use `pr-shepherd`.
-  Review workers use `cross-model-review`.
-- Lever's autonomy dial controls writes and merges. Without a merge grant, the
-  factory stays at L2 or below.
-- The factory keeps its state in `<owner.repo>-factory.json` in
-  `~/.local/state/copilot-factory/`.
-- Each abnormal stop (a blocked task, a quiet worker, a repeated prompt or
-  conflict) becomes one `stop.recorded` event and one cause task. The
-  `improve` worker reads the stops and proposes a prevention, not only a retry.
 
 ## Dashboard
 

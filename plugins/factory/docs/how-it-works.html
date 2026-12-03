@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en" data-default-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How the Factory Plugin Works</title>
+  <script>
+    (() => {
+      const root = document.documentElement, key = "infographic-theme", valid = (t) => t === "light" || t === "dark";
+      const requested = new URLSearchParams(location.hash.slice(1)).get("theme");
+      let saved = null;
+      try { saved = localStorage.getItem(key); } catch {}
+      const initial = [requested, saved, root.dataset.defaultTheme].find(valid);
+      if (initial) root.dataset.theme = initial;
+      const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      addEventListener("DOMContentLoaded", () => {
+        const button = document.getElementById("theme-toggle");
+        if (!button) return;
+        const label = () => { button.textContent = current() === "dark" ? "Use light theme" : "Use dark theme"; };
+        button.addEventListener("click", () => {
+          root.dataset.theme = current() === "dark" ? "light" : "dark";
+          try { localStorage.setItem(key, root.dataset.theme); } catch {}
+          label();
+        });
+        label();
+      });
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#ffffff, #0d1117);
+      --panel: light-dark(#f6f8fa, #161b22);
+      --band: light-dark(#eef2f6, #1c2128);
+      --line: light-dark(#d0d7de, #30363d);
+      --border-strong: light-dark(#8c959f, #6e7681);
+      --text: light-dark(#1f2328, #e6edf3);
+      --muted: light-dark(#57606a, #b1bac4);
+      --accent: light-dark(#0550ae, #79c0ff);
+      --success: light-dark(#116329, #56d364);
+      --attention: light-dark(#7d4e00, #e3b341);
+      --danger: light-dark(#a40e26, #ff7b72);
+      --done: light-dark(#6639ba, #d2a8ff);
+      --code: light-dark(#0550ae, #a5d6ff);
+      --tint-accent: light-dark(#edf5ff, #112238);
+      --tint-success: light-dark(#ecfdf3, #0f2419);
+      --tint-attention: light-dark(#fff8e6, #29200e);
+      --tint-danger: light-dark(#fff0f1, #2c1418);
+      --tint-done: light-dark(#f5f0ff, #201633);
+      --figure-bg: var(--bg);
+    }
+    :root[data-theme="light"] { color-scheme: light; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+    /* contrast:
+       text muted accent success attention danger done code on bg panel band;
+       text muted accent on tint-accent;
+       text muted success on tint-success;
+       text muted attention on tint-attention;
+       text muted danger on tint-danger;
+       text muted done on tint-done;
+    */
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, sans-serif; }
+    main { max-width: 1080px; margin: auto; padding: 32px 20px 64px; }
+    header { margin-bottom: 24px; }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin: 8px 0 14px; }
+    h2 { font-size: 20px; line-height: 1.3; margin: 0 0 10px; }
+    p { margin: 10px 0; }
+    .meta, figcaption, footer { color: var(--muted); font-size: 14px; }
+    .answer { border-left: 4px solid var(--accent); padding: 12px 18px; background: var(--panel); border-radius: 0 6px 6px 0; }
+    section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px; margin-bottom: 22px; min-width: 0; }
+    figure { margin: 16px 0 4px; }
+    .diagram { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--figure-bg); }
+    svg { display: block; width: 100%; min-width: 720px; height: auto; }
+    figcaption { margin-top: 10px; }
+    code { font: .9em ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--code); background: var(--band); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
+    .status { display: inline-block; border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; font-size: 13px; color: var(--text); background: var(--panel); }
+    .theme-toggle { float: right; font: inherit; font-size: 13px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+    footer { border-top: 1px solid var(--line); padding-top: 18px; overflow-wrap: anywhere; }
+
+    /* figure-styles:start */
+    .fig-bg { fill: var(--figure-bg); }
+    .band-neutral { fill: var(--panel); stroke: var(--line); stroke-width: 1.25; }
+    .band-dashed { fill: var(--panel); stroke: var(--border-strong); stroke-width: 1.25; stroke-dasharray: 6 4; }
+    .band-accent { fill: var(--tint-accent); stroke: var(--accent); stroke-width: 1.25; }
+    .band-success { fill: var(--tint-success); stroke: var(--success); stroke-width: 1.25; }
+    .band-attention { fill: var(--tint-attention); stroke: var(--attention); stroke-width: 1.25; }
+    .band-danger { fill: var(--tint-danger); stroke: var(--danger); stroke-width: 1.25; }
+    .band-done { fill: var(--tint-done); stroke: var(--done); stroke-width: 1.25; }
+
+    .node-neutral { fill: var(--panel); stroke: var(--border-strong); stroke-width: 1.5; }
+    .node-accent { fill: var(--tint-accent); stroke: var(--accent); stroke-width: 1.75; }
+    .node-success { fill: var(--tint-success); stroke: var(--success); stroke-width: 1.75; }
+    .node-attention { fill: var(--tint-attention); stroke: var(--attention); stroke-width: 1.75; }
+    .node-danger { fill: var(--tint-danger); stroke: var(--danger); stroke-width: 1.75; }
+    .node-done { fill: var(--tint-done); stroke: var(--done); stroke-width: 1.75; }
+    .node-inner { fill: var(--bg); stroke: var(--line); stroke-width: 1.25; }
+    .pill-bg { fill: var(--figure-bg); }
+    .pill-panel { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+    .pill-accent { fill: var(--tint-accent); stroke: var(--accent); stroke-width: 1; }
+    .pill-danger { fill: var(--tint-danger); stroke: var(--danger); stroke-width: 1; }
+    .pill-attention { fill: var(--tint-attention); stroke: var(--attention); stroke-width: 1; }
+
+    .fig-heading { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 16px; font-weight: 700; }
+    .section-tag { fill: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+    .section-tag-accent { fill: var(--accent); font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+    .section-tag-danger { fill: var(--danger); font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+    .section-tag-attention { fill: var(--attention); font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+    .section-tag-success { fill: var(--success); font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+
+    .node-title { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+    .node-title-left { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; }
+    .node-title-accent { fill: var(--accent); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+    .node-title-success { fill: var(--success); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+    .node-title-attention { fill: var(--attention); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+    .node-title-danger { fill: var(--danger); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+    .node-title-done { fill: var(--done); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+
+    .node-body { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 12px; text-anchor: middle; }
+    .node-body-left { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 12px; }
+    .node-muted { fill: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; text-anchor: middle; }
+    .node-muted-left { fill: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; }
+    .node-mono { fill: var(--code); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; text-anchor: middle; }
+    .node-mono-left { fill: var(--code); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+    .edge-label { fill: var(--muted); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+    .edge-label-accent { fill: var(--accent); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+    .edge-label-danger { fill: var(--danger); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+    .edge-label-attention { fill: var(--attention); font-family: system-ui, -apple-system, sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+
+    .edge { fill: none; stroke: var(--border-strong); stroke-width: 1.75; }
+    .edge-accent { fill: none; stroke: var(--accent); stroke-width: 1.75; }
+    .edge-success { fill: none; stroke: var(--success); stroke-width: 1.75; }
+    .edge-attention { fill: none; stroke: var(--attention); stroke-width: 1.75; }
+    .edge-danger { fill: none; stroke: var(--danger); stroke-width: 1.75; stroke-dasharray: 5 3; }
+    .edge-dashed { fill: none; stroke: var(--border-strong); stroke-width: 1.5; stroke-dasharray: 5 3; }
+
+    .arrow-neutral { fill: none; stroke: var(--border-strong); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-accent { fill: none; stroke: var(--accent); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-success { fill: none; stroke: var(--success); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-attention { fill: none; stroke: var(--attention); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-danger { fill: none; stroke: var(--danger); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    /* figure-styles:end */
+
+    @media (max-width: 600px) { main { padding: 20px 12px; } section { padding: 16px; } }
+    @media print { :root { color-scheme: light; } .theme-toggle { display: none; } section { break-inside: avoid; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <button type="button" id="theme-toggle" class="theme-toggle">Use dark theme</button>
+      <p class="meta">Architecture explanation &middot; <code>plugins/factory/</code></p>
+      <h1>How the Factory Plugin Works</h1>
+      <p class="answer">The factory coordinator delegates every task to isolated Copilot workers in Rex tabs, records all state in one JSON file, wakes on typed broker events, and gates merges through Lever's autonomy dial.</p>
+      <p class="meta">Repository: <code>caarlos0/copilot</code> &middot; Revision: <code>0ac9986</code> &middot; Observed: 2026-12-03</p>
+      <span class="status">Source-confirmed from plugins/factory/</span>
+    </header>
+
+    <section>
+      <h2>1. Task lifecycle and merge authority</h2>
+      <p>Every task moves through six states tracked in <code>factory/v1</code>. Investigation stays read-only in the primary checkout. Implementation runs in an isolated git worktree. Review runs beside it in a split pane. Landing requires a matching Lever autonomy grant.</p>
+      <figure>
+        <div class="diagram">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" aria-label="Task lifecycle from initial through investigation, implementation, review, and resolved, with blocked as a side state and Lever autonomy-dial controlling merge authority." data-figure="01-task-flow">
+            <defs>
+              <marker id="f1-arr-neutral" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-neutral" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f1-arr-accent" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-accent" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f1-arr-success" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-success" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f1-arr-attention" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-attention" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f1-arr-danger" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-danger" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+            </defs>
+
+            <g data-layer="backgrounds">
+              <rect class="fig-bg" x="0" y="0" width="960" height="440"/>
+              <rect class="band-attention" x="24" y="330" width="912" height="88" rx="10"/>
+            </g>
+
+            <g data-layer="edges">
+              <!-- Main forward flow -->
+              <path class="edge-accent" d="M180 124 H210" marker-end="url(#f1-arr-accent)"/>
+              <path class="edge-success" d="M368 124 H398" marker-end="url(#f1-arr-success)"/>
+              <!-- implementation <-> review -->
+              <path class="edge-attention" d="M562 110 H592" marker-end="url(#f1-arr-attention)"/>
+              <path class="edge-success" d="M594 140 H564" marker-end="url(#f1-arr-success)"/>
+              <!-- review -> resolved -->
+              <path class="edge-accent" d="M752 124 H782" marker-end="url(#f1-arr-accent)"/>
+
+              <!-- PR bypass: initial -> review -->
+              <path class="edge-attention" d="M102 74 V44 H672 V72" marker-end="url(#f1-arr-attention)"/>
+
+              <!-- Side state: open states <-> blocked -->
+              <path class="edge-danger" d="M290 174 V224" marker-end="url(#f1-arr-danger)"/>
+              <path class="edge-danger" d="M480 174 V224" marker-end="url(#f1-arr-danger)"/>
+              <path class="edge-danger" d="M672 174 V224" marker-end="url(#f1-arr-danger)"/>
+              <path class="edge-dashed" d="M312 226 V176" marker-end="url(#f1-arr-neutral)"/>
+              <path class="edge-dashed" d="M502 226 V176" marker-end="url(#f1-arr-neutral)"/>
+              <path class="edge-dashed" d="M694 226 V176" marker-end="url(#f1-arr-neutral)"/>
+
+              <!-- Landing gate connector from implementation/review to Lever band -->
+              <path class="edge-attention" d="M578 330 V306 H858 V176" marker-end="url(#f1-arr-attention)"/>
+            </g>
+
+            <g data-layer="nodes">
+              <!-- State boxes: 5 columns across 912px -->
+              <rect class="node-neutral" x="24" y="74" width="156" height="100" rx="8"/>
+              <rect class="node-accent" x="212" y="74" width="156" height="100" rx="8"/>
+              <rect class="node-success" x="400" y="74" width="162" height="100" rx="8"/>
+              <rect class="node-attention" x="594" y="74" width="158" height="100" rx="8"/>
+              <rect class="node-done" x="784" y="74" width="152" height="100" rx="8"/>
+
+              <!-- Blocked side state -->
+              <rect class="node-danger" x="212" y="226" width="540" height="72" rx="8"/>
+
+              <!-- Edge label pill for PR bypass -->
+              <rect class="pill-bg" x="292" y="33" width="210" height="20" rx="4"/>
+              <rect class="pill-bg" x="602" y="297" width="224" height="18" rx="4"/>
+            </g>
+
+            <g data-layer="labels">
+              <text class="fig-heading" x="24" y="26">Task lifecycle and Lever landing gate</text>
+              <text class="edge-label-attention" x="397" y="47">Existing PR skips to review</text>
+
+              <!-- initial -->
+              <text class="node-title" x="102" y="98">initial</text>
+              <text class="node-body" x="102" y="118">
+                <tspan x="102" dy="0">User link, dashboard,</tspan>
+                <tspan x="102" dy="16">search or backlog rule</tspan>
+              </text>
+              <text class="node-muted" x="102" y="158">issue URL or issue: null</text>
+
+              <!-- investigation -->
+              <text class="node-title-accent" x="290" y="98">investigation</text>
+              <text class="node-body" x="290" y="118">
+                <tspan x="290" dy="0">One-shot, read-only</tspan>
+                <tspan x="290" dy="16">in primary checkout</tspan>
+              </text>
+              <text class="node-muted" x="290" y="158">verifies claim &amp; brief</text>
+
+              <!-- implementation -->
+              <text class="node-title-success" x="481" y="98">implementation</text>
+              <text class="node-body" x="481" y="118">
+                <tspan x="481" dy="0">Isolated git worktree</tspan>
+                <tspan x="481" dy="16">pr-shepherd + pr-watch</tspan>
+              </text>
+              <text class="node-muted" x="481" y="158">owns branch &amp; PR merge</text>
+
+              <!-- review -->
+              <text class="node-title-attention" x="673" y="98">review</text>
+              <text class="node-body" x="673" y="118">
+                <tspan x="673" dy="0">Split pane in same tab</tspan>
+                <tspan x="673" dy="16">cross-model-review</tspan>
+              </text>
+              <text class="node-muted" x="673" y="158">checks each new head</text>
+
+              <!-- resolved -->
+              <text class="node-title-done" x="860" y="98">resolved</text>
+              <text class="node-body" x="860" y="118">
+                <tspan x="860" dy="0">merged, already-fixed,</tspan>
+                <tspan x="860" dy="16">duplicate, invalid, ...</tspan>
+              </text>
+              <text class="node-muted" x="860" y="158">releases panes &amp; tree</text>
+
+              <!-- blocked -->
+              <text class="node-title-danger" x="482" y="250">blocked (side state from any open state)</text>
+              <text class="node-body" x="482" y="270">Only for user-decision, outside-action, external-wait, ci-infra, or approval.</text>
+              <text class="node-muted" x="482" y="287">Worker-fixable failures (conflicts, broken base) return to the worker, not blocked.</text>
+
+              <!-- Lever gate label -->
+              <text class="edge-label-attention" x="714" y="310">may_merge check on exact head</text>
+
+              <!-- Lever landing band -->
+              <text class="section-tag-attention" x="42" y="352">LANDING AUTHORITY (LEVER AUTONOMY DIAL)</text>
+              <text class="node-body-left" x="42" y="374">
+                <tspan x="42" dy="0">1. Coordinator resolves Lever autonomy &amp; spend dials before dispatch, capped by root lever ceilings (autonomy_cap, spend).</tspan>
+                <tspan x="42" dy="18">2. Without a merge grant, work stops at L2. Implementation runs may_merge on the exact head before merging a PR.</tspan>
+                <tspan x="42" dy="18">3. Local issue-less tasks rebase onto main; coordinator lands with git merge --ff-only and runs node --test.</tspan>
+              </text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>Source-confirmed from <code>factory-data.ts</code>, <code>SKILL.md</code>, <code>agents/general.agent.md</code>, and <code>worktree.ts</code>.</figcaption>
+      </figure>
+    </section>
+
+    <section>
+      <h2>2. Coordinator, Rex workers, and the single factory tracker</h2>
+      <p>The coordinator never edits product code, investigates bugs, or runs subagents. It tracks every task in one JSON file, spawns workers in Rex tabs inside <code>$REX_SESSION</code>, and shares the same atomic writer with the local dashboard.</p>
+      <figure>
+        <div class="diagram">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" role="img" aria-label="Ownership boundaries between the factory:general coordinator, the single factory.json tracker, Rex worker tabs in one session, and the local flowchart dashboard." data-figure="02-coordinator-workers-state">
+            <defs>
+              <marker id="f2-arr-neutral" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-neutral" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f2-arr-accent" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-accent" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f2-arr-success" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-success" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+            </defs>
+
+            <g data-layer="backgrounds">
+              <rect class="fig-bg" x="0" y="0" width="960" height="500"/>
+              <!-- Left column: Coordinator -->
+              <rect class="band-accent" x="24" y="72" width="246" height="278" rx="10"/>
+              <!-- Middle column: State directory -->
+              <rect class="band-neutral" x="308" y="72" width="296" height="278" rx="10"/>
+              <!-- Right column: Rex session workers -->
+              <rect class="band-success" x="642" y="72" width="294" height="278" rx="10"/>
+              <!-- Bottom row: Local dashboard -->
+              <rect class="band-dashed" x="24" y="386" width="912" height="92" rx="10"/>
+            </g>
+
+            <g data-layer="edges">
+              <!-- Coordinator -> State directory -->
+              <path class="edge-accent" d="M270 150 H306" marker-end="url(#f2-arr-accent)"/>
+              <!-- Coordinator -> Rex session (launch over top in clear gutter) -->
+              <path class="edge-success" d="M147 72 V48 H789 V70" marker-end="url(#f2-arr-success)"/>
+              <!-- Workers -> State directory (results) -->
+              <path class="edge" d="M642 288 H606" marker-end="url(#f2-arr-neutral)"/>
+              <!-- State directory <-> Dashboard -->
+              <path class="edge-accent" d="M416 350 V384" marker-end="url(#f2-arr-accent)"/>
+              <path class="edge-accent" d="M494 386 V352" marker-end="url(#f2-arr-accent)"/>
+            </g>
+
+            <g data-layer="nodes">
+              <!-- Coordinator inner boxes -->
+              <rect class="node-inner" x="40" y="126" width="214" height="92" rx="6"/>
+              <rect class="node-inner" x="40" y="232" width="214" height="102" rx="6"/>
+
+              <!-- State directory inner boxes -->
+              <rect class="node-accent" x="324" y="118" width="264" height="96" rx="6"/>
+              <rect class="node-inner" x="324" y="228" width="264" height="106" rx="6"/>
+
+              <!-- Rex tabs inside session -->
+              <rect class="node-inner" x="658" y="118" width="262" height="84" rx="6"/>
+              <rect class="node-inner" x="658" y="212" width="262" height="58" rx="6"/>
+              <rect class="node-inner" x="658" y="280" width="262" height="54" rx="6"/>
+
+              <!-- Split divider inside Tab 1 (stops above bottom note) -->
+              <line class="edge-dashed" x1="789" y1="142" x2="789" y2="178"/>
+
+              <!-- Edge label pills -->
+              <rect class="pill-bg" x="358" y="38" width="222" height="18" rx="4"/>
+              <rect class="pill-bg" x="316" y="358" width="94" height="18" rx="4"/>
+              <rect class="pill-bg" x="502" y="358" width="134" height="18" rx="4"/>
+            </g>
+
+            <g data-layer="labels">
+              <text class="fig-heading" x="24" y="26">Coordinator, Rex tabs, and single-file state</text>
+              <text class="edge-label-accent" x="469" y="51">rex window new / rex split</text>
+
+              <!-- Left: Coordinator -->
+              <text class="section-tag-accent" x="40" y="94">COORDINATOR PANE</text>
+              <text class="node-title-left" x="40" y="114">factory:general</text>
+
+              <text class="node-body-left" x="52" y="146">
+                <tspan x="52" dy="0">Owns &lt;project&gt;-factory.lock</tspan>
+                <tspan x="52" dy="17">Writes briefs &amp; launches tabs</tspan>
+                <tspan x="52" dy="17">Verifies results &amp; releases panes</tspan>
+                <tspan x="52" dy="17">Never edits product code</tspan>
+              </text>
+
+              <text class="section-tag-danger" x="52" y="250">PRETOOLUSE GUARD</text>
+              <text class="node-muted-left" x="52" y="268">
+                <tspan x="52" dy="0">Blocks subagents (task tool),</tspan>
+                <tspan x="52" dy="16">edits outside state dir, gh pr</tspan>
+                <tspan x="52" dy="16">merge, rex new, &amp; .. escapes.</tspan>
+                <tspan x="52" dy="16">Stops turn if no waiter armed.</tspan>
+              </text>
+
+              <!-- Middle: State directory -->
+              <text class="section-tag" x="324" y="94">STATE DIRECTORY</text>
+              <text class="node-muted-left" x="324" y="110">~/.local/state/copilot-factory/</text>
+
+              <text class="node-title-accent" x="456" y="139">&lt;owner.repo&gt;-factory.json</text>
+              <text class="node-body" x="456" y="158">
+                <tspan x="456" dy="0">Sole task tracker (factory/v1)</tspan>
+                <tspan x="456" dy="16">Atomic updates via factory.mjs write</tspan>
+              </text>
+              <text class="node-muted" x="456" y="198">Short-lived &lt;file&gt;.write.lock + revision</text>
+
+              <text class="node-title-left" x="336" y="248">Companion files beside tracker</text>
+              <text class="node-mono-left" x="336" y="268">
+                <tspan x="336" dy="0">*-events.jsonl    (broker log)</tspan>
+                <tspan x="336" dy="16">*-waiter.pid      (single waiter)</tspan>
+                <tspan x="336" dy="16">*-brief.md / *-result.json</tspan>
+                <tspan x="336" dy="16">*-factory-archive/YYYY-MM-DD.json</tspan>
+              </text>
+
+              <!-- Right: Rex session workers -->
+              <text class="section-tag-success" x="658" y="94">WORKERS IN $REX_SESSION</text>
+              <text class="node-muted-left" x="658" y="110">Sets FACTORY_TASK, _ROLE, _FILE</text>
+
+              <text class="node-title-left" x="670" y="136">Tab 1: Task A (split window)</text>
+              <text class="node-body" x="724" y="158">
+                <tspan x="724" dy="0">Implementation</tspan>
+                <tspan x="724" dy="16">git worktree</tspan>
+              </text>
+              <text class="node-body" x="854" y="158">
+                <tspan x="854" dy="0">Review</tspan>
+                <tspan x="854" dy="16">split right</tspan>
+              </text>
+              <text class="node-muted" x="789" y="194">Deny flags block rex &amp; git stash</text>
+
+              <text class="node-title-left" x="670" y="231">Tab 2: Task B (investigation)</text>
+              <text class="node-muted-left" x="670" y="250">One-shot, read-only in primary checkout</text>
+
+              <text class="node-title-left" x="670" y="299">Tab 3: Rule (backlog / improve)</text>
+              <text class="node-muted-left" x="670" y="318">Scheduled by rule.due while run is active</text>
+
+              <!-- Connector labels -->
+              <text class="edge-label" x="363" y="371">reads JSON</text>
+              <text class="edge-label-accent" x="569" y="371">writes via factory.mjs</text>
+
+              <!-- Bottom: Dashboard -->
+              <text class="section-tag" x="42" y="407">LOCAL DASHBOARD (node factory.mjs serve &middot; 127.0.0.1:8766)</text>
+              <text class="node-body-left" x="42" y="429">
+                <tspan x="42" dy="0">Shows animated flowchart, worker briefs, results, usage cost chips, open stops, and Waiting for you prompts.</tspan>
+                <tspan x="42" dy="18">Operator can create tasks, move states with feedback, edit limits/models/Lever ceilings, and accept or decline improve proposals.</tspan>
+                <tspan x="42" dy="18">Dashboard never stops workers, resumes a paused run, or grants merge authority.</tspan>
+              </text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>Source-confirmed from <code>SKILL.md</code>, <code>hooks/guard.ts</code>, <code>tasks.ts</code>, <code>serve.ts</code>, and <code>dashboard.html</code>.</figcaption>
+      </figure>
+    </section>
+
+    <section>
+      <h2>3. Event broker, Jidoka stops, and human attention</h2>
+      <p>Three independent channels keep the factory moving without sleep-and-poll loops: typed broker events wake the coordinator, abnormal stops become root-cause tasks, and human prompts route straight to the dashboard.</p>
+      <figure>
+        <div class="diagram">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 468" role="img" aria-label="Three event paths: workers emit validated broker events to wake the single async waiter with a 5-minute reconcile backstop; abnormal stops create cause tasks and improve proposals; attention hooks route human prompts directly to the dashboard." data-figure="03-broker-stops-attention">
+            <defs>
+              <marker id="f3-arr-neutral" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-neutral" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f3-arr-accent" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-accent" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f3-arr-danger" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-danger" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+              <marker id="f3-arr-attention" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+                <path class="arrow-attention" d="M1 1 L7 4.5 L1 8"/>
+              </marker>
+            </defs>
+
+            <g data-layer="backgrounds">
+              <rect class="fig-bg" x="0" y="0" width="960" height="468"/>
+              <!-- Lane 1: Event broker -->
+              <rect class="band-accent" x="24" y="40" width="912" height="128" rx="10"/>
+              <!-- Lane 2: Jidoka stops -->
+              <rect class="band-danger" x="24" y="182" width="912" height="128" rx="10"/>
+              <!-- Lane 3: Human attention -->
+              <rect class="band-attention" x="24" y="324" width="912" height="124" rx="10"/>
+            </g>
+
+            <g data-layer="edges">
+              <!-- Lane 1 edges -->
+              <path class="edge-accent" d="M236 112 H274" marker-end="url(#f3-arr-accent)"/>
+              <path class="edge-accent" d="M472 112 H510" marker-end="url(#f3-arr-accent)"/>
+              <path class="edge-accent" d="M708 112 H746" marker-end="url(#f3-arr-accent)"/>
+
+              <!-- Lane 2 edges -->
+              <path class="edge-danger" d="M236 254 H274" marker-end="url(#f3-arr-danger)"/>
+              <path class="edge-danger" d="M472 254 H510" marker-end="url(#f3-arr-danger)"/>
+              <path class="edge-accent" d="M708 254 H746" marker-end="url(#f3-arr-accent)"/>
+
+              <!-- Lane 3 edges -->
+              <path class="edge-attention" d="M236 394 H274" marker-end="url(#f3-arr-attention)"/>
+              <path class="edge-attention" d="M472 394 H510" marker-end="url(#f3-arr-attention)"/>
+              <path class="edge-attention" d="M708 394 H746" marker-end="url(#f3-arr-attention)"/>
+            </g>
+
+            <g data-layer="nodes">
+              <!-- Lane 1 boxes -->
+              <rect class="node-inner" x="40" y="72" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="276" y="72" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="512" y="72" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="748" y="72" width="172" height="82" rx="6"/>
+
+              <!-- Lane 2 boxes -->
+              <rect class="node-inner" x="40" y="214" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="276" y="214" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="512" y="214" width="196" height="82" rx="6"/>
+              <rect class="node-inner" x="748" y="214" width="172" height="82" rx="6"/>
+
+              <!-- Lane 3 boxes -->
+              <rect class="node-inner" x="40" y="354" width="196" height="80" rx="6"/>
+              <rect class="node-inner" x="276" y="354" width="196" height="80" rx="6"/>
+              <rect class="node-inner" x="512" y="354" width="196" height="80" rx="6"/>
+              <rect class="node-inner" x="748" y="354" width="172" height="80" rx="6"/>
+            </g>
+
+            <g data-layer="labels">
+              <text class="fig-heading" x="24" y="26">Event broker, Jidoka stops, and human attention</text>
+
+              <!-- Lane 1 -->
+              <text class="section-tag-accent" x="40" y="61">1. EVENT BROKER &amp; 5-MINUTE RECONCILE BACKSTOP</text>
+
+              <text class="node-title" x="138" y="93">Worker writes result</text>
+              <text class="node-body" x="138" y="112">
+                <tspan x="138" dy="0">Atomic result JSON, then</tspan>
+                <tspan x="138" dy="16">factory.mjs broker emit</tspan>
+              </text>
+              <text class="node-muted" x="138" y="145">checks tree, head &amp; rebase</text>
+
+              <text class="node-title" x="374" y="93">Append-only log</text>
+              <text class="node-mono" x="374" y="112">*-factory-events.jsonl</text>
+              <text class="node-body" x="374" y="130">worker.result, pr.merged,</text>
+              <text class="node-muted" x="374" y="145">task.moved, improve.decided</text>
+
+              <text class="node-title" x="610" y="93">Single async waiter</text>
+              <text class="node-mono" x="610" y="112">broker wait --due</text>
+              <text class="node-body" x="610" y="130">Byte cursor &middot; *-waiter.pid</text>
+              <text class="node-muted" x="610" y="145">agentStop enforces armed</text>
+
+              <text class="node-title" x="834" y="93">Reconcile sweep</text>
+              <text class="node-mono" x="834" y="112">reconcile.due (5m)</text>
+              <text class="node-body" x="834" y="130">Checks git, Rex, PRs,</text>
+              <text class="node-muted" x="834" y="145">quiet workers &amp; stops</text>
+
+              <!-- Lane 2 -->
+              <text class="section-tag-danger" x="40" y="203">2. JIDOKA STOPS &amp; PREVENTION (ROOT CAUSE, NOT RETRY)</text>
+
+              <text class="node-title" x="138" y="235">Abnormal stop</text>
+              <text class="node-body" x="138" y="254">
+                <tspan x="138" dy="0">blocked, worker-quiet,</tspan>
+                <tspan x="138" dy="16">emit-refused, repeated</tspan>
+              </text>
+              <text class="node-muted" x="138" y="287">permission or conflict</text>
+
+              <text class="node-title" x="374" y="235">stop.recorded</text>
+              <text class="node-body" x="374" y="254">
+                <tspan x="374" dy="0">Deduplicated by stop_id</tspan>
+                <tspan x="374" dy="16">Shown in dashboard Stops</tspan>
+              </text>
+              <text class="node-muted" x="374" y="287">Auto-resolves when cleared</text>
+
+              <text class="node-title" x="610" y="235">Cause task</text>
+              <text class="node-mono" x="610" y="254">cause-&lt;hash&gt;</text>
+              <text class="node-body" x="610" y="272">Parks worker; finds root</text>
+              <text class="node-muted" x="610" y="287">cause before retrying</text>
+
+              <text class="node-title" x="834" y="235">improve worker</text>
+              <text class="node-body" x="834" y="254">
+                <tspan x="834" dy="0">Reads stops &amp; metrics</tspan>
+                <tspan x="834" dy="16">Emits improve.proposed</tspan>
+              </text>
+              <text class="node-muted" x="834" y="287">User decides in dashboard</text>
+
+              <!-- Lane 3 -->
+              <text class="section-tag-attention" x="40" y="344">3. HUMAN ATTENTION (BYPASSES COORDINATOR WAITER)</text>
+
+              <text class="node-title" x="138" y="375">Worker needs user</text>
+              <text class="node-body" x="138" y="394">
+                <tspan x="138" dy="0">permission, sandbox-bypass,</tspan>
+                <tspan x="138" dy="16">or ask_user dialog</tspan>
+              </text>
+              <text class="node-muted" x="138" y="425">Observed by factory hooks</text>
+
+              <text class="node-title" x="374" y="375">attention.requested</text>
+              <text class="node-body" x="374" y="394">
+                <tspan x="374" dy="0">Source: attention</tspan>
+                <tspan x="374" dy="16">Excluded from coordinator</tspan>
+              </text>
+              <text class="node-muted" x="374" y="425">Coordinator never answers</text>
+
+              <text class="node-title" x="610" y="375">Waiting for you</text>
+              <text class="node-body" x="610" y="394">
+                <tspan x="610" dy="0">Dashboard badge &amp; panel</tspan>
+                <tspan x="610" dy="16">Shows task, role &amp; pane</tspan>
+              </text>
+              <text class="node-muted" x="610" y="425">Click sends rex send-key</text>
+
+              <text class="node-title" x="834" y="375">attention.resolved</text>
+              <text class="node-body" x="834" y="394">
+                <tspan x="834" dy="0">Cleared by session log,</tspan>
+                <tspan x="834" dy="16">closed pane, or 24h TTL</tspan>
+              </text>
+              <text class="node-muted" x="834" y="425">Worker resumes on its own</text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>Source-confirmed from <code>broker.ts</code>, <code>reconcile.ts</code>, <code>stops.ts</code>, <code>attention.ts</code>, <code>hooks/attention.ts</code>, and <code>hooks/stop-hook.ts</code>.</figcaption>
+      </figure>
+    </section>
+
+    <footer>
+      <p><strong>Sources:</strong> <code>plugins/factory/README.md</code>, <code>plugins/factory/AGENTS.md</code>, <code>plugins/factory/agents/general.agent.md</code>, <code>plugins/factory/hooks.json</code>, <code>plugins/factory/skills/lifecycle/SKILL.md</code>, <code>factory-data.ts</code>, <code>broker.ts</code>, <code>reconcile.ts</code>, <code>stops.ts</code>, <code>attention.ts</code>, <code>worktree.ts</code>, <code>serve.ts</code>, and <code>dashboard.html</code> at revision <code>0ac9986</code>.</p>
+      <p><strong>Evidence status:</strong> All commands, state names, event types, hook names, and file paths are source-confirmed from the repository. This file is the editable source for the PNG figures in <code>plugins/factory/docs/figures/</code>.</p>
+    </footer>
+  </main>
+</body>
+</html>
