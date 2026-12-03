@@ -223,7 +223,7 @@ execution or confirmation.
 - Use a yes/no confirmation for moderate risk.
 - Require a typed resource name or similarly strong confirmation for broad,
   destructive, externally visible, or hard-to-reverse operations.
-- Prefer reliable undo over confirmation when undo is genuinely available.
+- Prefer reliable undo over confirmation when undo is available.
 - Provide `--dry-run` for bulk, remote, destructive, or otherwise
   hard-to-reverse operations.
 - Make dry-run follow real selection, validation, and planning paths; only the
