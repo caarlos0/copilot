@@ -758,7 +758,7 @@ and an unknown proposal gets 404. The decision wakes the factory, which applies 
 On every wake, drain all actionable tasks and reconcile the results and worktrees.
 Fill free worker slots before waiting. Run enabled search and backlog rules
 when the queue is empty and capacity is free. Keep one waiter armed unless the
-run is truly finished. Never mark the run finished while a task, result, worktree,
+run is finished. Never mark the run finished while a task, result, worktree,
 or scheduled rule remains actionable.
 
 ## Generated modules

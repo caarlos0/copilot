@@ -219,7 +219,7 @@ The helper:
   atomically under the write lock. It fails without a change on invalid data.
   Each task write increments `revision`. A missing revision in an old file
   means zero. For existing tasks, pass `--expected-revision N` from the state
-  that you actually read. A conflict requires a fresh read and a new decision.
+  that you read. A conflict requires a fresh read and a new decision.
 - checks each state change against the allowed moves, adds the history entry,
   and sets or clears `blocker` and `resolution`. A move to `blocked` needs
   `--blocker`. A move to `resolved` needs `--resolution`.
@@ -560,7 +560,7 @@ Lever authority.
 
 Keep the existing issue as the tracking issue. Add Lever's brief and tracking
 metadata only when issue edits are authorized. Do not create a second issue
-or a separate Lever run just to use its skills.
+or a separate Lever run only to use its skills.
 
 Skip an issue or PR that another task already holds. Task IDs are
 `issue-<number>`. For another repository, use `issue-<owner.repo>-<number>`.
@@ -627,7 +627,7 @@ action and no worker or enabled work-finding or scheduled rule can act. Use
 `paused` only when the user pauses the run explicitly. A blocked or paused run
 still watches the factory file for operator changes. The dashboard status must
 match the saved run status.
-Only a truly `finished` run may end without an armed waiter. Every other turn
+Only a `finished` run may end without an armed waiter. Every other turn
 ends with exactly one (see "Receive worker events").
 
 ### Find more work
