@@ -783,6 +783,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
   elements.get("settings-dialog").append(...["settings-title", "close-settings", "settings-body"].map((id) => elements.get(id)));
   elements.get("move-dialog").append(...["move-title", "close-move", "move-body"].map((id) => elements.get(id)));
   elements.get("create-dialog").append(...["create-title", "close-create", "create-body"].map((id) => elements.get(id)));
+  elements.get("shortcuts-dialog").append(...["shortcuts-title", "close-shortcuts", "shortcuts-body"].map((id) => elements.get(id)));
   const location = new URL(`?file=${factoryFile}`, url);
   class ClockDate extends Date {
     constructor(...args: any[]) { super(...((args.length ? args : [now]) as [number])); }
@@ -2413,10 +2414,10 @@ test("Cmd+K and Ctrl+K toggle the task palette, and other dialogs keep it closed
   assert.equal(palette.open, false);
   ui.press("k", { ctrlKey: true });
   assert.equal(palette.open, true);
-  assert.equal(ui.get("palette-list").children.length, 8);
+  assert.equal(ui.get("palette-list").children.length, 9);
   palette.open = false;
 
-  for (const id of ["settings-dialog", "move-dialog", "create-dialog"]) {
+  for (const id of ["settings-dialog", "move-dialog", "create-dialog", "shortcuts-dialog"]) {
     ui.get(id).open = true;
     assert.equal(ui.press("k", { metaKey: true }).defaultPrevented, false, id);
     assert.equal(palette.open, false, id);
@@ -2603,12 +2604,12 @@ test("palette arrows wrap and Enter docks the task's list and focuses its row", 
   ui.press("k", { metaKey: true });
   const input = ui.get("palette-input");
   const options = () => ui.get("palette-list").children.map((option) => option["aria-selected"]);
-  assert.deepEqual(options(), ["true", "false", "false", "false", "false", "false", "false", "false"]);
+  assert.deepEqual(options(), ["true", "false", "false", "false", "false", "false", "false", "false", "false"]);
   assert.equal((await input.fire("keydown", { key: "ArrowUp" })).defaultPrevented, true);
-  assert.deepEqual(options(), ["false", "false", "false", "false", "false", "false", "false", "true"]);
+  assert.deepEqual(options(), ["false", "false", "false", "false", "false", "false", "false", "false", "true"]);
   await input.fire("keydown", { key: "ArrowDown" });
   await input.fire("keydown", { key: "ArrowDown" });
-  assert.deepEqual(options(), ["false", "true", "false", "false", "false", "false", "false", "false"]);
+  assert.deepEqual(options(), ["false", "true", "false", "false", "false", "false", "false", "false", "false"]);
 
   input.value = "issue-3";
   await input.fire("input");
@@ -2672,7 +2673,7 @@ test("the palette button opens the palette, but not over another dialog", async 
   const ui = await dashboard(t);
   await ui.get("open-palette").fire("click");
   assert.equal(ui.get("palette-dialog").open, true);
-  assert.equal(ui.get("palette-list").children.length, 8);
+  assert.equal(ui.get("palette-list").children.length, 9);
   ui.get("palette-dialog").open = false;
   ui.get("move-dialog").open = true;
   await ui.get("open-palette").fire("click");
@@ -4150,5 +4151,97 @@ test("top-bar action buttons are icon-only with only Create task color-coded, an
   await input.fire("input");
   assert.equal(ui.get("palette-list").children.length, 0);
 });
+
+test("? opens the accessible keyboard shortcuts dialog, ignores fields and other dialogs, and closes with Escape, button, backdrop, or ?", async (t) => {
+  assert.match(html, /<dialog id="shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" tabindex="-1">/);
+  const ui = await dashboard(t);
+  const dialog = ui.get("shortcuts-dialog");
+  const trigger = ui.get("refresh");
+  trigger.focus();
+  assert.equal(dialog.open, false);
+
+  // Shift+? opens the popup, moves focus into it, and lists all real keybinds
+  const opened = ui.press("?", { shiftKey: true });
+  assert.equal(opened.defaultPrevented, true);
+  assert.equal(dialog.open, true);
+  assert.equal(ui.document.activeElement, dialog);
+  const caps = ui.get("shortcuts-body").querySelectorAll("kbd").map((node: any) => node.textContent);
+  for (const cap of ["Cmd+K", "Ctrl+K", "g", "o", "a", "h", "s", "r", "1–9", "?", "Esc", "↑", "↓", "Enter", "Cmd+Enter", "Ctrl+Enter", "←", "→", "Home", "End", "Space"]) {
+    assert.ok(caps.includes(cap), `Missing keycap ${cap}`);
+  }
+
+  // Pressing ? while open toggles it closed (repeats ignored) and returns focus
+  assert.equal(ui.press("?", { shiftKey: true, repeat: true }).defaultPrevented, false);
+  assert.equal(dialog.open, true);
+  assert.equal(ui.press("?", { shiftKey: true }).defaultPrevented, true);
+  assert.equal(dialog.open, false);
+  assert.equal(ui.document.activeElement, trigger);
+
+  // Escape closes without closing a docked panel behind it and returns focus
+  ui.run("choose('review')");
+  assert.equal(ui.get("detail").hidden, false);
+  trigger.focus();
+  ui.press("?");
+  assert.equal(dialog.open, true);
+  await dialog.fire("cancel");
+  assert.equal(dialog.open, false);
+  assert.equal(ui.get("detail").hidden, false, "Escape with shortcuts open must leave the docked panel open.");
+  assert.equal(ui.document.activeElement, trigger);
+
+  // Close button and backdrop click close the dialog and return focus
+  ui.press("?");
+  assert.equal(dialog.open, true);
+  await ui.get("close-shortcuts").fire("click");
+  assert.equal(dialog.open, false);
+  assert.equal(ui.document.activeElement, trigger);
+
+  ui.press("?");
+  assert.equal(dialog.open, true);
+  const outside = { clientX: 10, clientY: 10 };
+  await dialog.fire("pointerdown", outside);
+  await dialog.fire("click", outside);
+  assert.equal(dialog.open, false);
+  assert.equal(ui.document.activeElement, trigger);
+
+  // Ignored while typing in fields, with modifiers, on repeat, or with another dialog open
+  for (const tag of ["input", "textarea", "select"]) {
+    const field = ui.document.createElement(tag);
+    assert.equal(ui.press("?", { shiftKey: true, target: field }).defaultPrevented, false, tag);
+    assert.equal(dialog.open, false, tag);
+  }
+  const editable = ui.document.createElement("div");
+  editable.editable = true;
+  assert.equal(ui.press("?", { shiftKey: true, target: editable }).defaultPrevented, false);
+  assert.equal(dialog.open, false);
+
+  for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { repeat: true }]) {
+    assert.equal(ui.press("?", { shiftKey: true, ...mod }).defaultPrevented, false);
+    assert.equal(dialog.open, false);
+  }
+  for (const id of ["move-dialog", "settings-dialog", "create-dialog", "result-dialog", "palette-dialog"]) {
+    ui.get(id).open = true;
+    assert.equal(ui.press("?", { shiftKey: true }).defaultPrevented, false, id);
+    assert.equal(dialog.open, false, id);
+    ui.get(id).open = false;
+  }
+
+  // Cmd+K palette lists Keyboard shortcuts and opens the popup, returning focus on close
+  trigger.focus();
+  ui.press("k", { metaKey: true });
+  const input = ui.get("palette-input");
+  input.value = "shortcuts";
+  await input.fire("input");
+  assert.equal(ui.get("palette-list").children.length, 1);
+  assert.match(ui.get("palette-list").children[0].textContent, /Keyboard shortcuts/);
+  assert.match(ui.get("palette-list").children[0].textContent, /\?/);
+  await input.fire("keydown", { key: "Enter" });
+  assert.equal(ui.get("palette-dialog").open, false);
+  assert.equal(dialog.open, true);
+  assert.equal(ui.document.activeElement, dialog);
+  await dialog.fire("cancel");
+  assert.equal(dialog.open, false);
+  assert.equal(ui.document.activeElement, trigger);
+});
+
 
 

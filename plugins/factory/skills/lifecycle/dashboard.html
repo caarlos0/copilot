@@ -92,7 +92,7 @@
       .factory-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       /* The hidden full name keeps the width stable while the visible text is shortened to fit. */
       .factory-item .name[data-full]::after { content: attr(data-full); display: block; height: 0; overflow: hidden; visibility: hidden; }
-      .factory-item kbd, #palette-list kbd { flex: none; font: 11px/10px var(--mono); padding: 3px 5px; color: var(--fg-muted);
+      .factory-item kbd, #palette-list kbd, #shortcuts-body kbd { flex: none; font: 11px/10px var(--mono); padding: 3px 5px; color: var(--fg-muted);
         background: var(--btn-bg); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 6px; }
       .factory-item .count { color: var(--fg-muted); font-size: 12px; }
       .update-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
@@ -163,6 +163,18 @@
       dialog:focus { outline: none; }
       dialog::backdrop { background: rgb(0 0 0 / .5); }
       #move-dialog, #settings-dialog, #create-dialog { width: min(560px, calc(100% - 32px)); }
+      #shortcuts-dialog { width: min(720px, calc(100% - 32px)); }
+      #shortcuts-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 24px;
+        padding: 20px 24px 24px; max-height: 65vh; overflow: auto; }
+      .shortcut-group h3 { margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+        color: var(--fg-muted); font-size: 13px; font-weight: 600; }
+      .shortcut-list { list-style: none; margin: 0; padding: 0; }
+      .shortcut-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 6px 0; }
+      .shortcut-row + .shortcut-row { border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
+      .shortcut-label { flex: 1; min-width: 0; }
+      .shortcut-keys { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; flex: none; }
+      .shortcut-combo { display: inline-flex; align-items: center; gap: 4px; }
+      .shortcut-sep { color: var(--fg-muted); font-size: 12px; }
       #result-error { margin: 8px 24px 0; color: var(--blocked); overflow-wrap: anywhere; }
       #result-body { margin: 12px 24px 24px; max-height: 60vh; overflow: auto; }
       #result-body pre { margin: 0; }
@@ -428,8 +440,9 @@
         #flow.vertical .outcome text, #flow.vertical .class-row text { font-size: 14px; }
         .row-head, .detail-head { gap: 8px; }
         .row-head { flex-wrap: wrap; align-items: center; }
-        dialog, #move-dialog, #settings-dialog, #create-dialog { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0;
+        dialog, #move-dialog, #settings-dialog, #create-dialog, #shortcuts-dialog { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0;
           border-width: 1px 0 0; border-radius: 12px 12px 0 0; padding-bottom: env(safe-area-inset-bottom); overscroll-behavior: contain; }
+        #shortcuts-body { grid-template-columns: 1fr; padding: 16px; }
         #palette-dialog { width: 100%; margin: 0 0 auto; max-height: 100dvh; padding-top: env(safe-area-inset-top);
           border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
         #palette-list { max-height: 40dvh; }
@@ -562,6 +575,14 @@
             aria-label="Cancel task creation" title="Cancel task creation">&times;</button>
         </div>
         <div id="create-body"></div>
+      </dialog>
+      <dialog id="shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" tabindex="-1">
+        <div class="detail-head">
+          <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+          <button id="close-shortcuts" class="icon-button close-button" type="button"
+            aria-label="Close keyboard shortcuts" title="Close keyboard shortcuts">&times;</button>
+        </div>
+        <div id="shortcuts-body"></div>
       </dialog>
     </main>
     <aside id="detail" aria-labelledby="detail-title" tabindex="-1" hidden>
@@ -744,6 +765,9 @@
       const createDialog = document.getElementById("create-dialog");
       const resultDialog = document.getElementById("result-dialog");
       const paletteDialog = document.getElementById("palette-dialog");
+      const shortcutsDialog = document.getElementById("shortcuts-dialog");
+      const modalDialogs = [moveDialog, settingsDialog, createDialog, resultDialog, shortcutsDialog];
+      const anyDialogOpen = () => paletteDialog.open || modalDialogs.some((dialog) => dialog.open);
       const projectToggle = document.getElementById("project-toggle");
       const projectMenu = document.getElementById("project-menu");
       function setProjectMenu(open) {
@@ -1330,34 +1354,175 @@
       const paletteList = document.getElementById("palette-list");
       let paletteMatches = [];
       let paletteActive = 0;
+      let paletteOpener = null;
+      let shortcutsOpener = null;
 
-      const paletteActions = [
+      function closeShortcuts() {
+        shortcutsDialog.close();
+        shortcutsOpener?.focus?.();
+        shortcutsOpener = null;
+      }
+
+      // Single source of truth for global keybinds, Cmd+K actions, and the `?` shortcuts popup.
+      const keybindGroups = [
         {
-          id: "create-task",
-          title: "Create task",
-          shortcut: "g a",
-          note: "Add a new task in the initial state",
-          keywords: "create task new add ga",
-          run: () => openCreate(),
+          title: "Global",
+          items: [
+            {
+              id: "open-palette",
+              label: "Open task",
+              keys: [["Cmd+K"], ["Ctrl+K"], ["g", "o"]],
+              chord: ["g", "o"],
+              run: () => { if (snapshot) openPalette(); },
+            },
+            {
+              id: "create-task",
+              label: "Create task",
+              keys: [["g", "a"]],
+              chord: ["g", "a"],
+              run: () => { if (snapshot) openCreate(); },
+              palette: {
+                title: "Create task",
+                note: "Add a new task in the initial state",
+                keywords: "create task new add ga",
+              },
+            },
+            {
+              id: "open-github",
+              label: "Open GitHub repository",
+              keys: [["g", "h"]],
+              chord: ["g", "h"],
+              run: () => openGithub(),
+              palette: {
+                title: "Open GitHub repository",
+                note: "Open the project repository on GitHub",
+                keywords: "github repo repository open gh",
+                available: () => Boolean(projectRepoURL()),
+              },
+            },
+            {
+              id: "open-settings",
+              label: "Settings",
+              keys: [["g", "s"]],
+              chord: ["g", "s"],
+              run: () => { if (snapshot) openSettings(); },
+              palette: {
+                title: "Settings",
+                note: "Edit worker limits, Lever ceilings, and models",
+                keywords: "settings config limits lever models efforts budget gs",
+              },
+            },
+            {
+              id: "refresh",
+              label: "Refresh",
+              keys: [["r"]],
+              key: "r",
+              run: () => refreshNow(),
+            },
+            {
+              id: "select-factory",
+              label: "Select factory",
+              keys: [["1–9"]],
+            },
+            {
+              id: "keyboard-shortcuts",
+              label: "Show keyboard shortcuts",
+              keys: [["?"]],
+              key: "?",
+              allowShift: true,
+              run: (trigger) => openShortcuts(trigger),
+              palette: {
+                title: "Keyboard shortcuts",
+                note: "Show all keyboard shortcuts",
+                keywords: "keyboard shortcuts keybinds keys help ?",
+                run: () => openShortcuts(paletteOpener),
+              },
+            },
+            {
+              id: "close-overlay",
+              label: "Close dialog, menu, or panel",
+              keys: [["Esc"]],
+            },
+          ],
         },
         {
-          id: "open-github",
-          title: "Open GitHub repository",
-          shortcut: "g h",
-          note: "Open the project repository on GitHub",
-          keywords: "github repo repository open gh",
-          available: () => Boolean(projectRepoURL()),
-          run: () => openGithub(),
-        },
-        {
-          id: "open-settings",
-          title: "Settings",
-          shortcut: "g s",
-          note: "Edit worker limits, Lever ceilings, and models",
-          keywords: "settings config limits lever models efforts budget gs",
-          run: () => openSettings(),
+          title: "Dialogs and lists",
+          items: [
+            {
+              id: "palette-move",
+              label: "Move selection in task palette",
+              keys: [["↑"], ["↓"]],
+            },
+            {
+              id: "palette-pick",
+              label: "Open selected task or action",
+              keys: [["Enter"]],
+            },
+            {
+              id: "form-submit",
+              label: "Submit task or move form",
+              keys: [["Cmd+Enter"], ["Ctrl+Enter"]],
+            },
+            {
+              id: "settings-tabs",
+              label: "Switch settings tabs",
+              keys: [["←"], ["→"], ["Home"], ["End"]],
+            },
+            {
+              id: "flow-activate",
+              label: "Open focused flow state or filter",
+              keys: [["Enter"], ["Space"]],
+            },
+          ],
         },
       ];
+
+      const allKeybinds = keybindGroups.flatMap((group) => group.items);
+      const chordKeybinds = new Map(allKeybinds.filter((item) => item.chord).map((item) => [item.chord.join(" "), item]));
+      const chordPrefixes = new Set(allKeybinds.filter((item) => item.chord).map((item) => item.chord[0]));
+      const singleKeybinds = new Map(allKeybinds.filter((item) => item.key).map((item) => [item.key, item]));
+      const paletteActions = allKeybinds
+        .filter((item) => item.palette)
+        .map((item) => ({
+          id: item.id,
+          title: item.palette.title ?? item.label,
+          shortcut: item.chord ? item.chord.join(" ") : item.key,
+          note: item.palette.note,
+          keywords: item.palette.keywords,
+          available: item.palette.available,
+          run: item.palette.run ?? item.run,
+        }));
+
+      function renderShortcuts() {
+        const body = document.getElementById("shortcuts-body");
+        body.replaceChildren(...keybindGroups.map((group) => {
+          const section = element("section", null, "shortcut-group");
+          section.append(element("h3", group.title));
+          const list = element("ul", null, "shortcut-list");
+          for (const item of group.items) {
+            const row = element("li", null, "shortcut-row");
+            row.append(element("span", item.label, "shortcut-label"));
+            const keys = element("span", null, "shortcut-keys");
+            item.keys.forEach((combo, index) => {
+              if (index > 0) keys.append(element("span", "or", "shortcut-sep"));
+              const wrap = element("span", null, "shortcut-combo");
+              for (const cap of combo) wrap.append(element("kbd", cap));
+              keys.append(wrap);
+            });
+            row.append(keys);
+            list.append(row);
+          }
+          section.append(list);
+          return section;
+        }));
+      }
+
+      function openShortcuts(trigger = document.activeElement) {
+        shortcutsOpener = trigger && typeof trigger.focus === "function" ? trigger : null;
+        renderShortcuts();
+        shortcutsDialog.showModal();
+        shortcutsDialog.focus();
+      }
 
       function matchPaletteActions(query) {
         const available = paletteActions.filter((action) => !action.available || action.available());
@@ -1427,6 +1592,7 @@
       }
 
       function openPalette() {
+        paletteOpener = document.activeElement;
         paletteInput.value = "";
         renderPalette();
         paletteDialog.showModal();
@@ -1492,7 +1658,7 @@
           projectToggle.focus();
           return;
         }
-        const popupOpen = moveDialog.open || settingsDialog.open || createDialog.open || resultDialog.open;
+        const popupOpen = modalDialogs.some((dialog) => dialog.open);
         if ((event.metaKey || event.ctrlKey) && isKKey(event)) {
           clearChord();
           if (event.repeat) {
@@ -1504,6 +1670,13 @@
             event.preventDefault();
             openPalette();
           }
+          return;
+        }
+        const noAccel = !(event.metaKey || event.ctrlKey || event.altKey);
+        if (shortcutsDialog.open && !event.repeat && noAccel && event.key === "?") {
+          clearChord();
+          event.preventDefault();
+          closeShortcuts();
           return;
         }
         if (popupOpen || paletteDialog.open) {
@@ -1518,32 +1691,19 @@
           clearChord();
           return;
         }
-        const plain = !(event.metaKey || event.ctrlKey || event.altKey || event.shiftKey);
-        if (chordKey === "g") {
+        const plain = noAccel && !event.shiftKey;
+        if (chordKey) {
+          const prefix = chordKey;
           clearChord();
-          if (plain && event.key === "a") {
+          const match = plain && chordKeybinds.get(`${prefix} ${event.key}`);
+          if (match) {
             event.preventDefault();
-            if (snapshot) openCreate();
-            return;
-          }
-          if (plain && event.key === "o") {
-            event.preventDefault();
-            if (snapshot) openPalette();
-            return;
-          }
-          if (plain && event.key === "h") {
-            event.preventDefault();
-            openGithub();
-            return;
-          }
-          if (plain && event.key === "s") {
-            event.preventDefault();
-            if (snapshot) openSettings();
+            match.run();
             return;
           }
         }
-        if (plain && event.key === "g") {
-          chordKey = "g";
+        if (plain && chordPrefixes.has(event.key)) {
+          chordKey = event.key;
           chordTimer = setTimeout(clearChord, 1000);
           return;
         }
@@ -1551,9 +1711,12 @@
         if (index >= 0) {
           event.preventDefault();
           select(sidebar[index]);
-        } else if (plain && event.key === "r") {
+          return;
+        }
+        const single = singleKeybinds.get(event.key);
+        if (single && noAccel && (single.allowShift || !event.shiftKey)) {
           event.preventDefault();
-          refreshNow();
+          single.run();
         }
       }
 
@@ -3306,10 +3469,10 @@
       document.getElementById("refresh").addEventListener("click", refreshNow);
       document.addEventListener("visibilitychange", tick);
       document.getElementById("create-task").addEventListener("click", () => {
-        if (snapshot && !moveDialog.open && !settingsDialog.open && !createDialog.open && !resultDialog.open && !paletteDialog.open) openCreate();
+        if (snapshot && !anyDialogOpen()) openCreate();
       });
       document.getElementById("open-palette").addEventListener("click", () => {
-        if (snapshot && !moveDialog.open && !settingsDialog.open && !createDialog.open && !resultDialog.open && !paletteDialog.open) openPalette();
+        if (snapshot && !anyDialogOpen()) openPalette();
       });
       document.getElementById("open-settings").addEventListener("click", openSettings);
       document.getElementById("attention-badge").addEventListener("click", chooseAttention);
@@ -3329,6 +3492,7 @@
       wireDismiss(createDialog, "close-create", closeCreate);
       wireDismiss(resultDialog, "close-result", closeResult);
       wireDismiss(paletteDialog, "close-palette", () => paletteDialog.close());
+      wireDismiss(shortcutsDialog, "close-shortcuts", closeShortcuts);
 
       document.getElementById("logo").src = document.getElementById("icon").href;
       window.addEventListener("resize", relayoutFlow);
