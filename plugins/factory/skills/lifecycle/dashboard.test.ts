@@ -714,6 +714,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     set textContent(value) { this.children = [String(value)]; }
     get options() { return this.children.filter((child: any) => child.tag === "option"); }
     setAttribute(name: string, value: unknown) { this[name === "class" ? "className" : name] = value; }
+    removeAttribute(name: string) { delete this[name === "class" ? "className" : name]; }
     addEventListener(name: string, callback: unknown) { this.listeners.set(name, callback); }
     async fire(name: string, event: Json = {}) {
       const dispatched = { target: this, ...event, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
@@ -788,12 +789,13 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     static now() { return now; }
   }
   const { marked, ...data } = await import("./dashboard.mjs");
+  const opened: unknown[][] = [];
   const context = vm.createContext({
     ...data,
     document, location, URL, URLSearchParams, Date: ClockDate, marked,
     DOMPurify: { sanitize: (markup: string, config: unknown) => { sanitized.push({ markup, config }); return parseHTML(markup); } },
     history: { replaceState: (_: unknown, __: unknown, value: string) => { location.href = new URL(value, location).href; } },
-    window: { addEventListener: (name: string, callback: () => void) => { if (name === "resize") resizeListeners.push(callback); }, confirm },
+    window: { addEventListener: (name: string, callback: () => void) => { if (name === "resize") resizeListeners.push(callback); }, confirm, open: (...args: unknown[]) => { opened.push(args); return null; } },
     matchMedia: (query: string) => ({ matches: /reduce/.test(query) ? reducedMotion : phoneWidth > 0 }),
     ResizeObserver: class { observe() {} },
     setTimeout: (callback: unknown, delay: unknown) => { timers.push({ callback, delay }); return timers.length; },
@@ -818,7 +820,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     document.listeners.get("keydown")(pressed);
     return pressed;
   };
-  return { run, document, directory, url, press, sanitized, timers, resize: (width: number) => { elements.get("flow-wrap").clientWidth = width; resizeListeners.forEach((callback) => callback()); }, get: (id: string): Element => elements.get(id), setNow: (value: number) => { now = value; } };
+  return { run, document, directory, url, press, sanitized, timers, opened, resize: (width: number) => { elements.get("flow-wrap").clientWidth = width; resizeListeners.forEach((callback) => callback()); }, get: (id: string): Element => elements.get(id), setNow: (value: number) => { now = value; } };
 }
 
 test("unchanged refresh updates elapsed labels without replacing expanded rows or move drafts", async (t) => {
@@ -1929,8 +1931,9 @@ test("the popup can resolve an initial task with an outcome and comment", async 
   assert.equal(ui.get("detail").dataset.state, "initial");
 });
 
-test("the Settings item at the bottom of the sidebar opens one settings dialog", async (t) => {
-  assert.match(html, /<nav id="factories"[^>]*><\/nav>\s*<div id="sidebar-footer">\s*<button id="open-settings" class="factory-item" type="button" aria-label="Settings">[\s\S]*?<span class="name">Settings<\/span>/);
+test("the Settings icon button in the top bar opens one settings dialog", async (t) => {
+  assert.doesNotMatch(html, /id="sidebar-footer"|id="bar-settings"/);
+  assert.match(html, /<button id="open-settings" class="icon-button" type="button"[^>]* aria-label="Settings" title="Settings">/);
   const ui = await dashboard(t);
   await ui.get("open-settings").fire("click");
   assert.equal(ui.get("settings-dialog").open, true);
@@ -2410,7 +2413,7 @@ test("Cmd+K and Ctrl+K toggle the task palette, and other dialogs keep it closed
   assert.equal(palette.open, false);
   ui.press("k", { ctrlKey: true });
   assert.equal(palette.open, true);
-  assert.equal(ui.get("palette-list").children.length, 6);
+  assert.equal(ui.get("palette-list").children.length, 7);
   palette.open = false;
 
   for (const id of ["settings-dialog", "move-dialog", "create-dialog"]) {
@@ -2600,12 +2603,12 @@ test("palette arrows wrap and Enter docks the task's list and focuses its row", 
   ui.press("k", { metaKey: true });
   const input = ui.get("palette-input");
   const options = () => ui.get("palette-list").children.map((option) => option["aria-selected"]);
-  assert.deepEqual(options(), ["true", "false", "false", "false", "false", "false"]);
+  assert.deepEqual(options(), ["true", "false", "false", "false", "false", "false", "false"]);
   assert.equal((await input.fire("keydown", { key: "ArrowUp" })).defaultPrevented, true);
-  assert.deepEqual(options(), ["false", "false", "false", "false", "false", "true"]);
+  assert.deepEqual(options(), ["false", "false", "false", "false", "false", "false", "true"]);
   await input.fire("keydown", { key: "ArrowDown" });
   await input.fire("keydown", { key: "ArrowDown" });
-  assert.deepEqual(options(), ["false", "true", "false", "false", "false", "false"]);
+  assert.deepEqual(options(), ["false", "true", "false", "false", "false", "false", "false"]);
 
   input.value = "issue-3";
   await input.fire("input");
@@ -2669,7 +2672,7 @@ test("the palette button opens the palette, but not over another dialog", async 
   const ui = await dashboard(t);
   await ui.get("open-palette").fire("click");
   assert.equal(ui.get("palette-dialog").open, true);
-  assert.equal(ui.get("palette-list").children.length, 6);
+  assert.equal(ui.get("palette-list").children.length, 7);
   ui.get("palette-dialog").open = false;
   ui.get("move-dialog").open = true;
   await ui.get("open-palette").fire("click");
@@ -2713,7 +2716,7 @@ test("the project dropdown lists the sorted factories, switches on a pick, and c
   assert.match(ui.run("location.href"), /file=other\.repo-factory\.json/);
   assert.equal(ui.get("project-name").textContent, "other/repo");
 
-  await ui.get("bar-settings").fire("click");
+  await ui.get("open-settings").fire("click");
   assert.equal(ui.get("settings-dialog").open, true, "The settings button opens the settings dialog.");
 });
 
@@ -4048,4 +4051,58 @@ test("Create task button, ga keybind, Cmd+K entry, single field, paste/drop imag
   assert.equal(dialog.open, false);
   assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), ["add-create-button-1.png"]);
 });
+
+test("top-bar action buttons are icon-only and color-coded, and the GitHub button, gh keybind, and Cmd+K entry work", async (t) => {
+  for (const id of ["create-task", "open-palette", "open-github", "refresh", "open-settings"]) {
+    assert.match(html, new RegExp(`id="${id}" class="icon-button"[^>]*aria-label="[^"]+"[^>]*title="[^"]+"`));
+    assert.match(html, new RegExp(`#${id} \\{ --c: var\\(--`));
+  }
+  assert.match(html, /<a id="open-github" class="icon-button" target="_blank" rel="noopener noreferrer"[^>]*aria-keyshortcuts="g h" hidden>/);
+  assert.doesNotMatch(html, /<(?:button|a) id="(?:create-task|open-palette|open-github|refresh|open-settings)"[\s\S]*?<span class="label">/);
+
+  const ui = await dashboard(t);
+  const github = ui.get("open-github");
+  assert.equal(github.hidden, false);
+  assert.equal(github.href, "https://github.com/owner/repo");
+
+  // gh opens the GitHub repo; interrupted chord or modifiers do not
+  ui.press("g", { metaKey: true });
+  ui.press("h");
+  assert.equal(ui.opened.length, 0);
+  ui.press("g");
+  ui.press("x");
+  ui.press("h");
+  assert.equal(ui.opened.length, 0);
+  ui.press("g");
+  const gh = ui.press("h");
+  assert.equal(gh.defaultPrevented, true);
+  assert.deepEqual(ui.opened, [["https://github.com/owner/repo", "_blank", "noopener,noreferrer"]]);
+
+  // Cmd+K lists Open GitHub repository and runs it
+  ui.press("k", { metaKey: true });
+  const input = ui.get("palette-input");
+  input.value = "open github";
+  await input.fire("input");
+  assert.equal(ui.get("palette-list").children.length, 1);
+  assert.match(ui.get("palette-list").children[0].textContent, /Open GitHub repository/);
+  await input.fire("keydown", { key: "Enter" });
+  assert.equal(ui.get("palette-dialog").open, false);
+  assert.equal(ui.opened.length, 2);
+
+  // Non-GitHub project hides the button, omits the Cmd+K action, and ignores gh
+  await writeFile(join(ui.directory, "local.project-factory.json"),
+    JSON.stringify({ ...example, id: "local-factory", project: "local-project", updated_at: "2026-05-01T12:00:00Z" }));
+  await ui.run("refresh()");
+  await ui.run(`select("local.project-factory.json")`);
+  assert.equal(github.hidden, true);
+  assert.equal(github.href, undefined);
+  ui.press("g");
+  ui.press("h");
+  assert.equal(ui.opened.length, 2);
+  ui.press("k", { metaKey: true });
+  input.value = "open github";
+  await input.fire("input");
+  assert.equal(ui.get("palette-list").children.length, 0);
+});
+
 

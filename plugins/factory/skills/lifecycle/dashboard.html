@@ -72,14 +72,13 @@
       .brand { display: flex; align-items: center; gap: 10px; }
       .brand img { display: block; width: 28px; height: 28px; }
       h1 { margin: 0; font-size: 20px; font-weight: 600; }
-      .refresh { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+      .refresh { display: flex; align-items: center; gap: 8px; margin-left: auto; }
       .layout { display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
         grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
       /* A fixed width: it never depends on the project names or on the selected item. */
       #sidebar { grid-column: 1; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border);
         width: clamp(240px, 22vw, 360px); }
       #factories { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; padding: 16px 12px; overflow-y: auto; }
-      #sidebar-footer { flex: none; padding: 8px 12px; border-top: 1px solid var(--border); }
       #factories p { margin: 4px 12px; }
       .factory-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 12px; text-align: left;
         background: transparent; border-color: transparent; font-weight: 400; }
@@ -186,7 +185,27 @@
       @keyframes task-flash { from { background: color-mix(in srgb, var(--accent) 25%, transparent); } }
       .icon-button { display: inline-flex; flex: none; align-items: center; justify-content: center;
         width: 32px; height: 32px; padding: 0; line-height: 1; }
+      .icon-button[hidden] { display: none; }
       .icon-button svg { display: block; }
+      a.icon-button { color: var(--fg); background: var(--btn-bg); border: 1px solid var(--border); border-radius: 6px;
+        text-decoration: none; cursor: pointer; }
+      a.icon-button:hover { background: var(--btn-hover); text-decoration: none; }
+      a.icon-button:active { background: var(--btn-active); }
+      @media (prefers-reduced-motion: no-preference) {
+        a.icon-button:active { transform: translateY(1px); }
+      }
+      .refresh .icon-button { color: var(--c, var(--fg));
+        background: color-mix(in srgb, var(--c, var(--neutral)) 8%, var(--btn-bg));
+        border-color: color-mix(in srgb, var(--c, var(--neutral)) 45%, var(--border)); }
+      .refresh .icon-button:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--c, var(--neutral)) 16%, var(--btn-bg)); }
+      .refresh .icon-button:active:not(:disabled) {
+        background: color-mix(in srgb, var(--c, var(--neutral)) 22%, var(--btn-bg)); }
+      #create-task { --c: var(--success); }
+      #open-palette { --c: var(--accent); }
+      #open-github { --c: var(--done); }
+      #refresh { --c: var(--attention); }
+      #open-settings { --c: var(--neutral); }
       .settings-tabs { display: flex; gap: 4px; margin: 0 0 16px; box-shadow: inset 0 -1px 0 var(--border); overflow-x: auto; }
       .settings-tab { flex: none; padding: 8px 12px; border: 0; border-bottom: 2px solid transparent;
         border-radius: 6px 6px 0 0; background: transparent; color: var(--fg-muted); font-weight: 500; white-space: nowrap; }
@@ -372,7 +391,7 @@
         .refresh { margin-left: 0; }
       }
       @media (max-width: 600px) { main { padding: 16px; } .detail-head, .task-row { padding: 16px; } }
-      /* The project switcher and its settings button replace the brand and the title pill on phones. */
+      /* The project switcher replaces the brand on phones. */
       #project-bar { display: none; }
       #project-switch { position: relative; min-width: 0; }
       #project-toggle { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 4px 12px; font-weight: 600; }
@@ -382,8 +401,6 @@
         max-width: calc(100vw - 32px); max-height: 60dvh; overflow-y: auto; padding: 4px; background: var(--bg);
         border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgb(1 4 9 / .2); }
       #project-menu .factory-item { width: 100%; max-width: 100%; }
-      #create-task, #open-palette, #refresh { display: inline-flex; align-items: center; gap: 8px; }
-      #create-task svg, #open-palette svg, #refresh svg { flex: none; }
       @media (prefers-reduced-motion: no-preference) {
         #refresh[aria-busy="true"] svg { animation: spin 1s linear infinite; }
       }
@@ -391,7 +408,7 @@
       /* Phones and touch screens: 44px targets and 16px inputs (iOS zooms smaller ones). */
       @media (max-width: 700px), (pointer: coarse) {
         button, select, input, textarea { min-height: 44px; font-size: 16px; }
-        .icon-button { width: 44px; height: 44px; }
+        .icon-button { width: 44px; height: 44px; min-height: 44px; }
         .move { padding: 3px 16px; }
         .summary-toggle { padding: 0 8px 0 0; }
         summary { padding: 12px 0; }
@@ -404,9 +421,8 @@
         .brand, #sidebar { display: none; }
         #project-bar { display: flex; flex: 1 1 0; align-items: center; gap: 8px; min-width: 0; }
         .refresh { display: contents; }
-        #create-task, #open-palette, #refresh { order: 1; justify-content: center; width: 44px; padding: 0; }
+        #create-task, #open-palette, #open-github, #refresh, #open-settings { order: 1; }
         #attention-badge, #stops-badge { order: 1; justify-content: center; min-width: 44px; padding: 0 8px; }
-        #create-task .label, #open-palette .label, #refresh .label { display: none; }
         .layout { padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
         main { min-width: 0; padding-top: 16px; }
         /* The vertical chart is drawn at the screen width, so its text is at its real size. */
@@ -446,13 +462,6 @@
           </button>
           <nav id="project-menu" aria-label="Projects" hidden></nav>
         </div>
-        <button id="bar-settings" class="icon-button" type="button" aria-label="Settings" title="Settings">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
-            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M7.1 3.49L7.37 1.83L8.63 1.83L8.9 3.49L10.56 4.18L11.91 3.19L12.81 4.09L11.82 5.44L12.51 7.1L14.17 7.37L14.17 8.63L12.51 8.9L11.82 10.56L12.81 11.91L11.91 12.81L10.56 11.82L8.9 12.51L8.63 14.17L7.37 14.17L7.1 12.51L5.44 11.82L4.09 12.81L3.19 11.91L4.18 10.56L3.49 8.9L1.83 8.63L1.83 7.37L3.49 7.1L4.18 5.44L3.19 4.09L4.09 3.19L5.44 4.18Z"/>
-            <circle cx="8" cy="8" r="2"/>
-          </svg>
-        </button>
       </div>
       <div class="brand">
         <img id="logo" alt="" width="28" height="28">
@@ -470,42 +479,41 @@
           <span>Stops</span>
           <span id="stops-count"></span>
         </button>
-        <button id="create-task" type="button" aria-haspopup="dialog" aria-label="Create task (G then A)" title="Create task (G then A)" aria-keyshortcuts="g a">
+        <button id="create-task" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Create task (G then A)" title="Create task (G then A)" aria-keyshortcuts="g a">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 3v10M3 8h10"/>
           </svg>
-          <span class="label">Create task</span>
         </button>
-        <button id="open-palette" type="button" aria-haspopup="dialog" aria-label="Open a task (Cmd+K)" title="Open a task (Cmd+K)">
+        <button id="open-palette" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Open a task (Cmd+K)" title="Open a task (Cmd+K)">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/>
           </svg>
-          <span class="label">Open task</span>
         </button>
-        <button id="refresh" type="button" aria-label="Refresh" title="Refresh (R)" aria-keyshortcuts="r">
+        <a id="open-github" class="icon-button" target="_blank" rel="noopener noreferrer" aria-label="Open GitHub repository (G then H)" title="Open GitHub repository (G then H)" aria-keyshortcuts="g h" hidden>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>
+          </svg>
+        </a>
+        <button id="refresh" class="icon-button" type="button" aria-label="Refresh (R)" title="Refresh (R)" aria-keyshortcuts="r">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3"/>
           </svg>
-          <span class="label">Refresh</span>
+        </button>
+        <button id="open-settings" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Settings" title="Settings">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7.1 3.49L7.37 1.83L8.63 1.83L8.9 3.49L10.56 4.18L11.91 3.19L12.81 4.09L11.82 5.44L12.51 7.1L14.17 7.37L14.17 8.63L12.51 8.9L11.82 10.56L12.81 11.91L11.91 12.81L10.56 11.82L8.9 12.51L8.63 14.17L7.37 14.17L7.1 12.51L5.44 11.82L4.09 12.81L3.19 11.91L4.18 10.56L3.49 8.9L1.83 8.63L1.83 7.37L3.49 7.1L4.18 5.44L3.19 4.09L4.09 3.19L5.44 4.18Z"/>
+            <circle cx="8" cy="8" r="2"/>
+          </svg>
         </button>
       </div>
     </header>
     <div class="layout">
     <aside id="sidebar">
       <nav id="factories" aria-label="Factories"></nav>
-      <div id="sidebar-footer">
-        <button id="open-settings" class="factory-item" type="button" aria-label="Settings">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
-            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M7.1 3.49L7.37 1.83L8.63 1.83L8.9 3.49L10.56 4.18L11.91 3.19L12.81 4.09L11.82 5.44L12.51 7.1L14.17 7.37L14.17 8.63L12.51 8.9L11.82 10.56L12.81 11.91L11.91 12.81L10.56 11.82L8.9 12.51L8.63 14.17L7.37 14.17L7.1 12.51L5.44 11.82L4.09 12.81L3.19 11.91L4.18 10.56L3.49 8.9L1.83 8.63L1.83 7.37L3.49 7.1L4.18 5.44L3.19 4.09L4.09 3.19L5.44 4.18Z"/>
-            <circle cx="8" cy="8" r="2"/>
-          </svg>
-          <span class="name">Settings</span>
-        </button>
-      </div>
     </aside>
     <main>
       <p id="discovery-error" role="alert" hidden></p>
@@ -781,6 +789,10 @@
       }
 
       const projectRepo = () => /^[\w.-]+\/[\w.-]+$/.test(snapshot?.project ?? "") ? snapshot.project : null;
+      const projectRepoURL = () => {
+        const repo = projectRepo();
+        return repo ? `https://github.com/${repo}` : null;
+      };
 
       function linkify(text) {
         const repo = projectRepo();
@@ -1040,7 +1052,21 @@
         drawSource(enabled);
         drawAttention();
         drawStops();
+        drawGithub();
         renderDetail(chosen);
+      }
+
+      function drawGithub() {
+        const url = projectRepoURL();
+        const link = document.getElementById("open-github");
+        link.hidden = !url;
+        if (url) link.href = url;
+        else link.removeAttribute("href");
+      }
+
+      function openGithub() {
+        const url = projectRepoURL();
+        if (url) window.open(url, "_blank", "noopener,noreferrer");
       }
 
       // The header badge and the page title count the items that wait for the user.
@@ -1319,13 +1345,23 @@
           keywords: "create task new add ga",
           run: () => openCreate(),
         },
+        {
+          id: "open-github",
+          title: "Open GitHub repository",
+          shortcut: "g h",
+          note: "Open the project repository on GitHub",
+          keywords: "github repo repository open gh",
+          available: () => Boolean(projectRepoURL()),
+          run: () => openGithub(),
+        },
       ];
 
       function matchPaletteActions(query) {
+        const available = paletteActions.filter((action) => !action.available || action.available());
         const text = query.trim().toLowerCase();
-        if (!text) return paletteActions;
+        if (!text) return available;
         const terms = text.split(/\s+/);
-        return paletteActions.filter((action) => terms.every((term) => action.keywords.includes(term)));
+        return available.filter((action) => terms.every((term) => action.keywords.includes(term)));
       }
 
       function setPaletteActive(index) {
@@ -1485,6 +1521,11 @@
           if (plain && event.key === "a") {
             event.preventDefault();
             if (snapshot) openCreate();
+            return;
+          }
+          if (plain && event.key === "h") {
+            event.preventDefault();
+            openGithub();
             return;
           }
         }
@@ -3245,6 +3286,7 @@
         renderDetail(null);
         snapshot = lastSource = null;
         drawAttention();
+        drawGithub();
         etags.clear();
         return refresh();
       }
@@ -3259,7 +3301,6 @@
       document.getElementById("open-settings").addEventListener("click", openSettings);
       document.getElementById("attention-badge").addEventListener("click", chooseAttention);
       document.getElementById("stops-badge").addEventListener("click", chooseStops);
-      document.getElementById("bar-settings").addEventListener("click", openSettings);
       projectToggle.addEventListener("click", () => setProjectMenu(projectMenu.hidden));
       document.addEventListener("click", (event) => {
         if (!projectMenu.hidden && !event.target.closest("#project-switch")) setProjectMenu(false);

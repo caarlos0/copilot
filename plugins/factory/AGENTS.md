@@ -430,7 +430,7 @@ the workers have a new brief or are parked. CLI writes after dashboard feedback 
 `--expected-revision` plus `--ack-feedback` or `--feedback-id`.
 The factory waits on dashboard events even when all workers are blocked.
 Dashboard changes do not stop workers, resume a paused run, or grant authority.
-The "Settings" item pinned at the bottom of the sidebar opens one settings dialog.
+The top bar groups five color-coded, icon-only action buttons (Create task, Open task, Open GitHub repository, Refresh, and Settings) with accessible labels and keybind tooltips. The GitHub button derives `https://github.com/<owner/repo>` from `project`, opens it in a new tab (`rel="noopener noreferrer"`), works through the `gh` keybind (`g` then `h`) and the Cmd+K palette, and hides when `project` is not a GitHub `owner/repo`. The Settings button in the top bar opens one settings dialog.
 The dialog groups settings into three tabs (`Workers`, `Lever`, `Models`)
 and shows one tab at a time. The `Models` tab lists one block per worker role
 with the model input and reasoning effort select side by side. It keeps the active tab in memory across refreshes
