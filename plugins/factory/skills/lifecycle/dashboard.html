@@ -269,6 +269,15 @@
       .form-field > label { margin: 0; }
       .settings-panel > :first-child, .move-form fieldset > .form-field:first-child { margin-top: 0; }
       .field-hint { margin: 6px 0 0; padding: 0; color: var(--fg-muted); font-size: 12px; line-height: 1.5; }
+      .move-form textarea.drop-active { border-color: var(--accent); outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); }
+      .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+      .attachment-list[hidden] { display: none; }
+      .attachment-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 8px 4px 4px;
+        border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12px; max-width: 100%; }
+      .attachment-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; flex: none; background: var(--surface); }
+      .attachment-label { color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .attachment-remove { padding: 0 4px; border: 0; background: transparent; color: var(--fg-muted); font-size: 16px; line-height: 1; cursor: pointer; }
+      .attachment-remove:hover { color: var(--fg); }
       .role-heading { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
       .role-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(140px, 168px); gap: 8px; }
       .role-row input, .role-row select { margin: 0; }
@@ -586,7 +595,7 @@
     <noscript>The factory page needs JavaScript.</noscript>
     <script type="module">
       import { marked, DOMPurify } from "./dashboard.mjs";
-      import { states, outcomes, transitions, artifactName, briefName, githubURL, advisoryURL, validate, countByState, entered, byRecency, cardSummary, rankTasks, compareFactories, factorySection, factorySections, fitProjectLabel, groupStops, sortReferences, cyclesOf, operatorStates, operatorOutcomes, unblockState, unblockChoice, stripRecommended, blockerClasses, blockerMeta, nextRun, nextDue, leverSpends, leverAutonomyCaps, maxParallelWorkers, maxRoleLimit, modelRoles, maxModelLength, reasoningEfforts, digitIndex, taskSlug, maxTaskIdLength, maxTaskTitleLength, maxTaskNoteLength } from "./dashboard.mjs";
+      import { states, outcomes, transitions, artifactName, briefName, githubURL, advisoryURL, validate, countByState, entered, byRecency, cardSummary, rankTasks, compareFactories, factorySection, factorySections, fitProjectLabel, groupStops, sortReferences, cyclesOf, operatorStates, operatorOutcomes, unblockState, unblockChoice, stripRecommended, blockerClasses, blockerMeta, nextRun, nextDue, leverSpends, leverAutonomyCaps, maxParallelWorkers, maxRoleLimit, modelRoles, maxModelLength, reasoningEfforts, digitIndex, maxTaskRequestLength, maxAttachmentBytes, maxTaskAttachments, attachmentMimeTypes } from "./dashboard.mjs";
 
       const SVG = "http://www.w3.org/2000/svg";
       const NODE = { w: 160, h: 110 };
@@ -1284,11 +1293,16 @@
         form.focusActive();
       }
 
+      function closeCreate() {
+        createDialog.querySelector("form")?.cleanup?.();
+        createDialog.close();
+      }
+
       function openCreate() {
         const form = createForm();
         document.getElementById("create-body").replaceChildren(form);
         createDialog.showModal();
-        form.querySelector("input").focus();
+        form.querySelector("textarea").focus();
       }
 
       const paletteInput = document.getElementById("palette-input");
@@ -1807,93 +1821,192 @@
         const file = selection;
         const form = element("form", null, "move-form");
         const fields = element("fieldset");
-        const textField = (name, labelText, { required = false, type = "text", maxLength, placeholder = "", hint } = {}) => {
-          const group = element("div", null, "form-field");
-          const label = element("label", labelText);
-          const input = element("input");
-          input.type = type;
-          input.name = name;
-          input.autocomplete = "off";
-          if (required) input.required = true;
-          if (maxLength) input.maxLength = maxLength;
-          if (placeholder) input.placeholder = placeholder;
-          label.append(input);
-          group.append(label);
-          if (hint) {
-            const note = element("p", hint, "field-hint");
-            note.id = `create-${name}-hint`;
-            input.setAttribute("aria-describedby", note.id);
-            group.append(note);
-          }
-          return { group, input };
-        };
-        const title = textField("title", "Title", {
-          required: true, maxLength: maxTaskTitleLength, placeholder: "Example: Fix retry loop on 401",
-        });
-        const id = textField("id", "Task ID", {
-          maxLength: maxTaskIdLength, placeholder: "Built from title",
-          hint: "Optional. Leave empty to build a slug from the title.",
-        });
-        title.input.addEventListener("input", () => {
-          id.input.placeholder = taskSlug(title.input.value) || "Built from title";
-        });
-        const issue = textField("issue", "Issue URL", {
-          type: "url", placeholder: "https://github.com/owner/repo/issues/123",
-        });
-        const pr = textField("pr", "Pull request URL", {
-          type: "url", placeholder: "https://github.com/owner/repo/pull/123",
-        });
-        const noteField = element("div", null, "form-field");
-        const noteLabel = element("label", "Note or goal");
-        const note = element("textarea");
-        note.name = "note";
-        note.rows = 3;
-        note.maxLength = maxTaskNoteLength;
-        note.placeholder = "Optional context or goal for the factory.";
-        noteLabel.append(note);
-        noteField.append(noteLabel);
+        const group = element("div", null, "form-field");
+        const label = element("label", "Task");
+        const text = element("textarea");
+        text.name = "text";
+        text.rows = 6;
+        text.required = true;
+        text.maxLength = maxTaskRequestLength;
+        text.placeholder = "Describe the task. You can paste links or images.";
+        const hint = element("p", "Press Enter for a new line. Press Cmd+Enter or Ctrl+Enter to submit. Paste or drop PNG, JPEG, GIF, or WebP images.", "field-hint");
+        hint.id = "create-text-hint";
+        text.setAttribute("aria-describedby", hint.id);
+        label.append(text);
+        group.append(label, hint);
+        const list = element("div", null, "attachment-list");
+        list.setAttribute("aria-label", "Attached images");
+        list.hidden = true;
         const error = element("p", null, "save-error");
         error.setAttribute("role", "alert");
         error.hidden = true;
         const save = element("button", "Create task", "action-primary");
         save.type = "submit";
-        save.title = "Create task (Enter)";
+        save.title = "Create task (Cmd+Enter or Ctrl+Enter)";
         const actions = element("div", null, "controls");
         actions.append(save);
-        fields.append(title.group, id.group, issue.group, pr.group, noteField, error, actions);
+        fields.append(group, list, error, actions);
         form.append(fields);
+
+        const attachments = [];
+        let uploading = 0;
+        let submitted = false;
+        const allowedTypes = new Set(attachmentMimeTypes);
+        const formatBytes = (bytes) => (bytes >= 1024 * 1024
+          ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+        const typeLabel = (mime) => mime.replace(/^image\//, "").toUpperCase();
+        const revoke = (item) => {
+          if (item.url && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(item.url);
+          item.url = null;
+        };
+        const deleteRemote = (name) => {
+          fetch(`/api/attachments/delete?${new URLSearchParams({ file })}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name }),
+          }).catch(() => {});
+        };
+        const syncState = () => {
+          list.hidden = attachments.length === 0;
+          save.disabled = uploading > 0;
+        };
+        const removeItem = (item) => {
+          item.removed = true;
+          const index = attachments.indexOf(item);
+          if (index !== -1) attachments.splice(index, 1);
+          revoke(item);
+          item.chip.remove();
+          if (item.name && !submitted) deleteRemote(item.name);
+          syncState();
+        };
+        const addImages = (files) => {
+          for (const blob of files) {
+            const mime = (blob.type || "").toLowerCase();
+            if (!allowedTypes.has(mime)) {
+              error.textContent = "Only PNG, JPEG, GIF, and WebP images are supported.";
+              error.hidden = false;
+              continue;
+            }
+            if (blob.size > maxAttachmentBytes) {
+              error.textContent = `Each image must be at most ${Math.round(maxAttachmentBytes / (1024 * 1024))} MiB.`;
+              error.hidden = false;
+              continue;
+            }
+            if (attachments.length >= maxTaskAttachments) {
+              error.textContent = `You can attach at most ${maxTaskAttachments} images.`;
+              error.hidden = false;
+              break;
+            }
+            error.hidden = true;
+            const chip = element("span", null, "attachment-chip");
+            const item = { name: null, url: null, chip, removed: false };
+            if (typeof URL.createObjectURL === "function") {
+              item.url = URL.createObjectURL(blob);
+              const img = element("img", null, "attachment-thumb");
+              img.src = item.url;
+              img.alt = `${typeLabel(mime)} preview`;
+              chip.append(img);
+            }
+            const caption = element("span", "Uploading...", "attachment-label");
+            const remove = element("button", "×", "attachment-remove");
+            remove.type = "button";
+            remove.setAttribute("aria-label", "Remove image");
+            remove.title = "Remove image";
+            remove.addEventListener("click", () => removeItem(item));
+            chip.append(caption, remove);
+            list.append(chip);
+            attachments.push(item);
+            uploading += 1;
+            syncState();
+            requestJSON(`/api/attachments?${new URLSearchParams({ file })}`, {
+              method: "POST",
+              headers: { "Content-Type": mime },
+              body: blob,
+            }).then((result) => {
+              if (item.removed || submitted) {
+                if (result?.name) deleteRemote(result.name);
+                return;
+              }
+              item.name = result.name;
+              caption.textContent = `${typeLabel(mime)} · ${formatBytes(result.size ?? blob.size)}`;
+            }).catch((cause) => {
+              if (item.removed) return;
+              removeItem(item);
+              error.textContent = `The image did not upload: ${cause.message}`;
+              error.hidden = false;
+            }).finally(() => {
+              uploading = Math.max(0, uploading - 1);
+              syncState();
+            });
+          }
+        };
+
+        form.cleanup = () => {
+          for (const item of [...attachments]) {
+            item.removed = true;
+            revoke(item);
+            if (item.name && !submitted) deleteRemote(item.name);
+          }
+          attachments.length = 0;
+        };
+
+        text.addEventListener("paste", (event) => {
+          const items = [...(event.clipboardData?.items ?? [])];
+          const images = items
+            .filter((entry) => entry.kind === "file" && entry.type?.startsWith("image/"))
+            .map((entry) => entry.getAsFile())
+            .filter(Boolean);
+          if (!images.length && event.clipboardData?.files?.length) {
+            images.push(...[...event.clipboardData.files].filter((entry) => entry.type?.startsWith("image/")));
+          }
+          if (!images.length) return;
+          event.preventDefault();
+          addImages(images);
+        });
+        text.addEventListener("dragover", (event) => {
+          event.preventDefault();
+          text.classList.add("drop-active");
+        });
+        text.addEventListener("dragleave", () => {
+          text.classList.remove("drop-active");
+        });
+        text.addEventListener("drop", (event) => {
+          event.preventDefault();
+          text.classList.remove("drop-active");
+          const files = [...(event.dataTransfer?.files ?? [])];
+          if (files.length) addImages(files);
+        });
         form.addEventListener("keydown", (event) => {
-          if (event.key !== "Enter") return;
-          const plainInput = event.target.tagName === "INPUT" && !(event.metaKey || event.ctrlKey || event.altKey || event.shiftKey);
-          if (!plainInput && !(event.metaKey || event.ctrlKey)) return;
+          if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
           event.preventDefault();
           if (!save.disabled) form.requestSubmit();
         });
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
-          if (fields.disabled) return;
-          const titleValue = title.input.value.trim();
-          if (!titleValue) {
-            error.textContent = "Enter a title.";
+          if (fields.disabled || uploading > 0) return;
+          if (!text.value.trim()) {
+            error.textContent = "Enter a task description.";
             error.hidden = false;
-            title.input.focus();
+            text.focus();
             return;
           }
           fields.disabled = true;
           error.hidden = true;
           mutation += 1;
           try {
-            const payload = { title: titleValue };
-            if (id.input.value.trim()) payload.id = id.input.value.trim();
-            if (issue.input.value.trim()) payload.issue = issue.input.value.trim();
-            if (pr.input.value.trim()) payload.pr = pr.input.value.trim();
-            if (note.value.trim()) payload.note = note.value.trim();
+            const payload = { text: text.value };
+            const names = attachments.map((item) => item.name).filter(Boolean);
+            if (names.length) payload.attachments = names;
             const data = await requestJSON(`/api/tasks?${new URLSearchParams({ file })}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(payload),
             });
             validate(data);
+            submitted = true;
+            for (const item of attachments) revoke(item);
+            attachments.length = 0;
             if (createDialog.querySelector("form") === form) createDialog.close();
             if (selection === file) load(data, file);
           } catch (cause) {
@@ -1902,6 +2015,7 @@
           } finally {
             mutation += 1;
             fields.disabled = false;
+            syncState();
           }
         });
         return form;
@@ -3158,7 +3272,7 @@
       paletteInput.addEventListener("input", renderPalette);
       wireDismiss(moveDialog, "close-move", closeMove);
       wireDismiss(settingsDialog, "close-settings", closeSettings);
-      wireDismiss(createDialog, "close-create", () => createDialog.close());
+      wireDismiss(createDialog, "close-create", closeCreate);
       wireDismiss(resultDialog, "close-result", closeResult);
       wireDismiss(paletteDialog, "close-palette", () => paletteDialog.close());
 

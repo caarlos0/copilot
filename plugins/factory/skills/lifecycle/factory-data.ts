@@ -281,7 +281,10 @@ export const prURL = (value: unknown, field = "pr") => githubKind(value, "pull",
 
 export const maxTaskIdLength = 80;
 export const maxTaskTitleLength = 300;
-export const maxTaskNoteLength = 4000;
+export const maxTaskRequestLength = 10000;
+export const maxAttachmentBytes = 5 * 1024 * 1024;
+export const maxTaskAttachments = 10;
+export const attachmentMimeTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 
 export function taskSlug(title: string) {
   return title
@@ -294,12 +297,46 @@ export function taskSlug(title: string) {
     .replace(/-+$/, "");
 }
 
-export function validateTaskId(value: unknown, field = "id") {
-  const id = text(value, field).trim();
-  if (id.length > maxTaskIdLength || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes("..")) {
-    throw new Error(`${field} must start with a letter or digit, contain no '..', and use at most ${maxTaskIdLength} letters, digits, dots, underscores, or hyphens.`);
+export function uniqueTaskId(base: string, existing: Set<string>) {
+  const stem = (base || "task").slice(0, maxTaskIdLength).replace(/-+$/, "") || "task";
+  if (!existing.has(stem)) return stem;
+  for (let n = 2; ; n += 1) {
+    const suffix = `-${n}`;
+    const prefix = stem.slice(0, maxTaskIdLength - suffix.length).replace(/-+$/, "") || "task";
+    const candidate = `${prefix}${suffix}`;
+    if (!existing.has(candidate)) return candidate;
   }
-  return id;
+}
+
+export function deriveTaskFromText(raw: string) {
+  const firstLine = raw.split(/\r?\n/).find((line) => line.trim());
+  if (!firstLine) throw new Error("Enter a task description.");
+  const title = firstLine.trim().slice(0, maxTaskTitleLength).trim();
+  const slug = taskSlug(title) || "task";
+  const issues = new Map<string, string>();
+  const prs = new Map<string, string>();
+  for (const match of raw.matchAll(/https:\/\/github\.com\/[^\s<>()"'`]+/g)) {
+    const cleaned = match[0].replace(/[.,;:!?)\]}]+$/, "");
+    let url: URL;
+    try {
+      url = new URL(cleaned);
+    } catch {
+      continue;
+    }
+    if (url.origin !== "https://github.com" || url.username || url.password) continue;
+    const parts = /^\/([^/]+)\/([^/]+)\/(issues|pull)\/(\d+)(?:\/|$)/.exec(url.pathname);
+    if (!parts) continue;
+    const canonical = `https://github.com/${parts[1]}/${parts[2]}/${parts[3]}/${parts[4]}`;
+    const key = canonical.toLowerCase();
+    if (parts[3] === "issues" && !issues.has(key)) issues.set(key, canonical);
+    if (parts[3] === "pull" && !prs.has(key)) prs.set(key, canonical);
+  }
+  return {
+    title,
+    slug,
+    issue: issues.size === 1 ? [...issues.values()][0] : null,
+    pr: prs.size === 1 ? [...prs.values()][0] : null,
+  };
 }
 
 function fullSHA(value: unknown, field: string) {

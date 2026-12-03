@@ -590,12 +590,52 @@ function githubKind(value, kind, field) {
 function taskSlug(title) {
   return title.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
 }
-function validateTaskId(value, field = "id") {
-  const id = text(value, field).trim();
-  if (id.length > maxTaskIdLength || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes("..")) {
-    throw new Error(`${field} must start with a letter or digit, contain no '..', and use at most ${maxTaskIdLength} letters, digits, dots, underscores, or hyphens.`);
+function uniqueTaskId(base, existing) {
+  const stem = (base || "task").slice(0, maxTaskIdLength).replace(/-+$/, "") || "task";
+  if (!existing.has(stem))
+    return stem;
+  for (let n = 2;; n += 1) {
+    const suffix = `-${n}`;
+    const prefix = stem.slice(0, maxTaskIdLength - suffix.length).replace(/-+$/, "") || "task";
+    const candidate = `${prefix}${suffix}`;
+    if (!existing.has(candidate))
+      return candidate;
   }
-  return id;
+}
+function deriveTaskFromText(raw) {
+  const firstLine = raw.split(/\r?\n/).find((line) => line.trim());
+  if (!firstLine)
+    throw new Error("Enter a task description.");
+  const title = firstLine.trim().slice(0, maxTaskTitleLength).trim();
+  const slug = taskSlug(title) || "task";
+  const issues = new Map;
+  const prs = new Map;
+  for (const match of raw.matchAll(/https:\/\/github\.com\/[^\s<>()"'`]+/g)) {
+    const cleaned = match[0].replace(/[.,;:!?)\]}]+$/, "");
+    let url;
+    try {
+      url = new URL(cleaned);
+    } catch {
+      continue;
+    }
+    if (url.origin !== "https://github.com" || url.username || url.password)
+      continue;
+    const parts = /^\/([^/]+)\/([^/]+)\/(issues|pull)\/(\d+)(?:\/|$)/.exec(url.pathname);
+    if (!parts)
+      continue;
+    const canonical = `https://github.com/${parts[1]}/${parts[2]}/${parts[3]}/${parts[4]}`;
+    const key = canonical.toLowerCase();
+    if (parts[3] === "issues" && !issues.has(key))
+      issues.set(key, canonical);
+    if (parts[3] === "pull" && !prs.has(key))
+      prs.set(key, canonical);
+  }
+  return {
+    title,
+    slug,
+    issue: issues.size === 1 ? [...issues.values()][0] : null,
+    pr: prs.size === 1 ? [...prs.values()][0] : null
+  };
 }
 function fullSHA(value, field) {
   if (value != null && !/^[a-f0-9]{40}$/.test(value)) {
@@ -987,7 +1027,7 @@ function countByState(tasks) {
     counts[task.state] += 1;
   return counts;
 }
-var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskNoteLength = 4000, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
+var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
 var init_factory_data = __esm(() => {
   states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"];
   transitions = {
@@ -1014,6 +1054,7 @@ var init_factory_data = __esm(() => {
   modelRoles = ["investigation", "implementation", "review", "backlog", "improve"];
   reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
   stageRank = { initial: 0, investigation: 1, implementation: 2, review: 3 };
+  maxAttachmentBytes = 5 * 1024 * 1024;
   openStates = ["initial", "investigation", "implementation", "review"];
   blockerClasses = ["user-decision", "outside-action", "external-wait", "ci-infra", "approval"];
   blockerOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -1023,6 +1064,7 @@ var init_factory_data = __esm(() => {
 var exports_archive = {};
 __export(exports_archive, {
   archiveDirectory: () => archiveDirectory,
+  attachmentsDirectory: () => attachmentsDirectory,
   clean: () => clean,
   findArchived: () => findArchived,
   main: () => main,
@@ -1155,6 +1197,40 @@ async function clean(file, { olderThan = 14 * day, run = false, now = Date.now()
     else
       remove.push({ path, category, ...owner });
   }
+  const attDir = attachmentsDirectory(file);
+  const expiredIds = new Set(expired.map((task) => task.id));
+  const expiredAttachmentPaths = new Map;
+  for (const task of expired) {
+    if (Array.isArray(task.details?.attachments)) {
+      for (const item of task.details.attachments) {
+        if (typeof item === "string")
+          expiredAttachmentPaths.set(item, task.id);
+      }
+    }
+  }
+  const attFile = /^(.+)-(\d+)\.(png|jpg|gif|webp)$/;
+  let attEntries = [];
+  try {
+    attEntries = await readdir(attDir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT")
+      throw error;
+  }
+  for (const entry of attEntries) {
+    if (!entry.isFile())
+      continue;
+    const path = join(attDir, entry.name);
+    const match = attFile.exec(entry.name);
+    const taskId = expiredAttachmentPaths.get(path) ?? (match && expiredIds.has(match[1]) ? match[1] : undefined);
+    if (taskId === undefined)
+      continue;
+    const modified = now - (await stat(path)).mtimeMs;
+    const reason = open.includes(entry.name) ? "referenced by an open task" : modified < day ? "modified in the last 24 hours" : null;
+    if (reason)
+      kept.push({ path, category: "task", task: taskId, reason });
+    else
+      remove.push({ path, category: "task", task: taskId });
+  }
   const counts = {};
   for (const { category } of remove)
     counts[category] = (counts[category] ?? 0) + 1;
@@ -1192,7 +1268,7 @@ async function main(argv) {
     process.exitCode = errorMessage(error) === usage ? 2 : 1;
   }
 }
-var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message, dayFile, archiveDirectory = (file) => join(dirname(file), `${basename(file, extname(file))}-archive`), dayOf = (task) => new Date(task.updated_at).toISOString().slice(0, 10), day = 86400000, hour = 3600000, largeFile, workerRoles2, workerScratch, usage = "Usage: node factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]", pendingFeedback = (task) => task.feedback && task.feedback.acknowledged_id !== task.feedback.id;
+var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message, dayFile, archiveDirectory = (file) => join(dirname(file), `${basename(file, extname(file))}-archive`), attachmentsDirectory = (file) => join(dirname(file), `${basename(file, extname(file)).replace(/-factory$/, "")}-attachments`), dayOf = (task) => new Date(task.updated_at).toISOString().slice(0, 10), day = 86400000, hour = 3600000, largeFile, workerRoles2, workerScratch, usage = "Usage: node factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]", pendingFeedback = (task) => task.feedback && task.feedback.acknowledged_id !== task.feedback.id;
 var init_archive = __esm(() => {
   init_factory_data();
   import_write_file_atomic = __toESM(require_lib(), 1);
@@ -4553,12 +4629,30 @@ __export(exports_serve, {
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile as readFile10, readdir as readdir3, realpath as realpath4, stat as stat8 } from "node:fs/promises";
+import { lstat, mkdir as mkdir2, readFile as readFile10, readdir as readdir3, realpath as realpath4, rename, stat as stat8, unlink } from "node:fs/promises";
 import { homedir as homedir5, networkInterfaces } from "node:os";
-import { dirname as dirname6, join as join10, resolve as resolve6 } from "node:path";
+import { dirname as dirname6, extname as extname5, join as join10, resolve as resolve6 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs6 } from "node:util";
 import { gzipSync } from "node:zlib";
+function matchesImageSignature(buffer, mime) {
+  if (mime === "image/png") {
+    return buffer.length >= 8 && buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71 && buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10;
+  }
+  if (mime === "image/jpeg") {
+    return buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255;
+  }
+  if (mime === "image/gif") {
+    if (buffer.length < 6)
+      return false;
+    const head = buffer.subarray(0, 6).toString("ascii");
+    return head === "GIF87a" || head === "GIF89a";
+  }
+  if (mime === "image/webp") {
+    return buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP";
+  }
+  return false;
+}
 function lanAddresses() {
   return Object.values(networkInterfaces()).flat().filter((entry) => entry && entry.family === "IPv4" && !entry.internal).map((entry) => entry.address);
 }
@@ -4875,25 +4969,38 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
       await sendBody(request, response, key, tag, body, undefined, { ETag: tag });
     }
   }
-  async function readBody(request, type) {
+  function checkSameOrigin(request) {
     if (request.headers.origin !== `http://${request.headers.host}` || request.headers["sec-fetch-site"] && request.headers["sec-fetch-site"] !== "same-origin") {
       throw new HttpError(403, "State changes must come from this dashboard.");
     }
+  }
+  async function readBinaryBody(request, limit, label) {
+    const drainLimit = Math.max(limit * 2, 1024 * 1024);
+    const chunks = [];
+    let size = 0;
+    let tooLarge = Number(request.headers["content-length"]) > limit;
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (size > drainLimit)
+          break;
+        continue;
+      }
+      if (!tooLarge)
+        chunks.push(chunk);
+    }
+    if (tooLarge)
+      throw new HttpError(413, `${label} is too large.`);
+    return Buffer.concat(chunks);
+  }
+  async function readBody(request, type) {
+    checkSameOrigin(request);
     if (request.headers["content-type"]?.split(";")[0].trim() !== type) {
       throw new HttpError(415, `State changes require ${type}.`);
     }
-    if (Number(request.headers["content-length"]) > maxBody) {
-      throw new HttpError(413, "State change is too large (maximum 16 KiB).");
-    }
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of request) {
-      size += chunk.length;
-      if (size > maxBody)
-        throw new HttpError(413, "State change is too large (maximum 16 KiB).");
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks).toString("utf8");
+    return (await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8");
   }
   const readJSONBody = async (request) => JSON.parse(await readBody(request, "application/json"));
   async function write(file, values, operator = true, createOnly = false) {
@@ -4907,62 +5014,123 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
       throw new HttpError(400, errorMessage2(error));
     }
   }
+  async function uploadAttachment(request, file) {
+    checkSameOrigin(request);
+    const mime = request.headers["content-type"]?.split(";")[0].trim().toLowerCase() ?? "";
+    const ext = attachmentExtensions[mime];
+    if (!ext) {
+      throw new HttpError(415, "Upload a PNG, JPEG, GIF, or WebP image.");
+    }
+    const target = await localFile(file);
+    await loadFactory(file);
+    const maxMiB = Math.round(maxAttachmentBytes / (1024 * 1024));
+    const buffer = await readBinaryBody(request, maxAttachmentBytes, `Image (maximum ${maxMiB} MiB)`);
+    if (!buffer.length || !matchesImageSignature(buffer, mime)) {
+      throw new HttpError(400, "The uploaded file does not match its image type.");
+    }
+    const dir = attachmentsDirectory(target);
+    await mkdir2(dir, { recursive: true, mode: 448 });
+    const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
+    await import_write_file_atomic3.default(join10(dir, name), buffer, { mode: 384 });
+    return { name, type: mime, size: buffer.length };
+  }
+  async function deleteAttachment(request, file) {
+    const body = await readJSONBody(request);
+    if (!isObject(body) || Object.keys(body).some((key) => key !== "name") || typeof body.name !== "string" || !pendingAttachmentName.test(body.name)) {
+      throw new HttpError(400, "The request needs a valid pending attachment name.");
+    }
+    const target = await localFile(file);
+    await loadFactory(file);
+    const path = join10(attachmentsDirectory(target), body.name);
+    try {
+      const info = await lstat(path);
+      if (!info.isFile())
+        throw new HttpError(400, "Attachment must be a regular file.");
+      await unlink(path);
+      return { deleted: true };
+    } catch (error) {
+      if (errorCode3(error) === "ENOENT")
+        return { deleted: false };
+      throw error;
+    }
+  }
   async function createTask(request, file) {
     const body = await readJSONBody(request);
-    const allowed = ["title", "id", "issue", "pr", "note"];
-    if (!isObject(body) || Object.keys(body).some((key) => !allowed.includes(key)) || typeof body.title !== "string" || !body.title.trim() || ["id", "issue", "pr", "note"].some((key) => body[key] !== undefined && body[key] !== null && typeof body[key] !== "string")) {
-      throw new HttpError(400, "The request needs a title that is not empty. The id, issue, pr, and note fields are optional strings.");
+    const allowed = ["text", "attachments"];
+    if (!isObject(body) || Object.keys(body).some((key) => !allowed.includes(key)) || typeof body.text !== "string" || !body.text.trim()) {
+      throw new HttpError(400, "Enter a task description.");
     }
-    const title = body.title.trim();
-    if (title.length > maxTaskTitleLength) {
-      throw new HttpError(400, `Title must be at most ${maxTaskTitleLength} characters.`);
+    if (body.text.length > maxTaskRequestLength) {
+      throw new HttpError(400, `Task text must be at most ${maxTaskRequestLength} characters.`);
     }
-    const rawId = typeof body.id === "string" ? body.id.trim() : "";
-    let id;
-    if (rawId) {
-      try {
-        id = validateTaskId(rawId, "Task ID");
-      } catch (error) {
-        throw new HttpError(400, errorMessage2(error));
+    let pending = [];
+    if (body.attachments !== undefined) {
+      if (!Array.isArray(body.attachments) || body.attachments.length > maxTaskAttachments || body.attachments.some((item) => typeof item !== "string" || !pendingAttachmentName.test(item))) {
+        throw new HttpError(400, `Attachments must be at most ${maxTaskAttachments} uploaded images.`);
       }
-    } else {
-      id = taskSlug(title);
-      if (!id)
-        throw new HttpError(400, "Enter a task ID. The server cannot build an ID from this title.");
+      pending = [...new Set(body.attachments)];
     }
-    let issue = null;
-    if (typeof body.issue === "string" && body.issue.trim()) {
+    let derived;
+    try {
+      derived = deriveTaskFromText(body.text);
+    } catch (error) {
+      throw new HttpError(400, errorMessage2(error));
+    }
+    const target = await localFile(file);
+    const data = await loadFactory(file);
+    const existing = new Set(data.tasks.map((task) => task.id));
+    for (const day of await readArchive(archiveDirectory(target), data.project)) {
+      for (const task of day.tasks)
+        existing.add(task.id);
+    }
+    const id = uniqueTaskId(derived.slug, existing);
+    const attDir = attachmentsDirectory(target);
+    for (const name of pending) {
+      let info;
       try {
-        issue = issueURL(body.issue.trim(), "Issue URL");
+        info = await lstat(join10(attDir, name));
       } catch (error) {
-        throw new HttpError(400, errorMessage2(error));
+        if (errorCode3(error) === "ENOENT")
+          throw new HttpError(400, "An uploaded image is no longer available. Upload it again.");
+        throw error;
       }
+      if (!info.isFile())
+        throw new HttpError(400, "Attachment must be a regular file.");
     }
-    let pr = null;
-    if (typeof body.pr === "string" && body.pr.trim()) {
-      try {
-        pr = prURL(body.pr.trim(), "Pull request URL");
-      } catch (error) {
-        throw new HttpError(400, errorMessage2(error));
+    const renamed = [];
+    try {
+      for (let index = 0;index < pending.length; index += 1) {
+        const from = join10(attDir, pending[index]);
+        const to = join10(attDir, `${id}-${index + 1}${extname5(pending[index])}`);
+        await rename(from, to);
+        renamed.push([from, to]);
       }
+      const absPaths = renamed.map(([, to]) => to);
+      const requestText = absPaths.length ? `${body.text.replace(/\r\n/g, `
+`).replace(/\n+$/, "")}
+
+${absPaths.map((p) => `Attachment: ${p}`).join(`
+`)}` : body.text;
+      const details = { request: requestText };
+      if (absPaths.length)
+        details.attachments = absPaths;
+      const values = {
+        task: id,
+        title: derived.title,
+        state: "initial",
+        issue: derived.issue ?? "null",
+        "next-action": "Start the investigation worker",
+        details: JSON.stringify(details)
+      };
+      if (derived.pr)
+        values.pr = derived.pr;
+      return await write(file, values, false, true);
+    } catch (error) {
+      for (const [from, to] of renamed.reverse()) {
+        await rename(to, from).catch(() => {});
+      }
+      throw error;
     }
-    const note = typeof body.note === "string" ? body.note.trim() : "";
-    if (note.length > maxTaskNoteLength) {
-      throw new HttpError(400, `Note must be at most ${maxTaskNoteLength} characters.`);
-    }
-    await loadFactory(file);
-    const values = {
-      task: id,
-      title,
-      state: "initial",
-      issue: issue ?? "null",
-      "next-action": "Start the investigation worker"
-    };
-    if (pr)
-      values.pr = pr;
-    if (note)
-      values.details = JSON.stringify({ note });
-    return write(file, values, false, true);
   }
   async function moveTask(request, file) {
     const body = await readJSONBody(request);
@@ -5207,6 +5375,10 @@ p{margin:0;color:#f87171}
       }
       if (request.method === "POST" && url.pathname === "/api/tasks") {
         send(response, 201, await createTask(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/attachments") {
+        send(response, 201, await uploadAttachment(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/attachments/delete") {
+        send(response, 200, await deleteAttachment(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/move") {
         send(response, 200, await moveTask(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/settings") {
@@ -5220,7 +5392,7 @@ p{margin:0;color:#f87171}
       } else if (request.method === "POST" && url.pathname === "/api/stops/cause-task") {
         send(response, 200, await createStopCauseTask(request, url.searchParams.get("file")));
       } else if (request.method !== "GET") {
-        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
+        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/attachments, /api/attachments/delete, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
       } else if (url.pathname === "/" || url.pathname === "/dashboard.html") {
         await sendAsset(request, response, "dashboard.html", "text/html; charset=utf-8");
       } else if (url.pathname === "/dashboard.mjs") {
@@ -5276,9 +5448,10 @@ function main6(argv) {
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic3, factoryFile2, maxBody = 16384, tokenPattern, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
+var import_write_file_atomic3, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
+  init_archive();
   init_attention();
   init_conflict();
   init_tasks();
@@ -5290,6 +5463,13 @@ var init_serve = __esm(() => {
   import_write_file_atomic3 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
   tokenPattern = /^[\w.~-]{16,}$/;
+  pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
+  attachmentExtensions = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp"
+  };
   HttpError = class HttpError extends Error {
     status;
     constructor(status, message) {
@@ -5792,7 +5972,7 @@ __export(exports_migrate, {
   main: () => main10
 });
 import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
-import { access, link as link2, mkdir as mkdir2, readFile as readFile11, rename, rm as rm4, writeFile as writeFile2 } from "node:fs/promises";
+import { access, link as link2, mkdir as mkdir3, readFile as readFile11, rename as rename2, rm as rm4, writeFile as writeFile2 } from "node:fs/promises";
 import { basename as basename7, dirname as dirname8, join as join13, resolve as resolve9 } from "node:path";
 import { parseArgs as parseArgs10 } from "node:util";
 async function exists2(path) {
@@ -6106,7 +6286,7 @@ Run with --help for usage.`);
       if (await exists2(destination))
         throw new Error(`${destination} already exists; archive by hand.`);
     }
-    await mkdir2(directory, { recursive: true });
+    await mkdir3(directory, { recursive: true });
     const temporary = `${target}.${randomUUID3()}.tmp`;
     await writeFile2(temporary, `${JSON.stringify(data, null, 2)}
 `, { mode: 384, flag: "wx" });
@@ -6116,9 +6296,9 @@ Run with --help for usage.`);
       await rm4(temporary, { force: true });
     }
     if (options.archive) {
-      await mkdir2(archive, { recursive: true });
+      await mkdir3(archive, { recursive: true });
       for (const [from, to] of moves)
-        await rename(from, to);
+        await rename2(from, to);
       summary.archived = moves.map(([, to]) => to);
     }
   }
@@ -7353,7 +7533,7 @@ import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
 import { readFileSync as readFileSync6, statSync as statSync3 } from "node:fs";
 import { rm as rm5 } from "node:fs/promises";
-import { basename as basename9, dirname as dirname10, extname as extname5, join as join16 } from "node:path";
+import { basename as basename9, dirname as dirname10, extname as extname6, join as join16 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 function block(reason) {
   process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, maxReason) })}
@@ -7446,7 +7626,7 @@ async function main14(_argv) {
     await run5();
   } catch {}
 }
-var import_write_file_atomic4, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, hashFile = (file) => join16(dirname10(file), `${basename9(file, extname5(file))}-stop-hook.hash`);
+var import_write_file_atomic4, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, hashFile = (file) => join16(dirname10(file), `${basename9(file, extname6(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();

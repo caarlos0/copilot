@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -16,6 +17,9 @@ const dayFile = /^\d{4}-\d{2}-\d{2}\.json$/;
 
 export const archiveDirectory = (file: string) =>
   join(dirname(file), `${basename(file, extname(file))}-archive`);
+
+export const attachmentsDirectory = (file: string) =>
+  join(dirname(file), `${basename(file, extname(file)).replace(/-factory$/, "")}-attachments`);
 
 const dayOf = (task: Task) => new Date(task.updated_at).toISOString().slice(0, 10);
 
@@ -162,6 +166,35 @@ export async function clean(
       : modified < day ? "modified in the last 24 hours" : null;
     if (reason) kept.push({ path, category, ...owner, reason });
     else remove.push({ path, category, ...owner });
+  }
+  const attDir = attachmentsDirectory(file);
+  const expiredIds = new Set(expired.map((task) => task.id));
+  const expiredAttachmentPaths = new Map<string, string>();
+  for (const task of expired) {
+    if (Array.isArray(task.details?.attachments)) {
+      for (const item of task.details.attachments) {
+        if (typeof item === "string") expiredAttachmentPaths.set(item, task.id);
+      }
+    }
+  }
+  const attFile = /^(.+)-(\d+)\.(png|jpg|gif|webp)$/;
+  let attEntries: Dirent[] = [];
+  try {
+    attEntries = await readdir(attDir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+  for (const entry of attEntries) {
+    if (!entry.isFile()) continue;
+    const path = join(attDir, entry.name);
+    const match = attFile.exec(entry.name);
+    const taskId = expiredAttachmentPaths.get(path) ?? (match && expiredIds.has(match[1]) ? match[1] : undefined);
+    if (taskId === undefined) continue;
+    const modified = now - (await stat(path)).mtimeMs;
+    const reason = open.includes(entry.name) ? "referenced by an open task"
+      : modified < day ? "modified in the last 24 hours" : null;
+    if (reason) kept.push({ path, category: "task", task: taskId, reason });
+    else remove.push({ path, category: "task", task: taskId });
   }
   const counts: Record<string, number> = {};
   for (const { category } of remove) counts[category] = (counts[category] ?? 0) + 1;

@@ -416,7 +416,7 @@ The dashboard sorts and groups factories in the sidebar with `compareFactories`
 and `factorySection` in `factory-data.ts`. `paused`, `blocked`, and `finished`
 show in the Find work panel note ("Scheduled rules do not run while the factory
 is ..."). The dashboard opens task lists, and the read-only "Find work" rules and
-skipped list, in one panel docked on the right edge. The dashboard can create a task in `initial` through the "Create task" button in the header, the `ga` keybind (`g` then `a`), or the Cmd+K palette. The form takes a required title, an optional ID (built as a slug from the title when empty), an optional issue URL, an optional PR URL, and an optional note stored in `details.note`. It sends `POST /api/tasks?file=` (same-origin JSON) and writes through the shared writer with `--next-action "Start the investigation worker"`. The server rejects duplicate IDs (409), archived matches, duplicate URLs, and invalid IDs, and emits the existing `task.moved` event with source `dashboard`. The dashboard can move a task back or
+skipped list, in one panel docked on the right edge. The dashboard can create a task in `initial` through the "Create task" button in the header, the `ga` keybind (`g` then `a`), or the Cmd+K palette. The dialog has one multi-line text field and a submit button (`Enter` adds a new line; `Cmd+Enter` or `Ctrl+Enter` submits; `Escape` closes). Users can paste or drop PNG, JPEG, GIF, or WebP images into the field. Each image uploads to `POST /api/attachments?file=` (same-origin, raw image body, at most 5 MiB, magic-byte check) and saves with mode 0600 in `<project>-attachments/` under a server-generated name. Removing an image or cancelling the dialog deletes the pending upload with `POST /api/attachments/delete?file=`. On submit, `POST /api/tasks?file=` (same-origin JSON with `text` and optional `attachments`) sets the title from the first non-empty line, builds a unique slug ID against live and archived tasks, sets `issue` or `pr` when the text contains one unique GitHub issue or pull request URL, renames uploaded attachments to `<task-id>-<n>.<ext>`, stores the verbatim text in `details.request` (plus `Attachment: <path>` lines and `details.attachments` when images are attached), and writes through the shared writer with `--next-action "Start the investigation worker"`. It emits the existing `task.moved` event with source `dashboard`. The dashboard can move a task back or
 directly to `resolved` with an operator comment. Manual resolution requires a
 non-merge outcome. It does not merge or close GitHub items. The factory does not archive resolved
 tasks with pending feedback. Archived tasks go to
@@ -484,8 +484,8 @@ merge queue. For local-only tasks, use the current local default branch, not
 `factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]` is the retention
 tool for the state directory. It is a dry run unless you give `--run`. For tasks
 that resolved longer ago than the threshold (live or archived), it deletes their
-`<project>-<task>-<role>-brief*.md`, `-result*.json` and `-instructions/`
-artifacts. It never deletes a file that an open task names, a task with pending
+`<project>-<task>-<role>-brief*.md`, `-result*.json`, `-instructions/`, and
+`<project>-attachments/<task>-<n>.<ext>` artifacts. It never deletes a file that an open task names, a task with pending
 feedback, or anything that changed in the last 24 hours. It also deletes, by file age
 alone (the same threshold), the `<project>-<rule>-brief*.md` and
 `<project>-<rule>-result*.json` files of each rule whose worker is not `running`.

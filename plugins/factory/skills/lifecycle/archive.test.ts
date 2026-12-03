@@ -246,3 +246,26 @@ test("lists worker scratch files by file age only", async (t) => {
     "owner.repo-factory.json",
   ]);
 });
+
+test("cleans attachments of old resolved tasks and keeps open and fresh ones", async (t) => {
+  const f = await fixture(t, [resolved("old", 20), resolved("fresh", 3), task(openTask, "open")]);
+  const attDir = join(f.directory, "owner.repo-attachments");
+  await mkdir(attDir, { recursive: true });
+  const putAtt = async (name: string, age = 30) => {
+    const path = join(attDir, name);
+    await writeFile(path, "png");
+    await utimes(path, daysAgo(age), daysAgo(age));
+    return path;
+  };
+  await putAtt("old-1.png", 30);
+  await putAtt("old-2.jpg", 0.5);
+  await putAtt("fresh-1.png", 30);
+  await putAtt("open-1.png", 30);
+  const dry = f.clean();
+  assert.deepEqual(dry.delete.map(basename), ["old-1.png"]);
+  assert.deepEqual(dry.kept.map((item: { path: string; reason: string }) => [basename(item), item.reason]), [
+    ["old-2.jpg", "modified in the last 24 hours"],
+  ]);
+  f.clean("--run");
+  assert.deepEqual((await readdir(attDir)).sort(), ["fresh-1.png", "old-2.jpg", "open-1.png"]);
+});

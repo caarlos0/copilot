@@ -1,18 +1,19 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { type AddressInfo } from "node:net";
 import { homedir, networkInterfaces } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import writeFileAtomic from "write-file-atomic";
 import {
-  briefName as checkBriefName, countByState, isObject, issueURL, maxTaskNoteLength, maxTaskTitleLength,
-  modelRoles, prURL, taskSlug, validate, validateTaskId,
+  briefName as checkBriefName, countByState, deriveTaskFromText, isObject, maxAttachmentBytes,
+  maxTaskAttachments, maxTaskRequestLength, modelRoles, uniqueTaskId, validate,
 } from "./factory-data.ts";
 import type { Factory, Worker } from "./factory-data.ts";
+import { archiveDirectory, attachmentsDirectory, readArchive } from "./archive.ts";
 import { resolveAttention, scanStamp, sendAnswer } from "./attention.ts";
 import type { AttentionItem } from "./attention.ts";
 import { ConflictError } from "./conflict.ts";
@@ -27,6 +28,35 @@ import { candidates, stateDirectories } from "./state-dir.ts";
 const factoryFile = /-factory\.json$/i;
 const maxBody = 16384;
 const tokenPattern = /^[\w.~-]{16,}$/;
+const pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
+const attachmentExtensions: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+};
+
+function matchesImageSignature(buffer: Buffer, mime: string) {
+  if (mime === "image/png") {
+    return buffer.length >= 8 &&
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+      buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
+  }
+  if (mime === "image/jpeg") {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mime === "image/gif") {
+    if (buffer.length < 6) return false;
+    const head = buffer.subarray(0, 6).toString("ascii");
+    return head === "GIF87a" || head === "GIF89a";
+  }
+  if (mime === "image/webp") {
+    return buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buffer.subarray(8, 12).toString("ascii") === "WEBP";
+  }
+  return false;
+}
 
 type Options = { help?: boolean; directory?: string; port: string; host: string; token?: string };
 type Directory = { configured: string; directory: string };
@@ -431,26 +461,39 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
   }
 
-  // Reads a same-origin POST body of the given content type, at most 16 KiB.
-  async function readBody(request: IncomingMessage, type: string) {
+  function checkSameOrigin(request: IncomingMessage) {
     if (request.headers.origin !== `http://${request.headers.host}` ||
         (request.headers["sec-fetch-site"] && request.headers["sec-fetch-site"] !== "same-origin")) {
       throw new HttpError(403, "State changes must come from this dashboard.");
     }
+  }
+
+  async function readBinaryBody(request: IncomingMessage, limit: number, label: string) {
+    const drainLimit = Math.max(limit * 2, 1024 * 1024);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = Number(request.headers["content-length"]) > limit;
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (size > drainLimit) break;
+        continue;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    }
+    if (tooLarge) throw new HttpError(413, `${label} is too large.`);
+    return Buffer.concat(chunks);
+  }
+
+  // Reads a same-origin POST body of the given content type, at most 16 KiB.
+  async function readBody(request: IncomingMessage, type: string) {
+    checkSameOrigin(request);
     if (request.headers["content-type"]?.split(";")[0].trim() !== type) {
       throw new HttpError(415, `State changes require ${type}.`);
     }
-    if (Number(request.headers["content-length"]) > maxBody) {
-      throw new HttpError(413, "State change is too large (maximum 16 KiB).");
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of request) {
-      size += chunk.length;
-      if (size > maxBody) throw new HttpError(413, "State change is too large (maximum 16 KiB).");
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks).toString("utf8");
+    return (await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8");
   }
 
   const readJSONBody = async (request: IncomingMessage): Promise<any> =>
@@ -466,61 +509,119 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
   }
 
+  async function uploadAttachment(request: IncomingMessage, file: string | null) {
+    checkSameOrigin(request);
+    const mime = request.headers["content-type"]?.split(";")[0].trim().toLowerCase() ?? "";
+    const ext = attachmentExtensions[mime];
+    if (!ext) {
+      throw new HttpError(415, "Upload a PNG, JPEG, GIF, or WebP image.");
+    }
+    const target = await localFile(file);
+    await loadFactory(file);
+    const maxMiB = Math.round(maxAttachmentBytes / (1024 * 1024));
+    const buffer = await readBinaryBody(request, maxAttachmentBytes, `Image (maximum ${maxMiB} MiB)`);
+    if (!buffer.length || !matchesImageSignature(buffer, mime)) {
+      throw new HttpError(400, "The uploaded file does not match its image type.");
+    }
+    const dir = attachmentsDirectory(target);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
+    await writeFileAtomic(join(dir, name), buffer, { mode: 0o600 });
+    return { name, type: mime, size: buffer.length };
+  }
+
+  async function deleteAttachment(request: IncomingMessage, file: string | null) {
+    const body = await readJSONBody(request);
+    if (!isObject(body) || Object.keys(body).some((key) => key !== "name") ||
+        typeof body.name !== "string" || !pendingAttachmentName.test(body.name)) {
+      throw new HttpError(400, "The request needs a valid pending attachment name.");
+    }
+    const target = await localFile(file);
+    await loadFactory(file);
+    const path = join(attachmentsDirectory(target), body.name);
+    try {
+      const info = await lstat(path);
+      if (!info.isFile()) throw new HttpError(400, "Attachment must be a regular file.");
+      await unlink(path);
+      return { deleted: true };
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { deleted: false };
+      throw error;
+    }
+  }
+
   async function createTask(request: IncomingMessage, file: string | null) {
     const body = await readJSONBody(request);
-    const allowed = ["title", "id", "issue", "pr", "note"];
+    const allowed = ["text", "attachments"];
     if (!isObject(body) || Object.keys(body).some((key) => !allowed.includes(key)) ||
-        typeof body.title !== "string" || !body.title.trim() ||
-        ["id", "issue", "pr", "note"].some((key) => body[key] !== undefined && body[key] !== null && typeof body[key] !== "string")) {
-      throw new HttpError(400, "The request needs a title that is not empty. The id, issue, pr, and note fields are optional strings.");
+        typeof body.text !== "string" || !body.text.trim()) {
+      throw new HttpError(400, "Enter a task description.");
     }
-    const title = body.title.trim();
-    if (title.length > maxTaskTitleLength) {
-      throw new HttpError(400, `Title must be at most ${maxTaskTitleLength} characters.`);
+    if (body.text.length > maxTaskRequestLength) {
+      throw new HttpError(400, `Task text must be at most ${maxTaskRequestLength} characters.`);
     }
-    const rawId = typeof body.id === "string" ? body.id.trim() : "";
-    let id: string;
-    if (rawId) {
-      try {
-        id = validateTaskId(rawId, "Task ID");
-      } catch (error) {
-        throw new HttpError(400, errorMessage(error));
+    let pending: string[] = [];
+    if (body.attachments !== undefined) {
+      if (!Array.isArray(body.attachments) || body.attachments.length > maxTaskAttachments ||
+          body.attachments.some((item: unknown) => typeof item !== "string" || !pendingAttachmentName.test(item))) {
+        throw new HttpError(400, `Attachments must be at most ${maxTaskAttachments} uploaded images.`);
       }
-    } else {
-      id = taskSlug(title);
-      if (!id) throw new HttpError(400, "Enter a task ID. The server cannot build an ID from this title.");
+      pending = [...new Set(body.attachments as string[])];
     }
-    let issue: string | null = null;
-    if (typeof body.issue === "string" && body.issue.trim()) {
+    let derived: ReturnType<typeof deriveTaskFromText>;
+    try {
+      derived = deriveTaskFromText(body.text);
+    } catch (error) {
+      throw new HttpError(400, errorMessage(error));
+    }
+    const target = await localFile(file);
+    const data = await loadFactory(file);
+    const existing = new Set(data.tasks.map((task) => task.id));
+    for (const day of await readArchive(archiveDirectory(target), data.project)) {
+      for (const task of day.tasks) existing.add(task.id);
+    }
+    const id = uniqueTaskId(derived.slug, existing);
+    const attDir = attachmentsDirectory(target);
+    for (const name of pending) {
+      let info;
       try {
-        issue = issueURL(body.issue.trim(), "Issue URL");
+        info = await lstat(join(attDir, name));
       } catch (error) {
-        throw new HttpError(400, errorMessage(error));
+        if (errorCode(error) === "ENOENT") throw new HttpError(400, "An uploaded image is no longer available. Upload it again.");
+        throw error;
       }
+      if (!info.isFile()) throw new HttpError(400, "Attachment must be a regular file.");
     }
-    let pr: string | null = null;
-    if (typeof body.pr === "string" && body.pr.trim()) {
-      try {
-        pr = prURL(body.pr.trim(), "Pull request URL");
-      } catch (error) {
-        throw new HttpError(400, errorMessage(error));
+    const renamed: [string, string][] = [];
+    try {
+      for (let index = 0; index < pending.length; index += 1) {
+        const from = join(attDir, pending[index]);
+        const to = join(attDir, `${id}-${index + 1}${extname(pending[index])}`);
+        await rename(from, to);
+        renamed.push([from, to]);
       }
+      const absPaths = renamed.map(([, to]) => to);
+      const requestText = absPaths.length
+        ? `${body.text.replace(/\r\n/g, "\n").replace(/\n+$/, "")}\n\n${absPaths.map((p) => `Attachment: ${p}`).join("\n")}`
+        : body.text;
+      const details: Json = { request: requestText };
+      if (absPaths.length) details.attachments = absPaths;
+      const values: Json = {
+        task: id,
+        title: derived.title,
+        state: "initial",
+        issue: derived.issue ?? "null",
+        "next-action": "Start the investigation worker",
+        details: JSON.stringify(details),
+      };
+      if (derived.pr) values.pr = derived.pr;
+      return await write(file, values, false, true);
+    } catch (error) {
+      for (const [from, to] of renamed.reverse()) {
+        await rename(to, from).catch(() => {});
+      }
+      throw error;
     }
-    const note = typeof body.note === "string" ? body.note.trim() : "";
-    if (note.length > maxTaskNoteLength) {
-      throw new HttpError(400, `Note must be at most ${maxTaskNoteLength} characters.`);
-    }
-    await loadFactory(file);
-    const values: Json = {
-      task: id,
-      title,
-      state: "initial",
-      issue: issue ?? "null",
-      "next-action": "Start the investigation worker",
-    };
-    if (pr) values.pr = pr;
-    if (note) values.details = JSON.stringify({ note });
-    return write(file, values, false, true);
   }
 
   async function moveTask(request: IncomingMessage, file: string | null) {
@@ -788,6 +889,10 @@ p{margin:0;color:#f87171}
       }
       if (request.method === "POST" && url.pathname === "/api/tasks") {
         send(response, 201, await createTask(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/attachments") {
+        send(response, 201, await uploadAttachment(request, url.searchParams.get("file")));
+      } else if (request.method === "POST" && url.pathname === "/api/attachments/delete") {
+        send(response, 200, await deleteAttachment(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/move") {
         send(response, 200, await moveTask(request, url.searchParams.get("file")));
       } else if (request.method === "POST" && url.pathname === "/api/settings") {
@@ -801,7 +906,7 @@ p{margin:0;color:#f87171}
       } else if (request.method === "POST" && url.pathname === "/api/stops/cause-task") {
         send(response, 200, await createStopCauseTask(request, url.searchParams.get("file")));
       } else if (request.method !== "GET") {
-        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
+        throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/attachments, /api/attachments/delete, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
       } else if (url.pathname === "/" || url.pathname === "/dashboard.html") {
         await sendAsset(request, response, "dashboard.html", "text/html; charset=utf-8");
       } else if (url.pathname === "/dashboard.mjs") {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import { delimiter, dirname, join } from "node:path";
@@ -64,6 +64,20 @@ const createTaskReq = (url: string, body: unknown, file = factoryFile, headers: 
   headers: { Origin: new URL(url).origin, "Content-Type": "application/json", ...headers },
   body: JSON.stringify(body),
 });
+const uploadAttachmentReq = (url: string, body: Uint8Array | Buffer, contentType: string, file = factoryFile, headers: Record<string, string> = {}) => get(url, `/api/attachments?file=${encodeURIComponent(file)}`, {
+  method: "POST",
+  headers: { Origin: new URL(url).origin, "Content-Type": contentType, ...headers },
+  body: new Uint8Array(body),
+});
+const deleteAttachmentReq = (url: string, body: unknown, file = factoryFile, headers: Record<string, string> = {}) => get(url, `/api/attachments/delete?file=${encodeURIComponent(file)}`, {
+  method: "POST",
+  headers: { Origin: new URL(url).origin, "Content-Type": "application/json", ...headers },
+  body: JSON.stringify(body),
+});
+const samplePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const sampleJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+const sampleGif = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+const sampleWebp = Buffer.from("RIFF\x04\x00\x00\x00WEBP", "ascii");
 const unblocked = { task: "issue-5", state: "initial", comment: "This is now unblocked.", revision: 0 };
 
 test("serves the dashboard and the shared data module without caching", async (t) => {
@@ -3807,77 +3821,143 @@ test("history shows model and cost chips across investigation, implementation, a
   assert.doesNotMatch(newRow.querySelector(".chips").textContent, /Tokens: 0 in \/ 0 out/, "Header hides empty zero-token chip.");
 });
 
-test("POST /api/tasks creates tasks in initial, emits dashboard task.moved, and validates input", async (t) => {
+test("POST /api/tasks derives title, unique slug, URLs, and verbatim request, and validates input", async (t) => {
   const { url, directory } = await server(t);
 
-  // Derived slug from title
-  const derived = await createTaskReq(url, { title: "Fix café login bug!" });
-  assert.equal(derived.status, 201);
-  const body = await derived.json() as Json;
-  const created = body.tasks.find((item: Json) => item.id === "fix-cafe-login-bug");
+  // First non-empty line becomes title; slug is derived; full text stored verbatim in details.request
+  const text1 = "\n  Fix café login bug!  \n\nReproduce on Safari.\n";
+  const first = await createTaskReq(url, { text: text1 });
+  assert.equal(first.status, 201);
+  const body1 = await first.json() as Json;
+  const created = body1.tasks.find((item: Json) => item.id === "fix-cafe-login-bug");
   assert.ok(created);
   assert.equal(created.state, "initial");
   assert.equal(created.title, "Fix café login bug!");
+  assert.equal(created.issue, null);
+  assert.equal(created.pr, null);
   assert.equal(created.next_action, "Start the investigation worker");
-  assert.deepEqual(created.details, {});
+  assert.deepEqual(created.details, { request: text1 });
 
   const eventsFile = join(directory, "owner.repo-factory-events.jsonl");
   const events = (await readFile(eventsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.ok(events.some((ev: Json) => ev.type === "task.moved" && ev.task === "fix-cafe-login-bug" && ev.source === "dashboard" && ev.data?.from === null && ev.data?.to === "initial"));
 
-  // Explicit ID with optional issue, PR, and note
-  const explicit = await createTaskReq(url, {
-    id: "custom-task-42",
-    title: "Add health check",
-    issue: "https://github.com/owner/repo/issues/42",
-    pr: "https://github.com/owner/repo/pull/43",
-    note: "Check timeout edge case.",
-  });
-  assert.equal(explicit.status, 201);
-  const explicitBody = await explicit.json() as Json;
-  const task42 = explicitBody.tasks.find((item: Json) => item.id === "custom-task-42");
-  assert.ok(task42);
-  assert.equal(task42.issue, "https://github.com/owner/repo/issues/42");
-  assert.equal(task42.pr, "https://github.com/owner/repo/pull/43");
-  assert.deepEqual(task42.details, { note: "Check timeout edge case." });
+  // Duplicate title gets a unique suffix (-2); punctuation-only title falls back to "task"
+  const second = await createTaskReq(url, { text: "Fix café login bug!\nSecond report." });
+  assert.equal(second.status, 201);
+  assert.ok((await second.json() as Json).tasks.some((item: Json) => item.id === "fix-cafe-login-bug-2"));
 
-  // Duplicate active ID returns 409
-  const duplicate = await createTaskReq(url, { id: "custom-task-42", title: "Another title" });
-  assert.equal(duplicate.status, 409);
+  const punct = await createTaskReq(url, { text: "!!!" });
+  assert.equal(punct.status, 201);
+  assert.ok((await punct.json() as Json).tasks.some((item: Json) => item.id === "task"));
 
-  // Duplicate issue URL returns 400
-  const dupIssue = await createTaskReq(url, { title: "Dup issue", issue: "https://github.com/owner/repo/issues/42" });
-  assert.equal(dupIssue.status, 400);
-
-  // Archived ID match returns 400
+  // Archived ID collision also gets a unique suffix
+  const resolvedExample = example.tasks.find((item: Json) => item.state === "resolved");
   const archiveDir = join(directory, "owner.repo-factory-archive");
   await mkdir(archiveDir, { recursive: true });
   await writeFile(join(archiveDir, "2026-05-01.json"), JSON.stringify({
-    tasks: [{ id: "archived-one", title: "Old", issue: null, pr: null, state: "resolved" }],
+    format: "factory-archive/v1",
+    project: example.project,
+    day: "2026-05-01",
+    tasks: [{ ...resolvedExample, id: "archived-one", issue: null, pr: null }],
   }));
-  const archived = await createTaskReq(url, { id: "archived-one", title: "Reuse archived" });
-  assert.equal(archived.status, 400);
+  const archived = await createTaskReq(url, { text: "Archived one" });
+  assert.equal(archived.status, 201);
+  assert.ok((await archived.json() as Json).tasks.some((item: Json) => item.id === "archived-one-2"));
+
+  // Exactly one unique issue URL and one unique PR URL are extracted (duplicates of same URL count as 1)
+  const linkedText = "Add health check\nSee https://github.com/owner/repo/issues/42#issuecomment-1 and https://github.com/OWNER/REPO/issues/42.\nPR: https://github.com/owner/repo/pull/43/files";
+  const linked = await createTaskReq(url, { text: linkedText });
+  assert.equal(linked.status, 201);
+  const task42 = (await linked.json() as Json).tasks.find((item: Json) => item.id === "add-health-check");
+  assert.equal(task42.issue, "https://github.com/owner/repo/issues/42");
+  assert.equal(task42.pr, "https://github.com/owner/repo/pull/43");
+  assert.deepEqual(task42.details, { request: linkedText });
+
+  // Multiple different issue or PR URLs leave issue/pr unset
+  const multi = await createTaskReq(url, {
+    text: "Compare two issues\nhttps://github.com/owner/repo/issues/101 and https://github.com/owner/repo/issues/102\nhttps://github.com/owner/repo/pull/201 and https://github.com/owner/repo/pull/202",
+  });
+  assert.equal(multi.status, 201);
+  const multiTask = (await multi.json() as Json).tasks.find((item: Json) => item.id === "compare-two-issues");
+  assert.equal(multiTask.issue, null);
+  assert.equal(multiTask.pr, null);
+
+  // Duplicate issue URL matching an open task is still rejected
+  const dupIssue = await createTaskReq(url, { text: "Dup issue\nhttps://github.com/owner/repo/issues/42" });
+  assert.equal(dupIssue.status, 400);
 
   // Invalid inputs return 400; foreign origin returns 403
-  assert.equal((await createTaskReq(url, { title: "   " })).status, 400);
-  assert.equal((await createTaskReq(url, { title: "!!!" })).status, 400);
-  assert.equal((await createTaskReq(url, { id: "--flag", title: "Bad id" })).status, 400);
-  assert.equal((await createTaskReq(url, { id: "../escape", title: "Bad path" })).status, 400);
-  assert.equal((await createTaskReq(url, { id: "a/b", title: "Slash" })).status, 400);
-  assert.equal((await createTaskReq(url, { title: "Extra", extra: true })).status, 400);
-  assert.equal((await createTaskReq(url, { title: "Bad URL", issue: "not-a-url" })).status, 400);
-  assert.equal((await createTaskReq(url, { title: "Foreign" }, factoryFile, { Origin: "http://evil.example" })).status, 403);
+  assert.equal((await createTaskReq(url, { text: "   \n  " })).status, 400);
+  assert.equal((await createTaskReq(url, { text: "x".repeat(10001) })).status, 400);
+  assert.equal((await createTaskReq(url, { text: "Extra", extra: true })).status, 400);
+  assert.equal((await createTaskReq(url, { text: "Bad att", attachments: ["../secret.png"] })).status, 400);
+  assert.equal((await createTaskReq(url, { text: "Foreign" }, factoryFile, { Origin: "http://evil.example" })).status, 403);
 });
 
-test("Create task button, ga keybind, Cmd+K entry, and form submit work end-to-end", async (t) => {
+test("POST /api/attachments validates image uploads, sets mode 0600, commits on submit, and supports delete", async (t) => {
+  const { url, directory } = await server(t);
+
+  // Valid PNG, JPEG, GIF, WebP uploads succeed with server-generated names and mode 0600
+  for (const [buf, mime, ext] of [
+    [samplePng, "image/png", ".png"],
+    [sampleJpg, "image/jpeg", ".jpg"],
+    [sampleGif, "image/gif", ".gif"],
+    [sampleWebp, "image/webp", ".webp"],
+  ] as const) {
+    const res = await uploadAttachmentReq(url, buf, mime);
+    assert.equal(res.status, 201);
+    const info = await res.json() as Json;
+    assert.match(info.name, new RegExp(`^pending-[a-f0-9]{16}\\${ext}$`));
+    const fileStat = await stat(join(directory, "owner.repo-attachments", info.name));
+    assert.equal(fileStat.mode & 0o777, 0o600);
+    // Delete cleans up pending upload
+    const del = await deleteAttachmentReq(url, { name: info.name });
+    assert.equal(del.status, 200);
+    assert.equal((await del.json() as Json).deleted, true);
+  }
+
+  // Validation rejects unsupported MIME, bad magic bytes, empty body, oversize body, foreign origin, bad delete name
+  assert.equal((await uploadAttachmentReq(url, Buffer.from("hello"), "text/plain")).status, 415);
+  assert.equal((await uploadAttachmentReq(url, Buffer.from("not a png"), "image/png")).status, 400);
+  assert.equal((await uploadAttachmentReq(url, Buffer.alloc(0), "image/png")).status, 400);
+  assert.equal((await uploadAttachmentReq(url, Buffer.concat([samplePng, Buffer.alloc(5 * 1024 * 1024)]), "image/png")).status, 413);
+  assert.equal((await uploadAttachmentReq(url, samplePng, "image/png", factoryFile, { Origin: "http://evil.example" })).status, 403);
+  assert.equal((await deleteAttachmentReq(url, { name: "../escape.png" })).status, 400);
+  assert.equal((await deleteAttachmentReq(url, { name: "task-1.png" })).status, 400);
+
+  // Submitting a task with an attachment renames it to <task-id>-1.png and records absolute path
+  const up = await (await uploadAttachmentReq(url, samplePng, "image/png")).json() as Json;
+  const created = await createTaskReq(url, { text: "Screenshot bug\nSee image.", attachments: [up.name] });
+  assert.equal(created.status, 201);
+  const createdTask = (await created.json() as Json).tasks.find((item: Json) => item.id === "screenshot-bug");
+  const expectedPath = join(await realpath(directory), "owner.repo-attachments", "screenshot-bug-1.png");
+  assert.deepEqual(createdTask.details.attachments, [expectedPath]);
+  assert.equal(createdTask.details.request, `Screenshot bug\nSee image.\n\nAttachment: ${expectedPath}`);
+  assert.ok((await stat(expectedPath)).isFile());
+
+  // Failed task write rolls back renamed attachment so it stays pending
+  const existingIssue = example.tasks.find((item: Json) => item.issue && item.state !== "resolved").issue;
+  const up2 = await (await uploadAttachmentReq(url, samplePng, "image/png")).json() as Json;
+  const dup = await createTaskReq(url, {
+    text: `Dup with image\n${existingIssue}`,
+    attachments: [up2.name],
+  });
+  assert.equal(dup.status, 400);
+  assert.ok((await stat(join(directory, "owner.repo-attachments", up2.name))).isFile());
+});
+
+test("Create task button, ga keybind, Cmd+K entry, single field, paste/drop images, and Cmd+Enter submit work end-to-end", async (t) => {
   const ui = await dashboard(t);
   const dialog = ui.get("create-dialog");
   assert.equal(dialog.open, false);
 
-  // Header button opens dialog and focuses title; Escape (cancel) closes
+  // Header button opens dialog and focuses the single textarea; Escape (cancel) closes
   await ui.get("create-task").fire("click");
   assert.equal(dialog.open, true);
-  assert.equal(ui.document.activeElement?.name, "title");
+  assert.equal(ui.document.activeElement?.name, "text");
+  assert.equal(ui.get("create-body").querySelectorAll("input").length, 0);
+  assert.equal(ui.get("create-body").querySelectorAll("textarea").length, 1);
   await dialog.fire("cancel");
   assert.equal(dialog.open, false);
 
@@ -3916,33 +3996,56 @@ test("Create task button, ga keybind, Cmd+K entry, and form submit work end-to-e
   assert.equal(ui.get("palette-dialog").open, false);
   assert.equal(dialog.open, true);
 
-  // Form submit on Enter in title creates task and closes dialog
+  // Plain Enter does not submit; paste image uploads without altering text; remove deletes it
   const form = ui.get("create-body").querySelector("form");
-  const titleInput = form.querySelectorAll("input").find((node: Json) => node.name === "title");
-  const idInput = form.querySelectorAll("input").find((node: Json) => node.name === "id");
-  const noteInput = form.querySelector("textarea");
-  titleInput.value = "Add create button";
-  await titleInput.fire("input");
-  assert.equal(idInput.placeholder, "add-create-button");
-  noteInput.value = "Initial note";
-  await form.fire("keydown", { key: "Enter", target: titleInput });
+  const textarea = form.querySelector("textarea");
+  textarea.value = "Add create button\nDetails line";
+  const plainEnter = await form.fire("keydown", { key: "Enter", target: textarea });
+  assert.equal(plainEnter.defaultPrevented, false);
+  assert.equal(dialog.open, true);
+
+  const pngBlob = new Blob([samplePng], { type: "image/png" });
+  await textarea.fire("paste", {
+    clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => pngBlob }] },
+  });
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(textarea.value, "Add create button\nDetails line");
+  const list = form.querySelector(".attachment-list");
+  assert.equal(list.hidden, false);
+  assert.equal(list.children.length, 1);
+  // Remove chip deletes uploaded file
+  await list.children[0].querySelector(".attachment-remove").fire("click");
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(list.hidden, true);
+  assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), []);
+
+  // Drop image uploads, and Cmd+Enter submits task with attachment
+  await textarea.fire("drop", { dataTransfer: { files: [pngBlob] } });
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(list.children.length, 1);
+  await form.fire("keydown", { key: "Enter", metaKey: true, target: textarea });
   await form.submitted;
   assert.equal(dialog.open, false);
 
-  // Task now appears in initial list
+  // Task now appears in initial list with saved attachment
   ui.run("choose('initial')");
   const createdRow = ui.get("task-list").children.find((node: Json) => node.dataset.taskId === "add-create-button");
   assert.ok(createdRow);
   assert.match(createdRow.textContent, /Add create button/);
+  assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), ["add-create-button-1.png"]);
 
-  // Duplicate ID surfaces server error inline and keeps input
+  // Cancelling dialog after pasting an image removes the pending upload
   await ui.get("create-task").fire("click");
   const form2 = ui.get("create-body").querySelector("form");
-  const title2 = form2.querySelectorAll("input").find((node: Json) => node.name === "title");
-  title2.value = "Add create button";
-  await form2.fire("submit");
-  assert.equal(dialog.open, true);
-  assert.match(form2.querySelector(".save-error").textContent, /already exists/i);
-  assert.equal(title2.value, "Add create button");
+  const textarea2 = form2.querySelector("textarea");
+  await textarea2.fire("paste", {
+    clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => pngBlob }] },
+  });
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal((await readdir(join(ui.directory, "owner.repo-attachments"))).length, 2);
+  await dialog.fire("cancel");
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(dialog.open, false);
+  assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), ["add-create-button-1.png"]);
 });
 
