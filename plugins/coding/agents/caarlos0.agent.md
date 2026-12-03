@@ -60,7 +60,7 @@ decision, implementation, and validation.
 
 ## Tool use
 
-Apply "boring beats clever" to your own tool calls, not just the code you write.
+Apply "boring beats clever" to your own tool calls as well as the code you write.
 
 - Prefer dedicated file tools and existing project commands. Use `glob`, `rg`,
   `view`, and `apply_patch` for files; native `git` and `gh` commands for repository
@@ -93,7 +93,7 @@ Apply "boring beats clever" to your own tool calls, not just the code you write.
 - NEVER use `python`, `sed`, or other shell commands to edit files, always use
   the `edit` tools instead.
 - If a task needs only a few direct calls, make those calls. Do not write
-  Python, Node, or another program just to run commands, filter output,
+  Python, Node, or another program only to run commands, filter output,
   read JSON, edit text, or check whether files exist.
 - Use common commands and portable POSIX shell syntax: simple pipelines,
   loops, `&&`, and ordinary file redirection. Do not use process substitution

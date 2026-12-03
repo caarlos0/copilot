@@ -148,7 +148,7 @@ An established repository convention wins over the rules in this section wheneve
 
 - Use a logical heading hierarchy without skipping levels.
 - Break up dense sections with descriptive headings.
-- Use lists for genuinely scannable items, not every paragraph.
+- Use lists for scannable items, not every paragraph.
 - Write descriptive link text; avoid "click here" and bare URLs.
 - Add contextual alt text to images. Describe what the image communicates, not merely what it depicts.
 - Avoid directional or sensory instructions such as "see above" or "click the icon on the right."

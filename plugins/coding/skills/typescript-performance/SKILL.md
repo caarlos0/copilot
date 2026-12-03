@@ -62,7 +62,7 @@ transpilers. Inspect:
 - ESM preservation through the compiler and bundler; CommonJS and dynamic
   exports limit static tree shaking.
 - `package.json` `sideEffects`. Use `false` only when module evaluation is
-  actually pure; list CSS, polyfills, and registration modules explicitly.
+  pure; list CSS, polyfills, and registration modules explicitly.
 - `target` against the deployed runtime. Lower targets inject syntax-lowering
   code; TypeScript does not polyfill missing runtime APIs.
 - decorator and metadata output, helper duplication, source-map cost, dynamic

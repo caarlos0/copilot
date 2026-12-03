@@ -46,7 +46,7 @@ approved reason is valid for any use of an API.[^sdk]
 
 Xcode's generated privacy report assists the review; it does not
 automatically publish correct App Store Connect answers. Include
-collection by third-party SDKs, not just calls written by the app team.
+collection by third-party SDKs, not only calls written by the app team.
 Keep the privacy policy accessible in the app and store metadata.[^disclosure]
 
 ## Account and login obligations

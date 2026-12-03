@@ -77,7 +77,7 @@ universal availability.[^media]
 
 Do not infer hardware from successful compilation or import statements.
 For sensitive or regulated features, use the dedicated framework and
-policy guidance as part of the design, not just at submission.[^device]
+policy guidance as part of the design, not only at submission.[^device]
 
 ## Intelligence and language
 
@@ -90,7 +90,7 @@ policy guidance as part of the design, not just at submission.[^device]
 | System language-model integration | Foundation Models | Model/provider availability and privacy |
 
 For system models, check runtime availability such as
-`SystemLanguageModel.availability`, not just `#available`.
+`SystemLanguageModel.availability`, not only `#available`.
 Hardware eligibility, settings, downloaded assets, locale, and region
 can matter. Recheck prompts and expected quality as model versions
 change.[^intelligence]

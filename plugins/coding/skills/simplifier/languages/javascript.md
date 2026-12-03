@@ -7,7 +7,7 @@ Behavior-preserving simplifications idiomatic to modern JavaScript (ES2020+). Ap
 - Early returns over nested `if`. Flatten the arrow of doom.
 - Optional chaining `a?.b` and nullish coalescing `?? fallback` instead of `a && a.b` or `x || default` (the latter breaks on `0`, `''`, `false`).
 - `Array` methods (`map`/`filter`/`find`/`some`/`flatMap`) over manual loops when there are no side effects. A plain `for...of` beats a `reduce` that does too much.
-- No nested ternaries — use statements.
+- No nested ternaries; use statements.
 
 ## Idioms
 
@@ -22,12 +22,12 @@ Behavior-preserving simplifications idiomatic to modern JavaScript (ES2020+). Ap
 ## Cleanup
 
 - Delete dead branches, unused variables, and console logging left from debugging.
-- Hunt for dead code (orphaned by the change, or already stale in these files): eslint's `no-unused-vars`/`no-unreachable` flag locals and dead branches; `knip` finds unused exports and files. Delete what's truly dead.
+- Hunt for dead code (orphaned by the change, or already stale in these files): eslint's `no-unused-vars`/`no-unreachable` flag locals and dead branches; `knip` finds unused exports and files. Delete dead code.
 - Collapse an IIFE that no longer needs its own scope.
 - Replace promise `.then` chains with `async`/`await` only when it's clearly shorter and the file already uses async.
 
 ## Avoid
 
 - Don't pull in lodash/underscore/ramda for what `Array`/`Object`/`structuredClone` already do.
-- Don't convert a working module format (CJS/ESM) — that's not simplification.
+- Don't convert a working module format (CJS/ESM); that is not simplification.
 - Don't change exported function signatures or argument shapes.

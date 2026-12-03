@@ -10,7 +10,7 @@
 | Other eligible distribution | Current region/program eligibility, agreements, signing/review rules |
 
 Mac App Store apps require App Sandbox. Direct Mac distribution does
-not inherently require App Sandbox. Hardened Runtime and notarization
+not require App Sandbox. Hardened Runtime and notarization
 are separate from sandboxing. Notarization is not App Review and does
 not certify UX or compliance with App Store business rules.[^channels]
 

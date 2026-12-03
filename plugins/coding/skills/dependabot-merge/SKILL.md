@@ -86,7 +86,7 @@ means OR.
 **Run one query for each owner.** `org:` covers an organization and `user:`
 covers a personal account; they are not interchangeable, and a separate query
 keeps the 100-item page limit and any error for each owner separate. These are
-the discovery commands for this skill — run them as-is:
+the discovery commands for this skill. Run them as-is:
 
 ```bash
 BOTS='is:pr is:open draft:false author:app/dependabot author:app/renovate author:app/pre-commit-ci'
@@ -153,14 +153,14 @@ reviewDecision,files,commits,statusCheckRollup
 The commit body holds the metadata in the `updated-dependencies:` block:
 `dependency-name`, `dependency-version`, `dependency-type`, and `update-type`.
 A grouped update lists many entries. Check every entry. Renovate puts the same
-information in the pull request body instead — see "Which bots".
+information in the pull request body instead (see "Which bots").
 
 **The metadata can disagree with the diff. The diff wins.** The bot rebases and
 the summary goes stale. One pull request declared
 `dependency-version: 5.24.0` and `update-type: version-update:semver-minor`
 while `gh pr diff` showed `5.22.0` to `6.0.0`. Another declared
 `dependency-version: 10.0.1` while the workflow comment still read `# v6.6.1`
-and the real old pin was `v8.2.0` — three different answers, and only the diff
+and the real old pin was `v8.2.0`: three different answers, and only the diff
 was right. Read the diff before you call a bump minor:
 
 ```bash
@@ -180,7 +180,7 @@ true:
 
 - the author is not the expected bot, or a commit has a different author;
 - `mergeable` is `CONFLICTING`;
-- **a _required_ check failed** — see "Which checks matter";
+- **a _required_ check failed** (see "Which checks matter");
 - the diff changes a file that is not a manifest, a lockfile, or a workflow
   (lockfiles include `uv.lock`, `flake.lock`, `Cargo.lock`, `pnpm-lock.yaml`),
   or it changes the bot's own configuration;
@@ -213,10 +213,10 @@ initial signal, not a complete check result:
 | Value      | Meaning                                                        |
 | ---------- | -------------------------------------------------------------- |
 | `CLEAN`    | mergeable, nothing red                                          |
-| `UNSTABLE` | mergeable; **only non-required checks are red** — not a blocker |
+| `UNSTABLE` | mergeable; **only non-required checks are red** (not a blocker) |
 | `BEHIND`   | strict protection, branch out of date                           |
 | `BLOCKED`  | required check, missing review, **or an archived repository**   |
-| `UNKNOWN`  | GitHub is still computing — recheck once, then report unknown   |
+| `UNKNOWN`  | GitHub is still computing; recheck once, then report unknown    |
 
 Use `gh pr checks NUMBER -R REPO --required` to identify required checks.
 If the required set is unclear, confirm with protection and rulesets for the
@@ -283,10 +283,10 @@ gh api --allow-escape-sequences repos/REPO/actions/jobs/JOB_ID/logs \
 ```
 
 Two examples from one run. A `snapshot` job failed with an OpenCV `aruco` C++
-compile error that also failed on `master` — unrelated, so the bump merged. A
+compile error that also failed on `master` (unrelated, so the bump merged). A
 `test` job failed with `npm ERESOLVE`, because
 `@typescript-eslint/eslint-plugin@8.65.0` needs `typescript <7` through
-`ts-api-utils` — caused by the bump, so it stayed blocked.
+`ts-api-utils` (caused by the bump, so it stayed blocked).
 
 `HTTP 410` means the log expired. That is `unknown`, so it is `blocked`.
 
@@ -298,14 +298,14 @@ gh api '/advisories?ecosystem=ECOSYSTEM&affects=NAME@VERSION&per_page=5' \
 ```
 
 An open advisory that affects the new version blocks the merge. An advisory
-that the bump repairs is a reason to merge — name the GHSA in the report,
+that the bump repairs is a reason to merge: name the GHSA in the report,
 because it tells the maintainer which merges are urgent.
 
 **An upgrade is not automatically a fix.** Check that the new version is
 outside the vulnerable range, not merely newer. `golang.org/x/image` 0.20.0 to
 0.38.0 looked like a big catch-up, but GHSA-q675-qj96-32m9 is patched only in
 0.41.0, so the bump landed still vulnerable. Block, and say which version
-would actually close it.
+would close it.
 
 ### A check that fails everywhere is one broken tool
 
@@ -315,7 +315,7 @@ than many. A `ruleguard / scan` job failed on seven pull requests across four
 repositories with `internal error: package "context" without types`, because
 the workflow installs it with `go install ...@latest` against a newer Go. It
 even failed on a pull request that only edited YAML, which the linter never
-reads — proof on its own that no bump caused it.
+reads: proof on its own that no bump caused it.
 
 Two signals that a red check is not the bump's fault:
 
@@ -381,7 +381,7 @@ Write the comment so it stands on its own:
 
 - name the finding in the first line, and say the pull request was not merged;
 - show the evidence, with the exact numbers or the two version strings;
-- **say what is _not_ wrong**, so nobody re-does the work — for example that
+- **say what is _not_ wrong**, so nobody re-does the work: for example that
   the maintainer who remains is the long-standing lead, or that a large bundle
   diff is explained by an ESM migration in the same commit;
 - give the smallest action that unblocks it, such as splitting one dependency
@@ -457,11 +457,11 @@ unreachable reusable workflow, not a dependency problem.
 
 One line for each pull request, grouped by result:
 
-- **Merged** — repository, dependency, and version change. Mark the ones that
+- **Merged**: repository, dependency, and version change. Mark the ones that
   close an advisory, and name the GHSA.
-- **Blocked** — the single reason, and the evidence for it.
-- **Skipped** — an archived repository, or a superseded pull request.
-- **Failed** — the error.
+- **Blocked**: the single reason, and the evidence for it.
+- **Skipped**: an archived repository, or a superseded pull request.
+- **Failed**: the error.
 
 Group the blocked ones by cause, so that one broken workflow does not look like
 ten bad dependencies. Four pull requests that all fail `ruleguard / scan` are
@@ -471,8 +471,8 @@ Close with the count for each group, and the pull requests that need a human.
 Name the suspicious dependency first, and call out any blocked pull request
 that is holding back a security fix, because those must not sit forever.
 
-Expect to be asked "what is left?" — every blocked row needs a reason a person
-can act on, not just a status.
+Expect to be asked "what is left?". Every blocked row needs a reason a person
+can act on, not only a status.
 
 ## Gotchas
 
@@ -481,7 +481,7 @@ can act on, not just a status.
 - A `403` from the rules API does not prove there are no required checks.
   See "Which checks matter" before making a merge decision.
 - On a private repository the only pull-request check may be a linter while the
-  real build never runs there. Weak signal — say so rather than implying the
+  real build never runs there. That is a weak signal; say so rather than implying the
   bump was proven safe.
 - `HTTP 410` on a job log means it expired. That is `unknown`, so `blocked`.
 - Merging one pull request can make a sibling in the same repository conflict.

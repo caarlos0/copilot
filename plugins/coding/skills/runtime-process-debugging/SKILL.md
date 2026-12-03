@@ -21,7 +21,7 @@ Prove where lifecycle behavior diverges before changing it.
 
 Do not fix races with sleeps, retries, looser assertions, or larger timeouts
 unless evidence shows elapsed time is the intended contract. Prefer observable
-state—EOF, process exit, handle ownership, channel closure—over timing.
+state (EOF, process exit, handle ownership, channel closure) over timing.
 
 ## Related skills
 

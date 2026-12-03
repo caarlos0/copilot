@@ -22,7 +22,7 @@ time on the first actionable failure, not on repeated status reads.
   `--limit`. Do not fetch a list again to recover an ID it already returned.
 - Use `gh api` for data the native command does not expose. Use `--method GET`
   with query fields; adding `-f` or `-F` otherwise changes the method to POST.
-  Paginate when the task needs the full set, not just a recent sample.
+  Paginate when the task needs the full set, not only a recent sample.
 
 ## Keep failed work visible
 
@@ -69,7 +69,7 @@ Still report a known regression caused by this change, even if it is optional.
   tool wait on that same process. Reuse its shell ID and completion
   notification. Do useful independent work, or end the turn until notified.
   Do not repeatedly call `read_bash`, start duplicate watchers, or delegate
-  an agent just to wait.
+  an agent only to wait.
 - Keep watch output live and preserve its exit status. Do not pipe it through
   `head`/`tail`, redirect errors away, or append `|| true`. A failed watcher
   is not necessarily a failed check: inspect its error before acting.
@@ -96,7 +96,7 @@ gh pr checks NUMBER -R OWNER/REPO --required \
 
 - `--watch` cannot be combined with `--json`. In plain output, exit code `8`
   means pending checks. With `--json`, a successful fetch can return zero
-  even when checks failed; inspect `bucket`, not just the process exit code.
+  even when checks failed; inspect `bucket`, not only the process exit code.
 - A cancelled check is not a pass. Watch mode can exit zero with cancelled
   checks, and `--fail-fast` does not treat cancellation as failure. Inspect
   the final states before claiming success. Keep skipped/neutral results

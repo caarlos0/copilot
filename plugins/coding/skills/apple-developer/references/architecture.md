@@ -29,7 +29,7 @@ otherwise shared logic.
 
 | Lifetime | Typical owner | Questions |
 |---|---|---|
-| App | App-level model or service | Is it truly shared across windows? |
+| App | App-level model or service | Is it shared across windows? |
 | Scene/window | Scene root | Can two windows select different items? |
 | Document | Document model | Who saves, coordinates, and undoes edits? |
 | View | Local state | Does identity preserve it across updates? |

@@ -19,7 +19,7 @@ small public surface and few dependencies.
 - Use struct tags for declarative configuration when the repository already
   follows that pattern.
 - Write surgical regression tests with `testify/require`. Use per-case `t.Run`;
-  use tables only when cases genuinely share a shape. Keep decisive assertions
+  use tables only when cases share a shape. Keep decisive assertions
   at the failing test line rather than hiding them in helpers.
 - Discover and use repository `make` targets such as `test`, `lint`, `build`,
   and `ci`; do not assume they exist.

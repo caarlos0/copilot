@@ -26,7 +26,7 @@ objects are safe to share.[^contexts]
 Keep versioned schemas and supported migration paths. Test opening
 representative stores from shipped versions, including skipped app
 updates, large stores, and malformed or unavailable data. Verify the
-resulting values and relationships, not just that opening succeeds.
+resulting values and relationships, not only that opening succeeds.
 SwiftData provides `SchemaMigrationPlan`; use Core Data migration
 mechanisms for Core Data stores.[^migration]
 
@@ -52,7 +52,7 @@ framework-wide rule.[^cloud]
 Define offline behavior, conflict outcomes, deletion propagation, and
 sign-out/account-change behavior. Sync can propagate an unwanted write
 or deletion; it is not a substitute for an app's recovery policy.
-Test two devices editing offline and reconnecting, not just one device
+Test two devices editing offline and reconnecting, not only one device
 round-tripping to the cloud.
 
 ## Respect document ownership and access
@@ -92,7 +92,7 @@ because a response was lost.
 | Long network transfer | Background URLSession | Transfer/session rules, not arbitrary compute |
 | Background change notification | APNs background push | Best effort, can be delayed or dropped |
 | Mac in-process maintenance | NSBackgroundActivityScheduler | App lifecycle and energy scheduling |
-| Mac login helper/service | SMAppService when genuinely needed | Explicit product need and user control |
+| Mac login helper/service | SMAppService when needed | Explicit product need and user control |
 
 Do not promise exact execution from `earliestBeginDate`, timers, silent
 pushes, or periodic scheduling. Register handlers as required, complete

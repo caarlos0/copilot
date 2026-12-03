@@ -78,7 +78,7 @@ not as process narration.
 2. **Survey.** Read neighboring code, tests, callers, and repository
    instructions. Search for reuse and semantic duplicates.
 3. **Assess risk.** Base effort on the actual diff, blast radius, reversibility,
-   and failure impact—not labels such as "concurrency" alone.
+   and failure impact, not labels such as "concurrency" alone.
 4. **Implement, when requested.** Make the smallest complete change and add a
    deterministic regression test when behavior changes.
 5. **Validate proportionally.** Run the smallest commands that prove the
@@ -86,7 +86,7 @@ not as process narration.
 6. **Attack the result.** Try to falsify the fix: alternate inputs, defaults,
    error paths, platform differences, stale docs, and other consumers.
 7. **Review.** In full mode, use one independent reviewer by default. Use more
-   only for genuinely high-impact or broad changes and explain why.
+   only for high-impact or broad changes and explain why.
 
 ## Evidence
 

@@ -54,7 +54,7 @@ after representative key-distribution benchmarks.
 - Prefer iterating slices to repeated indexing in hot loops; this often makes
   bounds-check elimination easier.
 - Reuse `String`, `Vec<u8>`, or `bytes::BytesMut` buffers instead of formatting
-  or allocating per item. Work with `&[u8]` for genuinely byte-oriented data;
+  or allocating per item. Work with `&[u8]` for byte-oriented data;
   do not discard Unicode or path semantics for speed.
 - Keep `Path`/`OsStr` values native. Avoid string conversion solely for
   comparison or joining.

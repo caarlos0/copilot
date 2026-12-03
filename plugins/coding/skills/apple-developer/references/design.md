@@ -1,6 +1,6 @@
 # Native design, accessibility, and localization
 
-## Design the platform, not just the screen size
+## Design for the platform, not only the screen size
 
 | Concern | iPhone | iPad | Mac |
 |---|---|---|---|

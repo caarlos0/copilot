@@ -5,7 +5,7 @@ description: Trace a behavioral change through consumers, defaults, docs, tests,
 
 # Change Impact Auditor
 
-Audit the semantic concept, not just the edited symbol.
+Audit the semantic concept, not only the edited symbol.
 
 1. Identify the old and new behavior in one sentence.
 2. Search all producers, consumers, serializers, defaults, migrations, caches,
