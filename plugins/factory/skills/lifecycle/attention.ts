@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { type FileHandle, open, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { emit, eventsFile, resolveFactory } from "./broker.ts";
 import type { Task } from "./factory-data.ts";
+import { sessionStateDirectory } from "./sessions.ts";
 import { readJSON } from "./state-dir.ts";
 
 type LogEvent = { type?: string; timestamp: string; data?: { toolName?: string; toolCallId?: string } };
@@ -57,8 +57,6 @@ const bypassOptions = ["Yes, run it outside the sandbox this once"];
 const bare = (id: string) => id.replace(/^\w+:/, "");
 export const sameId = (a: string, b: string) => bare(a).endsWith(bare(b)) || bare(b).endsWith(bare(a));
 
-const sessionState = () => process.env.FACTORY_SESSION_STATE ?? join(homedir(), ".copilot", "session-state");
-
 // Session logs reach 500 MB, so read the last bytes only. A busy session writes more than one
 // tail after a prompt (tool output, streaming), so the tail grows until it reaches an event
 // from before `since`, the start of the log, or the cap. The first line of a tail is cut.
@@ -97,7 +95,7 @@ async function tailEvents(file: string, since: number) {
 // The last event of a session log, from its last 256 KiB, or null when there is none.
 export async function lastEvent(session: string) {
   if (!/^[\w-]+$/.test(session)) return null;
-  const events = await tailEvents(join(sessionState(), session, "events.jsonl"), Date.now());
+  const events = await tailEvents(join(sessionStateDirectory(), session, "events.jsonl"), Date.now());
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
@@ -106,7 +104,7 @@ export async function lastEvent(session: string) {
 // an ask_user call. The completion has no tool name, so match it to its start by tool call ID.
 async function answerTimes(session: string, since: number) {
   if (!/^[\w-]+$/.test(session)) return [];
-  const events = await tailEvents(join(sessionState(), session, "events.jsonl"), since);
+  const events = await tailEvents(join(sessionStateDirectory(), session, "events.jsonl"), since);
   const askUser = new Set(events
     .filter(({ type, data }) => type === "tool.execution_start" && data?.toolName === "ask_user")
     .map(({ data }) => data?.toolCallId));
@@ -120,7 +118,7 @@ async function answerTimes(session: string, since: number) {
 // so a caller can reuse a scan while it stays the same.
 export async function scanStamp(file: string, sessions: string[] = []) {
   const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session))
-    .map((session) => join(sessionState(), session, "events.jsonl"))];
+    .map((session) => join(sessionStateDirectory(), session, "events.jsonl"))];
   return (await Promise.all(paths.map(async (path) => {
     try {
       const { size, mtimeMs } = await stat(path);

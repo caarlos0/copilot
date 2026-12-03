@@ -58,7 +58,7 @@ async function main(argv: string[]) {
   }
   if (name === "hook") {
     const [hook, ...args] = rest;
-    const load = hooks[hook ?? ""];
+    const load = hook && Object.hasOwn(hooks, hook) ? hooks[hook] : undefined;
     if (!load) {
       console.error(`Unknown hook "${hook ?? ""}". Use guard, attention, stop or pr-title.`);
       process.exitCode = 2;

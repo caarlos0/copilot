@@ -246,13 +246,7 @@ export function workerUpperBound(
   if (status !== "closed") return undefined;
   const closedMs = closedAt ? Date.parse(closedAt) : Number.NaN;
   if (Number.isFinite(closedMs) && closedMs >= sinceMs) return closedMs + upperBoundSlackMs;
-  let step = -1;
-  for (let index = history.length - 1; index >= 0; index--) {
-    if (history[index].state === role) {
-      step = index;
-      break;
-    }
-  }
+  const step = history.findLastIndex((item) => item.state === role);
   const nextAt = step >= 0 && step + 1 < history.length ? Date.parse(history[step + 1].at) : Number.NaN;
   if (Number.isFinite(nextAt) && nextAt >= sinceMs) return nextAt + upperBoundSlackMs;
   return null;

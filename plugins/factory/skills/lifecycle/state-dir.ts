@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -22,15 +22,6 @@ export function alive(pid: number) {
   }
 }
 
-const exists = (path: string) => {
-  try {
-    statSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 export const candidates = (home: string) => [
   join(home, ".local/state/copilot-factory"),
   join(home, ".local/state/copilot-coordinator"),
@@ -40,7 +31,7 @@ export const candidates = (home: string) => [
 // rename stay in the legacy directory, which is never moved, so a file can
 // live in either one. The new directory alone is the default when neither exists.
 export function stateDirectories(home = homedir()) {
-  const existing = candidates(home).filter(exists);
+  const existing = candidates(home).filter(existsSync);
   return existing.length ? existing : candidates(home).slice(0, 1);
 }
 
@@ -48,5 +39,5 @@ export function stateDirectories(home = homedir()) {
 // belongs in the new directory.
 export function stateFile(name: string, home = homedir()) {
   const paths = candidates(home).map((directory) => join(directory, name));
-  return paths.find(exists) ?? paths[0];
+  return paths.find(existsSync) ?? paths[0];
 }

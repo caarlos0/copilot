@@ -62,18 +62,13 @@ function splitSegments(script: string): string[] {
       cur += ch;
       continue;
     }
-    if (ch === "\n" || ch === ";") {
-      if (cur.trim()) segments.push(cur);
-      cur = "";
-      continue;
-    }
     if ((ch === "&" && script[i + 1] === "&") || (ch === "|" && script[i + 1] === "|")) {
       if (cur.trim()) segments.push(cur);
       cur = "";
       i++;
       continue;
     }
-    if (ch === "|") {
+    if (ch === "\n" || ch === ";" || ch === "|") {
       if (cur.trim()) segments.push(cur);
       cur = "";
       continue;

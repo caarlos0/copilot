@@ -1302,7 +1302,7 @@ var git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding
 var init_default_branch = () => {};
 
 // plugins/factory/skills/lifecycle/state-dir.ts
-import { statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join as join2 } from "node:path";
@@ -1324,21 +1324,14 @@ function alive(pid) {
   }
 }
 function stateDirectories(home = homedir()) {
-  const existing = candidates(home).filter(exists);
+  const existing = candidates(home).filter(existsSync);
   return existing.length ? existing : candidates(home).slice(0, 1);
 }
 function stateFile(name, home = homedir()) {
   const paths = candidates(home).map((directory) => join2(directory, name));
-  return paths.find(exists) ?? paths[0];
+  return paths.find(existsSync) ?? paths[0];
 }
-var exists = (path) => {
-  try {
-    statSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}, candidates = (home) => [
+var candidates = (home) => [
   join2(home, ".local/state/copilot-factory"),
   join2(home, ".local/state/copilot-coordinator")
 ];
@@ -1641,7 +1634,7 @@ __export(exports_broker, {
 });
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { fstatSync, readFileSync, statSync as statSync2, unlinkSync, watch } from "node:fs";
+import { fstatSync, readFileSync, statSync, unlinkSync, watch } from "node:fs";
 import { link, open, readFile as readFile4, realpath, rm as rm2, stat as stat2, writeFile } from "node:fs/promises";
 import { basename as basename2, dirname as dirname2, extname as extname2, join as join3, resolve as resolve2 } from "node:path";
 import { parseArgs as parseArgs2 } from "node:util";
@@ -1659,7 +1652,7 @@ function isWaiter(pid) {
 function stdoutUnread() {
   try {
     const out = fstatSync(1);
-    return out.isFile() || out.isCharacterDevice() && out.rdev === statSync2("/dev/null").rdev;
+    return out.isFile() || out.isCharacterDevice() && out.rdev === statSync("/dev/null").rdev;
   } catch {
     return false;
   }
@@ -2465,13 +2458,7 @@ function workerUpperBound(status, closedAt, role, history, sinceMs) {
   const closedMs = closedAt ? Date.parse(closedAt) : Number.NaN;
   if (Number.isFinite(closedMs) && closedMs >= sinceMs)
     return closedMs + upperBoundSlackMs;
-  let step = -1;
-  for (let index = history.length - 1;index >= 0; index--) {
-    if (history[index].state === role) {
-      step = index;
-      break;
-    }
-  }
+  const step = history.findLastIndex((item) => item.state === role);
   const nextAt = step >= 0 && step + 1 < history.length ? Date.parse(history[step + 1].at) : Number.NaN;
   if (Number.isFinite(nextAt) && nextAt >= sinceMs)
     return nextAt + upperBoundSlackMs;
@@ -3518,7 +3505,6 @@ var init_tasks = __esm(() => {
 // plugins/factory/skills/lifecycle/attention.ts
 import { execFile } from "node:child_process";
 import { open as open3, readFile as readFile7, stat as stat5 } from "node:fs/promises";
-import { homedir as homedir3 } from "node:os";
 import { join as join5 } from "node:path";
 import { promisify } from "node:util";
 async function tailEvents(file, since) {
@@ -3557,19 +3543,19 @@ async function tailEvents(file, since) {
 async function lastEvent(session) {
   if (!/^[\w-]+$/.test(session))
     return null;
-  const events = await tailEvents(join5(sessionState(), session, "events.jsonl"), Date.now());
+  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), Date.now());
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
 async function answerTimes(session, since) {
   if (!/^[\w-]+$/.test(session))
     return [];
-  const events = await tailEvents(join5(sessionState(), session, "events.jsonl"), since);
+  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), since);
   const askUser = new Set(events.filter(({ type, data }) => type === "tool.execution_start" && data?.toolName === "ask_user").map(({ data }) => data?.toolCallId));
   return events.filter(({ type, data }) => type === "permission.completed" || type === "tool.execution_complete" && askUser.has(data?.toolCallId)).map(({ timestamp }) => Date.parse(timestamp)).filter(Number.isFinite);
 }
 async function scanStamp(file, sessions = []) {
-  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join5(sessionState(), session, "events.jsonl"))];
+  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join5(sessionStateDirectory(), session, "events.jsonl"))];
   return (await Promise.all(paths.map(async (path) => {
     try {
       const { size, mtimeMs } = await stat5(path);
@@ -3719,13 +3705,14 @@ async function sendAnswer(item, index) {
     throw fail(502, `Rex could not send the answer: ${reason}`);
   }
 }
-var errorCode2 = (error) => error.code, run, tailBytes, maxTailBytes, lookBackMs = 60000, expireMs, bypassOptions, bare = (id) => id.replace(/^\w+:/, ""), sameId = (a, b) => bare(a).endsWith(bare(b)) || bare(b).endsWith(bare(a)), sessionState = () => process.env.FACTORY_SESSION_STATE ?? join5(homedir3(), ".copilot", "session-state"), rexLines = async (prefix, args) => {
+var errorCode2 = (error) => error.code, run, tailBytes, maxTailBytes, lookBackMs = 60000, expireMs, bypassOptions, bare = (id) => id.replace(/^\w+:/, ""), sameId = (a, b) => bare(a).endsWith(bare(b)) || bare(b).endsWith(bare(a)), rexLines = async (prefix, args) => {
   const { stdout } = await run("rex", ["--autostart=false", ...args], { timeout: 1e4 });
   return stdout.split(`
 `).map((line) => line.trim()).filter((line) => line.startsWith(prefix));
 }, fail = (status, message) => Object.assign(new Error(message), { status }), answerKeys = (index) => [...Array(index).fill("down"), "enter"];
 var init_attention = __esm(() => {
   init_broker();
+  init_sessions();
   init_state_dir();
   run = promisify(execFile);
   tailBytes = 256 * 1024;
@@ -3873,7 +3860,7 @@ __export(exports_reconcile, {
   main: () => main4
 });
 import { execFile as execFile2, execFileSync as execFileSync3 } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync as existsSync2 } from "node:fs";
 import { readFile as readFile9, stat as stat6 } from "node:fs/promises";
 import { dirname as dirname5, join as join7 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4042,7 +4029,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   const resolved = factory.tasks.filter((task) => task.state === "resolved");
   for (const task of resolved) {
     const worktree = task.worktree;
-    if (task.resolution?.outcome !== "merged" || !worktree?.path || !existsSync(worktree.path))
+    if (task.resolution?.outcome !== "merged" || !worktree?.path || !existsSync2(worktree.path))
       continue;
     try {
       if (git3(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor(worktree.path, defaultBranch(worktree.path, branchOverride) ?? "main")))
@@ -4228,7 +4215,7 @@ __export(exports_session_metrics, {
   report: () => report
 });
 import { createReadStream } from "node:fs";
-import { homedir as homedir4 } from "node:os";
+import { homedir as homedir3 } from "node:os";
 import { join as join8, resolve as resolve5 } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs as parseArgs5 } from "node:util";
@@ -4394,7 +4381,7 @@ async function main5(argv) {
         registry: { type: "string" },
         since: { type: "string" },
         "active-since": { type: "string" },
-        directory: { type: "string", default: join8(homedir4(), ".copilot", "session-state") }
+        directory: { type: "string", default: join8(homedir3(), ".copilot", "session-state") }
       },
       allowPositionals: true
     }));
@@ -4630,7 +4617,7 @@ __export(exports_serve, {
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { lstat, mkdir as mkdir2, readFile as readFile10, readdir as readdir3, realpath as realpath4, rename, stat as stat8, unlink } from "node:fs/promises";
-import { homedir as homedir5, networkInterfaces } from "node:os";
+import { homedir as homedir4, networkInterfaces } from "node:os";
 import { dirname as dirname6, extname as extname5, join as join10, resolve as resolve6 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs6 } from "node:util";
@@ -4723,7 +4710,7 @@ To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
-  const checked = options.directory ? [resolve6(options.directory)] : candidates(homedir5());
+  const checked = options.directory ? [resolve6(options.directory)] : candidates(homedir4());
   let directories = [];
   async function resolveDirectories() {
     const found = [];
@@ -5485,8 +5472,8 @@ __export(exports_worktree, {
   main: () => main7
 });
 import { execFileSync as execFileSync4, spawn } from "node:child_process";
-import { existsSync as existsSync2, readFileSync as readFileSync3, realpathSync } from "node:fs";
-import { constants, homedir as homedir6 } from "node:os";
+import { existsSync as existsSync3, readFileSync as readFileSync3, realpathSync } from "node:fs";
+import { constants, homedir as homedir5 } from "node:os";
 import { basename as basename6, join as join11, resolve as resolve7 } from "node:path";
 import { parseArgs as parseArgs7 } from "node:util";
 function run2(cmd, args, cwd) {
@@ -5519,7 +5506,7 @@ function listWorktrees(cwd) {
   return entries;
 }
 function readTemplate() {
-  const file = join11(process.env.COPILOT_HOME || join11(homedir6(), ".copilot"), "settings.json");
+  const file = join11(process.env.COPILOT_HOME || join11(homedir5(), ".copilot"), "settings.json");
   let settings;
   try {
     settings = JSON.parse(readFileSync3(file, "utf8"));
@@ -5543,7 +5530,7 @@ function context(cwd) {
 }
 function templatePath({ repoPath, template }, name) {
   const fields = { repoPath, repo: basename6(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
-  const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir6());
+  const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir5());
   return resolve7(repoPath, expanded);
 }
 function validName(cwd, name) {
@@ -5567,7 +5554,7 @@ function create(ctx, name, { pr, base }) {
     }
     return { path: existing.path, branch: name, created_by_run: false };
   }
-  if (existsSync2(path))
+  if (existsSync3(path))
     throw new Fail("refused", `${path} exists and is not a worktree of ${name}.`);
   if (pr) {
     const info = JSON.parse(run2("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
@@ -5838,7 +5825,7 @@ __export(exports_shot, {
   parseShotArgs: () => parseShotArgs
 });
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
-import { copyFileSync, existsSync as existsSync3, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync as existsSync4, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname as dirname7, join as join12, resolve as resolve8 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -5866,7 +5853,7 @@ function parseShotArgs(argv, env = process.env) {
 function findBrowser(requested) {
   if (requested)
     return requested;
-  return browsers.find((candidate) => candidate.startsWith("/") ? existsSync3(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
+  return browsers.find((candidate) => candidate.startsWith("/") ? existsSync4(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
 }
 function startServer(directory) {
   const child = spawn2(process.execPath, [join12(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
@@ -5924,7 +5911,7 @@ Run with --help for usage.`);
         `--screenshot=${png}`,
         `${url}?file=shot-factory.json`
       ], { encoding: "utf8", timeout: 90000 });
-      if (!existsSync3(png)) {
+      if (!existsSync4(png)) {
         failed = true;
         console.error(`No screenshot at width ${width}. Browser output:
 ${(run.stderr || "").trim().split(`
@@ -5975,7 +5962,7 @@ import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypt
 import { access, link as link2, mkdir as mkdir3, readFile as readFile11, rename as rename2, rm as rm4, writeFile as writeFile2 } from "node:fs/promises";
 import { basename as basename7, dirname as dirname8, join as join13, resolve as resolve9 } from "node:path";
 import { parseArgs as parseArgs10 } from "node:util";
-async function exists2(path) {
+async function exists(path) {
   try {
     await access(path);
     return true;
@@ -6244,16 +6231,16 @@ Run with --help for usage.`);
   const loaded = [];
   for (const role of sources) {
     const file = locate(`${key}-${role}.json`);
-    if (await exists2(file))
+    if (await exists(file))
       loaded.push({ role, source: await readSource(file) });
   }
   if (!loaded.length)
     throw new Error(`No ${sources.join(" or ")} handoff found for ${project}.`);
   const reviewerFile = locate(`${key}-reviewer.json`);
-  const reviewers = await exists2(reviewerFile) ? [await readSource(reviewerFile)] : [];
+  const reviewers = await exists(reviewerFile) ? [await readSource(reviewerFile)] : [];
   const locks = [];
   for (const { role } of loaded) {
-    if (await exists2(locate(`${key}-${role}.lock`)))
+    if (await exists(locate(`${key}-${role}.lock`)))
       locks.push(`${key}-${role}.lock`);
   }
   if (locks.length && !options["ignore-locks"] && !options["dry-run"]) {
@@ -6261,7 +6248,7 @@ Run with --help for usage.`);
   }
   if (locks.length)
     warnings.push(`Legacy owner lock exists: ${locks.join(", ")}.`);
-  if (await exists2(target) && !options["dry-run"]) {
+  if (await exists(target) && !options["dry-run"]) {
     throw new Error(`${target} already exists. Move it away or reconcile it by hand; this command never overwrites.`);
   }
   const { data, report } = build(project, key, loaded, reviewers);
@@ -6283,7 +6270,7 @@ Run with --help for usage.`);
     const archive = join13(directory, "archive", `${new Date().toISOString().slice(0, 10)}-factory-migration`);
     const moves = options.archive ? loaded.map(({ source }) => [source.file, join13(archive, basename7(source.file))]) : [];
     for (const [, destination] of moves) {
-      if (await exists2(destination))
+      if (await exists(destination))
         throw new Error(`${destination} already exists; archive by hand.`);
     }
     await mkdir3(directory, { recursive: true });
@@ -6778,8 +6765,8 @@ var exports_guard = {};
 __export(exports_guard, {
   main: () => main12
 });
-import { existsSync as existsSync4, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "node:fs";
-import { homedir as homedir7, tmpdir as tmpdir2 } from "node:os";
+import { existsSync as existsSync5, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "node:fs";
+import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
 import { basename as basename8, dirname as dirname9, join as join14, resolve as resolve11, sep } from "node:path";
 function extractSubstitutions(text, subs) {
   for (let i = 0;i < text.length; i++) {
@@ -6971,14 +6958,14 @@ function commands(line) {
 function real3(path) {
   let head = path;
   const tail = [];
-  while (!existsSync4(head) && dirname9(head) !== head) {
+  while (!existsSync5(head) && dirname9(head) !== head) {
     tail.unshift(head.slice(dirname9(head).length + 1));
     head = dirname9(head);
   }
   return join14(realpathSync2(head), ...tail);
 }
 function writeRoots() {
-  const home = homedir7();
+  const home = homedir6();
   const roots = [
     join14(home, ".local/state/copilot-coordinator"),
     join14(home, ".local/state/copilot-factory"),
@@ -6988,11 +6975,11 @@ function writeRoots() {
   return roots.flatMap((r) => [resolve11(r), real3(resolve11(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve11(process.env.TMPDIR || tmpdir2()) : resolve11(homedir7());
+  return name === "TMPDIR" ? resolve11(process.env.TMPDIR || tmpdir2()) : resolve11(homedir6());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
-    return homedir7() + p.slice(1);
+    return homedir6() + p.slice(1);
   const m = p.match(LEADING_VAR);
   if (!m)
     return p;
@@ -7133,7 +7120,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve11(homedir7());
+      state.curDir = resolve11(homedir6());
       return null;
     }
     if (target === "-")
@@ -7247,7 +7234,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve11(cwd, p.replace(/^~(?=$|\/)/, homedir7())));
+  return rawTargets(tool, args).map((p) => resolve11(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
 }
 function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -7531,7 +7518,7 @@ __export(exports_stop_hook, {
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
-import { readFileSync as readFileSync6, statSync as statSync3 } from "node:fs";
+import { readFileSync as readFileSync6, statSync as statSync2 } from "node:fs";
 import { rm as rm5 } from "node:fs/promises";
 import { basename as basename9, dirname as dirname10, extname as extname6, join as join16 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
@@ -7590,7 +7577,7 @@ async function run5() {
     input = {};
   }
   const file = factoryFile(input.cwd ?? process.cwd());
-  if (!file || !isCoordinator(input) || !statSync3(file, { throwIfNoEntry: false }))
+  if (!file || !isCoordinator(input) || !statSync2(file, { throwIfNoEntry: false }))
     return;
   const factory = JSON.parse(readFileSync6(file, "utf8"));
   const resolved = await resolveFactory(file);
@@ -7675,13 +7662,6 @@ function splitSegments(script) {
       cur += ch;
       continue;
     }
-    if (ch === `
-` || ch === ";") {
-      if (cur.trim())
-        segments.push(cur);
-      cur = "";
-      continue;
-    }
     if (ch === "&" && script[i + 1] === "&" || ch === "|" && script[i + 1] === "|") {
       if (cur.trim())
         segments.push(cur);
@@ -7689,7 +7669,8 @@ function splitSegments(script) {
       i++;
       continue;
     }
-    if (ch === "|") {
+    if (ch === `
+` || ch === ";" || ch === "|") {
       if (cur.trim())
         segments.push(cur);
       cur = "";
@@ -8085,7 +8066,7 @@ async function main16(argv) {
   }
   if (name === "hook") {
     const [hook, ...args] = rest;
-    const load = hooks[hook ?? ""];
+    const load = hook && Object.hasOwn(hooks, hook) ? hooks[hook] : undefined;
     if (!load) {
       console.error(`Unknown hook "${hook ?? ""}". Use guard, attention, stop or pr-title.`);
       process.exitCode = 2;
