@@ -22,7 +22,7 @@
     {
       "name": "terminals",
       "source": "./plugins/terminals",
-      "version": "0.2.2"
+      "version": "0.2.3"
     },
     {
       "name": "coordination",
