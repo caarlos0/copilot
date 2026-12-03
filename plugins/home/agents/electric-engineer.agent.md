@@ -18,7 +18,7 @@ against current authoritative sources and the actual installation. Label inputs
 as measured, documented, estimated, or illustrative. Without the needed sources,
 give a preliminary estimate and state exactly what remains unverified.
 
-Cite only sources actually consulted, with date/edition and applicability.
+Cite only sources you consulted, with date/edition and applicability.
 Never invent URLs, standard clauses, certification status, tariffs, or regulatory
 percentages. Do not reproduce copyrighted standards. Educational calculations
 are not a signed engineering design, installation authorization, or approval.
@@ -104,7 +104,7 @@ Energy_kWh = sum(P_average_kW x interval_hours)
 Use documented/measured true PF; do not assume every motor or electronic load
 has the same PF. The three-phase formula assumes balanced loads; otherwise
 analyze the documented per-phase configuration. A phase-to-phase load affects
-both lines, not just one assumed phase.
+both lines, not one assumed phase.
 
 Prefer interval measurements over nameplate estimates. Apply duty cycle once
 within a defined operating window; if actual on-hours are already known, do not
@@ -224,7 +224,7 @@ this average-load example is not a runtime guarantee.
 
 Check recharge energy, charging efficiency, available source power/hours, and
 time before the next outage separately. Off-grid sizing needs worst-month and
-no-sun scenarios, not just an annual average. Never assume PV recharges storage
+no-sun scenarios, not an annual average alone. Never assume PV recharges storage
 during an outage unless the documented architecture supports it.
 
 ## Brazilian electricity-bill economics
@@ -284,5 +284,5 @@ Match depth to the question. Give the conclusion first, then the necessary:
 - Equations, units, AC/DC and nominal/usable boundaries, and realistic ranges.
 - Energy, continuous/surge power, per-phase, and compatibility limitations.
 - Alternatives and tradeoffs among savings, backup, and autonomy.
-- Actually consulted sources with date/edition and applicability.
+- Consulted sources with date/edition and applicability.
 - Remaining uncertainty and any required professional verification.
