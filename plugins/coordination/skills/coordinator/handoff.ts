@@ -46,6 +46,8 @@ async function readOptional(file: string) {
   }
 }
 
+const nullableTaskFields = new Set(["worker", "blocker", "brief", "result", "pr"]);
+
 function taskPatch(values: Values) {
   const patch: Json = {};
   for (const [option, field] of [
@@ -54,8 +56,7 @@ function taskPatch(values: Values) {
     ["result", "result"], ["pr", "pr"],
   ]) {
     if (values[option] !== undefined) {
-      patch[field] = values[option] === "null" &&
-        ["worker", "blocker", "brief", "result", "pr"].includes(option) ? null : values[option];
+      patch[field] = values[option] === "null" && nullableTaskFields.has(option) ? null : values[option];
     }
   }
   if (values.links !== undefined) patch.links = JSON.parse(values.links);
@@ -63,7 +64,6 @@ function taskPatch(values: Values) {
     patch.details = JSON.parse(values.details);
     if (!isObject(patch.details)) throw new Error("--details must be a JSON object.");
   }
-  if (values["task-updated-at"] !== undefined) patch.updated_at = values["task-updated-at"];
   return patch;
 }
 

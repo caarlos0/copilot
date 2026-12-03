@@ -68,8 +68,6 @@
     <script type="module">
       import { statuses, artifactName, githubURL, validate } from "./board-data.mjs";
 
-      "use strict";
-
       let selection = new URLSearchParams(location.search).get("file") ?? "";
       let lastSnapshot = null;
       let lastRead = null;

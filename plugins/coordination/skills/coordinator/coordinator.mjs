@@ -1021,7 +1021,7 @@ function taskPatch(values) {
     ["pr", "pr"]
   ]) {
     if (values[option] !== undefined) {
-      patch[field] = values[option] === "null" && ["worker", "blocker", "brief", "result", "pr"].includes(option) ? null : values[option];
+      patch[field] = values[option] === "null" && nullableTaskFields.has(option) ? null : values[option];
     }
   }
   if (values.links !== undefined)
@@ -1031,8 +1031,6 @@ function taskPatch(values) {
     if (!isObject(patch.details))
       throw new Error("--details must be a JSON object.");
   }
-  if (values["task-updated-at"] !== undefined)
-    patch.updated_at = values["task-updated-at"];
   return patch;
 }
 async function update(file, values) {
@@ -1199,10 +1197,11 @@ Run with --help for usage.`);
     process.exitCode = 1;
   }
 }
-var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message;
+var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message, nullableTaskFields;
 var init_handoff = __esm(() => {
   init_board_data();
   import_write_file_atomic = __toESM(require_lib(), 1);
+  nullableTaskFields = new Set(["worker", "blocker", "brief", "result", "pr"]);
 });
 
 // plugins/coordination/skills/coordinator/serve.ts
