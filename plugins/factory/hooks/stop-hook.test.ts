@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -27,11 +27,13 @@ async function fixture(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, "owner.repo-factory.json");
   const pidFile = join(directory, "owner.repo-factory-waiter.pid");
+  const exitFile = join(directory, "owner.repo-factory-waiter-exit.json");
   const hashFile = join(directory, "owner.repo-factory-stop-hook.hash");
   const eventsFile = join(directory, "owner.repo-factory-events.jsonl");
   return {
     directory,
     file,
+    exitFile,
     hashFile,
     eventsFile,
     async write({ status = "active", waiter = fakeWaiter(t), tasks = [], rex_session }: {
@@ -84,6 +86,7 @@ test("without the variable, only the session in the owner lock is blocked", asyn
   await mkdir(lock);
   await writeFile(join(lock, "owner.json"), JSON.stringify({ copilot_session: "coordinator-session" }));
   assert.equal(f.run({ input, env }).decision, "block");
+  await rm(f.hashFile, { force: true });
   assert.equal(f.run({ input: { session_id: "coordinator-session" }, env }).decision, "block");
   assert.equal(f.run({ input: { sessionId: "other-session" }, env }), null, "lock of another session");
   assert.equal(f.run({ input: {}, env }), null, "payload without a session");
@@ -91,14 +94,48 @@ test("without the variable, only the session in the owner lock is blocked", asyn
   assert.equal(f.run({ input: { sessionId: "other-session" } }).decision, "block", "explicit on");
 });
 
-test("blocks a non-finished run without an armed waiter, even after a prior block", async (t) => {
+test("blocks once on a missing waiter, respects stop_hook_active, and deduplicates consecutive turns", async (t) => {
   const f = await fixture(t);
   await f.write({ waiter: null });
-  for (const stop_hook_active of [false, true]) {
-    const out = f.run({ input: { stop_hook_active } });
-    assert.equal(out.decision, "block");
-    assert.match(out.reason, /factory\.mjs broker wait .*owner\.repo-factory\.json --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due/);
-  }
+  assert.equal(f.run({ input: { stop_hook_active: true } }), null);
+  assert.equal(f.run({ input: { stopHookActive: true } }), null);
+
+  const out = f.run({ input: { stop_hook_active: false, sessionId: "s1" } });
+  assert.equal(out.decision, "block");
+  assert.match(out.reason, /factory\.mjs broker wait .*owner\.repo-factory\.json --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due/);
+
+  // Consecutive turns with no waiter do not repeat the block for the same session.
+  assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s1" } }), null);
+  assert.equal(f.run({ input: { stop_hook_active: true, sessionId: "s1" } }), null);
+
+  // A new session blocks once.
+  assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s2" } }).decision, "block");
+  assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s2" } }), null);
+
+  // Arming a waiter with a clean sweep clears the hash, so a later missing waiter blocks again.
+  await f.write({ waiter: fakeWaiter(t) });
+  assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s2" } }), null);
+  await f.write({ waiter: null });
+  assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s2" } }).decision, "block");
+});
+
+test("allows a missing waiter right after a clean waiter exit, and blocks once the grace window expires", async (t) => {
+  const f = await fixture(t);
+  await f.write({ waiter: null });
+  await writeFile(f.exitFile, JSON.stringify({ at: new Date().toISOString(), reason: "rule.due" }));
+  assert.equal(f.run({ input: { stop_hook_active: false } }), null);
+
+  // An expired marker does not suppress the missing-waiter block.
+  const stale = new Date(Date.now() - 60_000).toISOString();
+  await writeFile(f.exitFile, JSON.stringify({ at: stale, reason: "rule.due" }));
+  const blocked = f.run({ input: { stop_hook_active: false } });
+  assert.equal(blocked.decision, "block");
+  assert.match(blocked.reason, /No broker waiter is armed/);
+
+  // Finished runs clean up the exit marker too.
+  await f.write({ status: "finished", waiter: null });
+  assert.equal(f.run(), null);
+  await assert.rejects(stat(f.exitFile), { code: "ENOENT" });
 });
 
 test("a dead waiter PID counts as no waiter", async (t) => {
@@ -299,6 +336,10 @@ test("ignores informational findings when a waiter is armed", async (t) => {
   assert.match(aheadBlock.reason, /branch-ahead/);
   assert.equal(f.run(), null);
 
+  // Adding another commit changes ahead count, which must not re-block.
+  git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "work-2");
+  assert.equal(f.run(), null);
+
   // merged-worktree with created_by_run false is ignored; true blocks.
   const mergedRepo = join(f.directory, "merged-repo");
   git(f.directory, "init", "-q", "-b", "main", mergedRepo);
@@ -395,16 +436,79 @@ test("blocks once for worker-fixable stops and stale blockers, then allows uncha
   })}\n`);
   assert.equal(f.run(), null, "A dismissed stop does not block the stop hook.");
 
-  await rm(f.eventsFile, { force: true });
   const old = new Date(Date.now() - 48 * 60 * 60_000).toISOString();
+  await writeFile(f.eventsFile, ["b3", "b4", "b5"].map((id, i) => JSON.stringify({
+    id: `ds${i}`,
+    at: "2026-05-01T12:01:00Z",
+    type: "stop.dismissed",
+    task: null,
+    source: "stops",
+    data: { stop_id: `blocked:${id}:-:${old}` },
+  })).join("\n") + "\n");
+
+  // Unactionable stale-blocked classes do not block the coordinator.
   await f.write({
     waiter,
-    tasks: [task({ id: "b", state: "blocked", blocker: { reason: "Waiting on vendor", since: old, class: "outside-action", owner: "operator" } })],
+    tasks: [
+      task({ id: "b1", state: "blocked", blocker: { reason: "Pick option", since: old, class: "user-decision", owner: "operator" } }),
+      task({ id: "b2", state: "blocked", blocker: { reason: "Need approval", since: old, class: "approval", owner: "operator" } }),
+      task({ id: "b3", state: "blocked", blocker: { reason: "Waiting on vendor", since: old, class: "outside-action", owner: "operator" } }),
+      task({ id: "b4", state: "blocked", blocker: { reason: "Upstream PR", since: old, class: "external-wait", owner: "operator" } }),
+    ],
+  });
+  assert.equal(f.run(), null);
+
+  // Actionable stale-blocked findings (ci-infra or unclassified) still block once.
+  await f.write({
+    waiter,
+    tasks: [task({ id: "b5", state: "blocked", blocker: { reason: "Runner down", since: old, class: "ci-infra", owner: "operator" } })],
   });
   const staleBlock = f.run();
   assert.equal(staleBlock.decision, "block");
   assert.match(staleBlock.reason, /stale-blocked/);
   assert.equal(f.run(), null);
+});
+
+test("two plugin install paths produce the same hash for findings with command or fix paths", async (t) => {
+  const f = await fixture(t);
+  const waiter = fakeWaiter(t);
+  const altPlugin = join(f.directory, "alt-factory-plugin");
+  await symlink(join(import.meta.dirname, ".."), altPlugin);
+
+  // Create both a stop finding (has command) and a stale-running finding (has fix).
+  await writeFile(f.eventsFile, `${JSON.stringify({
+    id: "e1",
+    at: "2026-05-01T12:00:00Z",
+    type: "stop.recorded",
+    task: "t",
+    source: "stops",
+    data: {
+      stop_id: "repeated-permission:t:implementation:deadbeef",
+      cause: "repeated-permission",
+      role: "implementation",
+      class: "worker-fixable",
+      detail: "Repeated permission prompt.",
+      count: 2,
+    },
+  })}\n`);
+  await f.write({
+    waiter,
+    tasks: [task({
+      id: "done",
+      state: "resolved",
+      resolution: { outcome: "merged", at: "2026-05-01T12:00:00Z", note: null },
+      workers: { implementation: { status: "running", window: null } },
+    })],
+  });
+
+  const first = f.run({ input: { sessionId: "s1" } });
+  assert.equal(first.decision, "block");
+  assert.match(first.reason, /stale-running/);
+  assert.match(first.reason, /repeated-permission/);
+
+  // Running through a different install path must not flip-flop the hash or re-block.
+  assert.equal(f.run({ input: { sessionId: "s1" }, env: { PLUGIN_ROOT: altPlugin } }), null);
+  assert.equal(f.run({ input: { sessionId: "s1" } }), null);
 });
 
 test("deduplicates worker-quiet across growing idle_minutes and re-blocks after relaunch", async (t) => {

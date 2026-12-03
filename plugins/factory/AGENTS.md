@@ -120,17 +120,21 @@ the context appears twice when you install both. Remove one.
 
 `hooks.json` also ships one `agentStop` hook, `factory.mjs hook stop`.
 It blocks the end of a coordinator turn when the run is not `finished` and either no
-waiter is armed (the same check as `factory.mjs broker armed`) or `factory.mjs reconcile`
+waiter is armed (the same check as `factory.mjs broker armed`, unless `broker wait`
+just exited cleanly within the 30-second grace window recorded in
+`<owner.repo>-factory-waiter-exit.json`) or `factory.mjs reconcile`
 reports new actionable findings. The block is `decision: "block"` with a `reason`. The model
-reads the `reason` as its next prompt. A missing waiter blocks every time.
+reads the `reason` as its next prompt. Both missing-waiter and findings blocks run at
+most once per turn (`stop_hook_active` or `stopHookActive` allows the next stop) and
+once per unchanged reason for the same coordinator session.
 When a waiter is armed, the hook ignores informational findings (`attention-stale`,
 `rex-session-missing`, skipped `blocked` stops of class `user-decision` or `approval`,
+`stale-blocked` of class `user-decision`, `approval`, `outside-action`, or `external-wait`,
 `merged-worktree` with `created_by_run: false`, and `branch-ahead` while an
-implementation or review worker runs). Actionable findings block once per turn
-(`stop_hook_active` or `stopHookActive` allows the next stop) and once per unchanged
-set for the same coordinator session. The hook hashes the session ID and normalized
-actionable findings (without `worker-quiet` `idle_minutes`, with the worker's
-`launched_at` and `session`), stores the hash in `<owner.repo>-factory-stop-hook.hash`
+implementation or review worker runs). The hook hashes the session ID and normalized
+actionable findings (without path-bearing `command` or `fix`, `branch-ahead` `ahead`,
+or `worker-quiet` `idle_minutes`, and with the worker's
+`launched_at` and `session`), or `no-waiter` for a missing waiter, stores the hash in `<owner.repo>-factory-stop-hook.hash`
 beside the factory file (mode 0600), and removes that file when no actionable findings
 remain or when the run is `finished`. This prevents repeated turn ends while a waiter
 runs from queueing duplicate block messages. Copilot ends the turn after 8 consecutive blocks.

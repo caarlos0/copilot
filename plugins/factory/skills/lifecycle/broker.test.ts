@@ -726,3 +726,38 @@ test("improve events need no task, validate their data, and a waiter that skips 
     assert.equal(emit("improve.decided", bad, "dashboard").status, 2, JSON.stringify(bad));
   }
 });
+
+test("wait writes a short-lived exit marker on clean exit, clears it on new claim, and skips it on SIGTERM", async (t) => {
+  const f = await fixture(t);
+  const { recentWaiterExit, waiterExitFile, waiterExitGraceMs } = await import("./broker.ts");
+  const marker = waiterExitFile(f.factory);
+  assert.equal(await recentWaiterExit(f.factory), false);
+
+  // Clean exit on an event writes the marker with mode 0600.
+  const done = await f.wait();
+  f.emit("worker.result");
+  await done();
+  const info = await stat(marker);
+  if (process.platform !== "win32") assert.equal(info.mode & 0o777, 0o600);
+  const saved = JSON.parse(await readFile(marker, "utf8"));
+  assert.equal(saved.reason, "worker.result");
+  const at = Date.parse(saved.at);
+  assert.equal(await recentWaiterExit(f.factory, at + 1000), true);
+  assert.equal(await recentWaiterExit(f.factory, at + waiterExitGraceMs + 1), false);
+
+  // Claiming a new waiter removes the old marker; killing it with SIGTERM does not write one.
+  const child = spawn(process.execPath, [factoryScript, "broker", "wait", f.factory], { stdio: ["ignore", "pipe", "pipe"] });
+  await new Promise<void>((resolve, reject) => {
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      if (stderr.includes("Watching events.\n")) resolve();
+    });
+    child.once("close", () => reject(new Error(`Waiter exited early: ${stderr}`)));
+  });
+  await assert.rejects(stat(marker), { code: "ENOENT" });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  child.kill("SIGTERM");
+  assert.equal(await closed, 143);
+  assert.equal(await recentWaiterExit(f.factory), false);
+});

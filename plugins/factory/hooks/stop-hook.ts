@@ -5,7 +5,7 @@ import { rm } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import writeFileAtomic from "write-file-atomic";
-import { resolveFactory, waiterPid } from "../skills/lifecycle/broker.ts";
+import { recentWaiterExit, resolveFactory, waiterExitFile, waiterPid } from "../skills/lifecycle/broker.ts";
 import type { Factory, WorkerRole } from "../skills/lifecycle/factory-data.ts";
 import { factoryFile, hookSession, isCoordinator } from "../skills/lifecycle/gate.ts";
 
@@ -18,6 +18,7 @@ const lifecycle = dirname(fileURLToPath(import.meta.url));
 const maxReason = 4000;
 const informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
 const skippedStopClasses = new Set(["user-decision", "approval"]);
+const skippedStaleBlockedClasses = new Set(["user-decision", "approval", "outside-action", "external-wait"]);
 
 type Finding = Record<string, unknown>;
 
@@ -42,6 +43,9 @@ function isActionable(finding: Finding, factory: Factory): boolean {
   if (kind === "stop" && finding.cause === "blocked" && typeof finding.class === "string" && skippedStopClasses.has(finding.class)) {
     return false;
   }
+  if (kind === "stale-blocked" && typeof finding.class === "string" && skippedStaleBlockedClasses.has(finding.class)) {
+    return false;
+  }
   if (kind === "merged-worktree" && finding.created_by_run === false) return false;
   if (kind === "branch-ahead") {
     const task = factory.tasks?.find((item) => item.id === finding.task);
@@ -50,12 +54,15 @@ function isActionable(finding: Finding, factory: Factory): boolean {
   return true;
 }
 
-// Normalizes one finding for deduplication. Strips elapsed-time counters and
-// includes worker identity for worker-quiet so a relaunch triggers a new block.
+// Normalizes one finding for deduplication. Strips path-bearing command/fix
+// fields and volatile counters, and includes worker identity for worker-quiet
+// so a relaunch triggers a new block.
 function findingKey(finding: Finding, factory: Factory): string {
   const copy: Finding = {};
   for (const key of Object.keys(finding).sort()) {
+    if (key === "command" || key === "fix") continue;
     if (finding.kind === "worker-quiet" && key === "idle_minutes") continue;
+    if (finding.kind === "branch-ahead" && key === "ahead") continue;
     copy[key] = finding[key];
   }
   if (finding.kind === "worker-quiet") {
@@ -67,9 +74,16 @@ function findingKey(finding: Finding, factory: Factory): string {
   return JSON.stringify(copy);
 }
 
-function findingsHash(session: string | null, findings: Finding[], factory: Factory): string {
-  const canonical = [session ?? "", ...findings.map((finding) => findingKey(finding, factory)).sort()].join("\n");
+function blockHash(session: string | null, keys: string[]): string {
+  const canonical = [session ?? "", ...keys].join("\n");
   return createHash("sha256").update(canonical).digest("hex");
+}
+
+async function blockOnce(statePath: string, session: string | null, keys: string[], reason: string) {
+  const hash = blockHash(session, keys);
+  if (readHash(statePath) === hash) return;
+  await writeFileAtomic(statePath, `${hash}\n`, { mode: 0o600 });
+  block(reason);
 }
 
 async function run() {
@@ -87,17 +101,26 @@ async function run() {
 
   if (factory.status === "finished") {
     await rm(statePath, { force: true }).catch(() => {});
+    await rm(waiterExitFile(resolved), { force: true }).catch(() => {});
     return;
   }
+
+  // Block at most once per turn and once per unchanged reason: a running waiter
+  // holds queued messages, so repeating the same block only floods the queue.
+  if (input.stop_hook_active || input.stopHookActive) return;
+  const session = hookSession(input);
 
   if (await waiterPid(resolved) === null) {
-    block(`No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join(lifecycle, "factory.mjs")} broker wait ${file} --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor\`. Then end the turn.`);
+    if (await recentWaiterExit(resolved)) return;
+    await blockOnce(
+      statePath,
+      session,
+      ["no-waiter"],
+      `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join(lifecycle, "factory.mjs")} broker wait ${file} --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor\`. Then end the turn.`,
+    );
     return;
   }
 
-  // Findings block once per turn and once per unchanged actionable set: a running
-  // waiter holds queued messages, so repeating the same block only floods the queue.
-  if (input.stop_hook_active || input.stopHookActive) return;
   const sweep = spawnSync(process.execPath, [join(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0) return;
   const { findings } = JSON.parse(sweep.stdout);
@@ -107,10 +130,12 @@ async function run() {
     return;
   }
 
-  const hash = findingsHash(hookSession(input), actionable, factory);
-  if (readHash(statePath) === hash) return;
-  await writeFileAtomic(statePath, `${hash}\n`, { mode: 0o600 });
-  block(`factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
+  await blockOnce(
+    statePath,
+    session,
+    actionable.map((finding) => findingKey(finding, factory)).sort(),
+    `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`,
+  );
 }
 
 export async function main(_argv: string[]) {

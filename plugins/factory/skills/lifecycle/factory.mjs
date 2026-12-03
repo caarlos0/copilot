@@ -1626,10 +1626,13 @@ __export(exports_broker, {
   eventsFile: () => eventsFile,
   main: () => main2,
   readEvents: () => readEvents,
+  recentWaiterExit: () => recentWaiterExit,
   resolveFactory: () => resolveFactory,
   stopCauses: () => stopCauses,
   stopClasses: () => stopClasses,
   waitForEvents: () => waitForEvents,
+  waiterExitFile: () => waiterExitFile,
+  waiterExitGraceMs: () => waiterExitGraceMs,
   waiterPid: () => waiterPid
 });
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -1669,6 +1672,33 @@ async function waiterPid(factory) {
   const pid = Number.parseInt(text, 10);
   return Number.isInteger(pid) && pid > 0 && isWaiter(pid) ? pid : null;
 }
+async function recentWaiterExit(factory, now = Date.now(), graceMs = waiterExitGraceMs) {
+  let raw;
+  try {
+    raw = await readFile4(waiterExitFile(factory), "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return false;
+    throw error;
+  }
+  try {
+    const data = JSON.parse(raw);
+    const at = typeof data?.at === "string" ? Date.parse(data.at) : Number.NaN;
+    if (!Number.isFinite(at))
+      return false;
+    const age = now - at;
+    return age >= 0 && age <= graceMs;
+  } catch {
+    return false;
+  }
+}
+async function writeWaiterExit(factory, result) {
+  const reason = result.timeout ? "timeout" : result.events[0]?.type ?? "event";
+  try {
+    await import_write_file_atomic2.default(waiterExitFile(factory), `${JSON.stringify({ at: new Date().toISOString(), reason })}
+`, { mode: 384 });
+  } catch {}
+}
 async function claimWaiter(factory) {
   const path = waiterFile(factory);
   const temp = `${path}.${process.pid}.tmp`;
@@ -1678,6 +1708,7 @@ async function claimWaiter(factory) {
     for (let attempt = 0;attempt < 2; attempt++) {
       try {
         await link(temp, path);
+        await rm2(waiterExitFile(factory), { force: true }).catch(() => {});
         return;
       } catch (error) {
         if (error.code !== "EEXIST")
@@ -1919,7 +1950,9 @@ async function waitForEvents(factory, { since, timeout, exclude = [], due = fals
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]])
     process.once(signal, () => process.exit(code));
   try {
-    return await armedWait(factory, { since, timeout, exclude, due, reconcile });
+    const result = await armedWait(factory, { since, timeout, exclude, due, reconcile });
+    await writeWaiterExit(factory, result);
+    return result;
   } finally {
     release();
     process.off("exit", release);
@@ -2139,11 +2172,12 @@ async function recordRefusal(factory, { task, data }, error) {
     });
   } catch {}
 }
-var maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
+var import_write_file_atomic2, maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), waiterExitFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter-exit.json`), waiterExitGraceMs = 30000, UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
 var init_broker = __esm(() => {
   init_default_branch();
   init_factory_data();
   init_state_dir();
+  import_write_file_atomic2 = __toESM(require_lib(), 1);
   maxTimer = 2 ** 31 - 1;
   maxLine = 64 * 1024;
   reconcileMs = 5 * 60000;
@@ -3090,7 +3124,7 @@ async function writeFactory(file, values, operator, source, createOnly = false) 
   }
   if (stale.length)
     await saveArchive(directory, current.project, stale);
-  await import_write_file_atomic2.default(file, `${JSON.stringify(current, null, 2)}
+  await import_write_file_atomic3.default(file, `${JSON.stringify(current, null, 2)}
 `, { mode: 384 });
   await recordSessions(registryFile(file), sessions);
   await announce(file, source, events);
@@ -3467,7 +3501,7 @@ Run with --help for usage.`);
     process.exitCode = 1;
   }
 }
-var import_write_file_atomic2, nullable = (value) => value === "null" ? null : value, nullableObject = (value, option) => value === "null" ? null : json(value, option, isObject), running = (task) => Object.values(task.workers ?? {}).some((worker) => worker?.status === "running"), settingOptions, launchLookbackMs, lockMaxAge, taskOptions;
+var import_write_file_atomic3, nullable = (value) => value === "null" ? null : value, nullableObject = (value, option) => value === "null" ? null : json(value, option, isObject), running = (task) => Object.values(task.workers ?? {}).some((worker) => worker?.status === "running"), settingOptions, launchLookbackMs, lockMaxAge, taskOptions;
 var init_tasks = __esm(() => {
   init_archive();
   init_broker();
@@ -3475,7 +3509,7 @@ var init_tasks = __esm(() => {
   init_factory_data();
   init_sessions();
   init_state_dir();
-  import_write_file_atomic2 = __toESM(require_lib(), 1);
+  import_write_file_atomic3 = __toESM(require_lib(), 1);
   settingOptions = ["budget", "expected-budget", "limits", "expected-limits", "lever", "expected-lever", "models", "expected-models", "efforts", "expected-efforts"];
   launchLookbackMs = 10 * 60 * 1000;
   lockMaxAge = 10 * 60 * 1000;
@@ -4653,7 +4687,7 @@ async function persistedToken(path) {
       throw error;
   }
   const token = randomBytes(24).toString("base64url");
-  await import_write_file_atomic3.default(path, `${token}
+  await import_write_file_atomic4.default(path, `${token}
 `, { mode: 384 });
   return token;
 }
@@ -5018,7 +5052,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const dir = attachmentsDirectory(target);
     await mkdir2(dir, { recursive: true, mode: 448 });
     const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
-    await import_write_file_atomic3.default(join10(dir, name), buffer, { mode: 384 });
+    await import_write_file_atomic4.default(join10(dir, name), buffer, { mode: 384 });
     return { name, type: mime, size: buffer.length };
   }
   async function deleteAttachment(request, file) {
@@ -5435,7 +5469,7 @@ function main6(argv) {
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic3, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
+var import_write_file_atomic4, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
@@ -5447,7 +5481,7 @@ var init_serve = __esm(() => {
   init_stops();
   init_usage();
   init_state_dir();
-  import_write_file_atomic3 = __toESM(require_lib(), 1);
+  import_write_file_atomic4 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
   tokenPattern = /^[\w.~-]{16,}$/;
   pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
@@ -7540,6 +7574,9 @@ function isActionable(finding, factory) {
   if (kind === "stop" && finding.cause === "blocked" && typeof finding.class === "string" && skippedStopClasses.has(finding.class)) {
     return false;
   }
+  if (kind === "stale-blocked" && typeof finding.class === "string" && skippedStaleBlockedClasses.has(finding.class)) {
+    return false;
+  }
   if (kind === "merged-worktree" && finding.created_by_run === false)
     return false;
   if (kind === "branch-ahead") {
@@ -7552,7 +7589,11 @@ function isActionable(finding, factory) {
 function findingKey(finding, factory) {
   const copy = {};
   for (const key of Object.keys(finding).sort()) {
+    if (key === "command" || key === "fix")
+      continue;
     if (finding.kind === "worker-quiet" && key === "idle_minutes")
+      continue;
+    if (finding.kind === "branch-ahead" && key === "ahead")
       continue;
     copy[key] = finding[key];
   }
@@ -7564,10 +7605,18 @@ function findingKey(finding, factory) {
   }
   return JSON.stringify(copy);
 }
-function findingsHash(session, findings, factory) {
-  const canonical = [session ?? "", ...findings.map((finding) => findingKey(finding, factory)).sort()].join(`
+function blockHash(session, keys) {
+  const canonical = [session ?? "", ...keys].join(`
 `);
   return createHash5("sha256").update(canonical).digest("hex");
+}
+async function blockOnce(statePath, session, keys, reason) {
+  const hash = blockHash(session, keys);
+  if (readHash(statePath) === hash)
+    return;
+  await import_write_file_atomic5.default(statePath, `${hash}
+`, { mode: 384 });
+  block(reason);
 }
 async function run5() {
   let input;
@@ -7584,14 +7633,18 @@ async function run5() {
   const statePath = hashFile(resolved);
   if (factory.status === "finished") {
     await rm5(statePath, { force: true }).catch(() => {});
-    return;
-  }
-  if (await waiterPid(resolved) === null) {
-    block(`No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join16(lifecycle, "factory.mjs")} broker wait ${file} --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor\`. Then end the turn.`);
+    await rm5(waiterExitFile(resolved), { force: true }).catch(() => {});
     return;
   }
   if (input.stop_hook_active || input.stopHookActive)
     return;
+  const session = hookSession(input);
+  if (await waiterPid(resolved) === null) {
+    if (await recentWaiterExit(resolved))
+      return;
+    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join16(lifecycle, "factory.mjs")} broker wait ${file} --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor\`. Then end the turn.`);
+    return;
+  }
   const sweep = spawnSync3(process.execPath, [join16(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0)
     return;
@@ -7601,26 +7654,22 @@ async function run5() {
     await rm5(statePath, { force: true }).catch(() => {});
     return;
   }
-  const hash = findingsHash(hookSession(input), actionable, factory);
-  if (readHash(statePath) === hash)
-    return;
-  await import_write_file_atomic4.default(statePath, `${hash}
-`, { mode: 384 });
-  block(`factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
+  await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
 async function main14(_argv) {
   try {
     await run5();
   } catch {}
 }
-var import_write_file_atomic4, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, hashFile = (file) => join16(dirname10(file), `${basename9(file, extname6(file))}-stop-hook.hash`);
+var import_write_file_atomic5, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join16(dirname10(file), `${basename9(file, extname6(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
-  import_write_file_atomic4 = __toESM(require_lib(), 1);
+  import_write_file_atomic5 = __toESM(require_lib(), 1);
   lifecycle = dirname10(fileURLToPath4(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);
+  skippedStaleBlockedClasses = new Set(["user-decision", "approval", "outside-action", "external-wait"]);
 });
 
 // plugins/factory/hooks/pr-title.ts

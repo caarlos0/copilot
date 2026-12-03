@@ -5,6 +5,7 @@ import type { FSWatcher } from "node:fs";
 import { link, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import writeFileAtomic from "write-file-atomic";
 import { defaultBranch } from "./default-branch.ts";
 import { dueRules, isObject, nextDue } from "./factory-data.ts";
 import type { Factory } from "./factory-data.ts";
@@ -66,6 +67,11 @@ export const eventsFile = (file: string) =>
 const waiterFile = (file: string) =>
   join(dirname(file), `${basename(file, extname(file))}-waiter.pid`);
 
+export const waiterExitFile = (file: string) =>
+  join(dirname(file), `${basename(file, extname(file))}-waiter-exit.json`);
+
+export const waiterExitGraceMs = 30_000;
+
 class UsageError extends Error {}
 
 // A refused worker event.
@@ -116,6 +122,34 @@ export async function waiterPid(factory: string): Promise<number | null> {
   return Number.isInteger(pid) && pid > 0 && isWaiter(pid) ? pid : null;
 }
 
+export async function recentWaiterExit(factory: string, now = Date.now(), graceMs = waiterExitGraceMs): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await readFile(waiterExitFile(factory), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    const data = JSON.parse(raw);
+    const at = typeof data?.at === "string" ? Date.parse(data.at) : Number.NaN;
+    if (!Number.isFinite(at)) return false;
+    const age = now - at;
+    return age >= 0 && age <= graceMs;
+  } catch {
+    return false;
+  }
+}
+
+async function writeWaiterExit(factory: string, result: WaitResult) {
+  const reason = result.timeout ? "timeout" : result.events[0]?.type ?? "event";
+  try {
+    await writeFileAtomic(waiterExitFile(factory), `${JSON.stringify({ at: new Date().toISOString(), reason })}\n`, { mode: 0o600 });
+  } catch {
+    // Best-effort marker: never lose the wake output if writing fails.
+  }
+}
+
 // A hard link makes the claim atomic and never exposes a half-written PID file.
 async function claimWaiter(factory: string) {
   const path = waiterFile(factory);
@@ -125,6 +159,7 @@ async function claimWaiter(factory: string) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         await link(temp, path);
+        await rm(waiterExitFile(factory), { force: true }).catch(() => {});
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -349,7 +384,9 @@ export async function waitForEvents(factory: string, { since, timeout, exclude =
   process.on("exit", release);
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) process.once(signal, () => process.exit(code));
   try {
-    return await armedWait(factory, { since, timeout, exclude, due, reconcile });
+    const result = await armedWait(factory, { since, timeout, exclude, due, reconcile });
+    await writeWaiterExit(factory, result);
+    return result;
   } finally {
     release();
     process.off("exit", release);
