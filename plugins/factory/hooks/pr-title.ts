@@ -11,8 +11,9 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { hookSession } from "../skills/lifecycle/gate.ts";
+import { hookSession, readHookInput } from "../skills/lifecycle/gate.ts";
 import { workerName } from "../skills/lifecycle/worker-name.ts";
+import { splitShell, tokenizeShell } from "./shell.ts";
 
 const TASK_ROLES = new Set(["investigation", "implementation", "review"]);
 const WRAPPERS = new Set(["env", "command", "exec", "time", "nohup"]);
@@ -25,7 +26,6 @@ const VALUE_FLAGS = new Set([
   "--remove-milestone",
 ]);
 
-type Token = { value: string; dynamic: boolean };
 export type ParsedGhPr = {
   action: "create" | "edit";
   title?: string;
@@ -34,109 +34,8 @@ export type ParsedGhPr = {
   ref?: string;
 };
 
-// Splits a shell script into simple command segments on &&, ||, ;, |, and newlines,
-// respecting single quotes, double quotes, and backslash escapes.
-function splitSegments(script: string): string[] {
-  const segments: string[] = [];
-  let cur = "";
-  let quote = "";
-  for (let i = 0; i < script.length; i++) {
-    const ch = script[i];
-    if (quote === "'") {
-      cur += ch;
-      if (ch === "'") quote = "";
-      continue;
-    }
-    if (quote === '"') {
-      cur += ch;
-      if (ch === "\\" && i + 1 < script.length) cur += script[++i];
-      else if (ch === '"') quote = "";
-      continue;
-    }
-    if (ch === "\\" && i + 1 < script.length) {
-      cur += ch + script[++i];
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if ((ch === "&" && script[i + 1] === "&") || (ch === "|" && script[i + 1] === "|")) {
-      if (cur.trim()) segments.push(cur);
-      cur = "";
-      i++;
-      continue;
-    }
-    if (ch === "\n" || ch === ";" || ch === "|") {
-      if (cur.trim()) segments.push(cur);
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) segments.push(cur);
-  return segments;
-}
-
-// Tokenizes a single shell segment, marking tokens that contain unescaped $ or `
-// outside single quotes so we do not trust unexpanded shell variables as a title.
-function tokenize(segment: string): Token[] {
-  const tokens: Token[] = [];
-  let cur = "";
-  let inWord = false;
-  let dynamic = false;
-  let quote = "";
-
-  const flush = () => {
-    if (!inWord) return;
-    tokens.push({ value: cur, dynamic });
-    cur = "";
-    inWord = false;
-    dynamic = false;
-  };
-
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    if (quote === "'") {
-      if (ch === "'") quote = "";
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < segment.length && '"\\$`\n'.includes(segment[i + 1])) cur += segment[++i];
-      else {
-        if (ch === "$" || ch === "`") dynamic = true;
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inWord = true;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < segment.length) {
-      cur += segment[++i];
-      inWord = true;
-      continue;
-    }
-    if (ch === "#" && !inWord) break;
-    if (/\s/.test(ch)) {
-      flush();
-      continue;
-    }
-    if (ch === "$" || ch === "`") dynamic = true;
-    cur += ch;
-    inWord = true;
-  }
-  flush();
-  return tokens;
-}
-
 function parseSegment(segment: string): ParsedGhPr | null {
-  const tokens = tokenize(segment);
+  const tokens = tokenizeShell(segment).filter((tok) => !tok.redirect && !tok.skip);
   let i = 0;
   while (i < tokens.length) {
     const word = tokens[i].value;
@@ -209,7 +108,8 @@ function parseSegment(segment: string): ParsedGhPr | null {
 
 export function parseGhPrCommand(script: string): ParsedGhPr | null {
   let match: ParsedGhPr | null = null;
-  for (const segment of splitSegments(script)) {
+  for (const segment of splitShell(script).segs) {
+    if (!segment.trim()) continue;
     const parsed = parseSegment(segment);
     if (parsed) match = parsed;
   }
@@ -281,8 +181,8 @@ async function run(env = process.env) {
   const file = env.FACTORY_FILE;
   if (!taskId || !role || !file || !TASK_ROLES.has(role)) return;
 
-  const input = JSON.parse(readFileSync(0, "utf8"));
-  if (!input || typeof input !== "object") return;
+  const input = readHookInput();
+  if (!input) return;
   const toolName = input.toolName ?? input.tool_name;
   if (toolName !== "bash" && toolName !== "Bash") return;
 

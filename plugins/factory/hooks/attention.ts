@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { factoryFile, hookSession, isCoordinator } from "../skills/lifecycle/gate.ts";
+import { factoryFile, findWorkerBySession, hookSession, isCoordinator, readHookInput } from "../skills/lifecycle/gate.ts";
 
 const MAX_TEXT = 2000;
 const MAX_OPTIONS = 20;
@@ -74,15 +74,8 @@ function identify(input: Input, env = process.env): Who | null {
     return found;
   }
   if (isCoordinator(input, env)) return { ...found, role: "coordinator" };
-  try {
-    const factory = JSON.parse(readFileSync(file, "utf8"));
-    for (const task of factory.tasks ?? []) {
-      for (const [role, worker] of Object.entries<any>(task.workers ?? {})) {
-        if (worker?.session === session) return { ...found, role, pane: found.pane ?? worker.pane ?? undefined };
-      }
-    }
-  } catch {}
-  return null;
+  const worker = findWorkerBySession(file, session);
+  return worker && !worker.rule ? { ...found, role: worker.role, pane: found.pane ?? worker.pane } : null;
 }
 
 // What a permissionRequest or ask_user preToolUse payload says about the wait.
@@ -139,8 +132,9 @@ function describe(input: Input, note: Note | null) {
 }
 
 async function run() {
-  const input = JSON.parse(readFileSync(0, "utf8"));
-  const who = input && typeof input === "object" ? identify(input) : null;
+  const input = readHookInput();
+  if (!input) return;
+  const who = identify(input);
   if (!who) return;
   const now = Date.now();
   if (input.notification_type === undefined) {

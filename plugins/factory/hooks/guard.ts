@@ -3,10 +3,11 @@
 // Coordinator sessions get all rules; factory workers (see gate.ts) get only
 // no-relative-escape. Anything else, including any parse error, prints nothing,
 // which allows the call.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { isCoordinator, isWorker } from "../skills/lifecycle/gate.ts";
+import { isCoordinator, isWorker, readHookInput } from "../skills/lifecycle/gate.ts";
+import { splitShell, tokenizeShell } from "./shell.ts";
 
 const DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
 const WRITE_TOOLS = ["edit", "create", "str_replace_editor", "apply_patch"];
@@ -103,159 +104,6 @@ const BASH_RULES: Rule[] = [
   },
 ];
 
-// Extracts `$(...)` and backtick substitutions from a double-quoted or unquoted
-// here-document body line.
-function extractSubstitutions(text: string, subs: string[]) {
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i++;
-    } else if (ch === "`") {
-      const end = text.indexOf("`", i + 1);
-      const stop = end < 0 ? text.length : end;
-      subs.push(text.slice(i + 1, stop));
-      i = stop;
-    } else if (ch === "$" && text[i + 1] === "(") {
-      let depth = 0;
-      let j = i + 1;
-      for (; j < text.length; j++) {
-        if (text[j] === "(") depth++;
-        else if (text[j] === ")" && --depth === 0) break;
-      }
-      subs.push(text.slice(i + 2, j));
-      i = j;
-    }
-  }
-}
-
-// Splits a line at `; & | `` and newlines outside quotes, so an argument such
-// as 'shell(git stash)' or "$(a | b)" stays in its command. A `$(...)`,
-// backtick substitution, or unquoted `(...)` subshell is returned in `subs`.
-// Preserves `>|` redirects and skips literal here-document bodies (while still
-// scanning unquoted here-document bodies for command substitutions).
-function split(line: string) {
-  const segs: string[] = [];
-  const subs: string[] = [];
-  const heredocs: { delim: string; stripTabs: boolean; quoted: boolean }[] = [];
-  let cur = "";
-  let quote = "";
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "\\" && quote !== "'") {
-      if (line[i + 1] === "\n") cur += " ";
-      else cur += ch + (line[i + 1] ?? "");
-      i++;
-    } else if (quote === "'") {
-      if (ch === "'") quote = "";
-      cur += ch;
-    } else if (quote === '"') {
-      if (ch === '"') quote = "";
-      cur += ch;
-      if (ch === "`") {
-        const end = line.indexOf("`", i + 1);
-        const stop = end < 0 ? line.length : end;
-        subs.push(line.slice(i + 1, stop));
-        cur += line.slice(i + 1, stop + 1);
-        i = stop;
-      } else if (ch === "$" && line[i + 1] === "(") {
-        let depth = 0;
-        let j = i + 1;
-        for (; j < line.length; j++) {
-          if (line[j] === "(") depth++;
-          else if (line[j] === ")" && --depth === 0) break;
-        }
-        subs.push(line.slice(i + 2, j));
-        cur += line.slice(i + 1, j + 1);
-        i = j;
-      }
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      cur += ch;
-    } else if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
-      cur += "<<";
-      let k = i + 2;
-      const stripTabs = line[k] === "-";
-      if (stripTabs) k++;
-      while (k < line.length && (line[k] === " " || line[k] === "\t")) k++;
-      let delim = "";
-      let dq = "";
-      let quoted = false;
-      for (; k < line.length; k++) {
-        const c = line[k];
-        if (dq) {
-          if (c === dq) dq = "";
-          else delim += c;
-        } else if (c === "'" || c === '"') {
-          dq = c;
-          quoted = true;
-        } else if (c === "\\" && k + 1 < line.length) {
-          quoted = true;
-          delim += line[++k];
-        } else if (/[\s;&|()<>]/.test(c)) {
-          break;
-        } else {
-          delim += c;
-        }
-      }
-      if (delim) heredocs.push({ delim, stripTabs, quoted });
-      i++;
-    } else if (ch === "(") {
-      let depth = 0;
-      let j = i;
-      let sq = "";
-      for (; j < line.length; j++) {
-        const c = line[j];
-        if (c === "\\" && sq !== "'") {
-          j++;
-        } else if (sq) {
-          if (c === sq) sq = "";
-        } else if (c === "'" || c === '"') {
-          sq = c;
-        } else if (c === "(") {
-          depth++;
-        } else if (c === ")" && --depth === 0) {
-          break;
-        }
-      }
-      subs.push(line.slice(i + 1, j));
-      cur += line.slice(i, j + 1);
-      i = j;
-    } else if (ch === "&" && line[i + 1] === "&") {
-      segs.push(cur);
-      cur = "";
-      i++;
-    } else if (ch === "&" && (line[i + 1] === ">" || cur.endsWith(">") || cur.endsWith("<"))) {
-      cur += ch;
-    } else if (ch === "&") {
-      segs.push(`${cur} &`);
-      cur = "";
-    } else if (ch === "|" && cur.endsWith(">")) {
-      cur += ch;
-    } else if (ch === "\n") {
-      segs.push(cur);
-      cur = "";
-      for (let doc = heredocs.shift(); doc && i + 1 < line.length; doc = heredocs.shift()) {
-        while (i + 1 < line.length) {
-          const nl = line.indexOf("\n", i + 1);
-          const end = nl < 0 ? line.length : nl;
-          let bodyLine = line.slice(i + 1, end).replace(/\r$/, "");
-          if (doc.stripTabs) bodyLine = bodyLine.replace(/^\t+/, "");
-          i = end;
-          if (bodyLine === doc.delim) break;
-          if (!doc.quoted) extractSubstitutions(bodyLine, subs);
-        }
-      }
-    } else if (";|`".includes(ch)) {
-      segs.push(cur);
-      cur = "";
-    } else {
-      cur += ch;
-    }
-  }
-  segs.push(cur);
-  return { segs, subs };
-}
-
 function unwrapInner(seg: string): string | null {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -265,7 +113,7 @@ function unwrapInner(seg: string): string | null {
 // a `rex` call, and the quoted script of `sh -c`.
 function commands(line: string): string[] {
   const out: string[] = [];
-  const { segs, subs } = split(line);
+  const { segs, subs } = splitShell(line);
   for (const sub of subs) out.push(...commands(sub));
   for (let seg of segs) {
     // nohup and setsid detach the command like a trailing `&`.
@@ -360,78 +208,8 @@ function escapeDecision(raw: string, cwd: string, curDir = resolve(cwd)): Decisi
   return denyEscape(raw, fromCur);
 }
 
-type Token = { value: string; redirect: boolean; skip: boolean };
-
-// Tokenizes a single shell command segment into words, marking file redirection
-// targets (`redirect: true`) and skipping heredoc delimiters / fd dups.
-function tokenize(cmd: string): Token[] {
-  const tokens: Token[] = [];
-  let cur = "";
-  let inWord = false;
-  let nextRedirect = false;
-  let nextSkip = false;
-  let quote = "";
-
-  const flush = () => {
-    if (!inWord) return;
-    tokens.push({ value: cur, redirect: nextRedirect, skip: nextSkip });
-    cur = "";
-    inWord = false;
-    nextRedirect = false;
-    nextSkip = false;
-  };
-
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i];
-    if (quote === "'") {
-      if (ch === "'") quote = "";
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < cmd.length && '"\\$`\n'.includes(cmd[i + 1])) cur += cmd[++i];
-      else cur += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inWord = true;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < cmd.length) {
-      cur += cmd[++i];
-      inWord = true;
-      continue;
-    }
-    if (ch === "#" && !inWord) break;
-    if (/\s/.test(ch) || ch === ")") {
-      flush();
-      continue;
-    }
-    if (!inWord) {
-      const redir = cmd.slice(i).match(/^(?:&>>|&>|(?:\d+)?(?:>>|<>|>\||>&|<<-?|<<<|>|<))/);
-      if (redir) {
-        const op = redir[0];
-        nextSkip = /(?:\d+)?(?:>&|<<-?|<<<)$/.test(op);
-        nextRedirect = !nextSkip;
-        i += op.length - 1;
-        continue;
-      }
-    } else if (ch === ">" || ch === "<") {
-      flush();
-      i--;
-      continue;
-    }
-    cur += ch;
-    inWord = true;
-  }
-  flush();
-  return tokens;
-}
-
 function checkSegment(seg: string, cwd: string, state: { curDir: string }): Decision | null {
-  const tokens = tokenize(seg);
+  const tokens = tokenizeShell(seg);
   for (const tok of tokens) {
     if (tok.redirect) {
       const hit = escapeDecision(tok.value, cwd, state.curDir);
@@ -527,7 +305,7 @@ function checkSegment(seg: string, cwd: string, state: { curDir: string }): Deci
 }
 
 function bashEscape(script: string, cwd: string, startDir = resolve(cwd)): Decision | null {
-  const { segs, subs } = split(script);
+  const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
     if (hit) return hit;
@@ -610,7 +388,8 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }: Payload, coord
 
 export function main(_argv: string[]) {
   try {
-    const input = JSON.parse(readFileSync(0, "utf8"));
+    const input = readHookInput();
+    if (!input) return;
     const coordinator = isCoordinator(input);
     const hit = coordinator || isWorker(input) ? decide(input, coordinator) : null;
     if (hit) {

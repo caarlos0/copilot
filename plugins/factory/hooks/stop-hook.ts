@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import writeFileAtomic from "write-file-atomic";
 import { recentWaiterExit, resolveFactory, waiterExitFile, waiterPid } from "../skills/lifecycle/broker.ts";
 import type { Factory, WorkerRole } from "../skills/lifecycle/factory-data.ts";
-import { factoryFile, hookSession, isCoordinator } from "../skills/lifecycle/gate.ts";
+import { factoryFile, hookSession, isCoordinator, readHookInput } from "../skills/lifecycle/gate.ts";
 
 // agentStop hook for the factory coordinator. It blocks the end of a turn while
 // the run is not finished and no waiter is armed, or factory.mjs reconcile has
@@ -87,12 +87,7 @@ async function blockOnce(statePath: string, session: string | null, keys: string
 }
 
 async function run() {
-  let input;
-  try {
-    input = JSON.parse(readFileSync(0, "utf8"));
-  } catch {
-    input = {};
-  }
+  const input = readHookInput() ?? {};
   const file = factoryFile(input.cwd ?? process.cwd());
   if (!file || !isCoordinator(input) || !statSync(file, { throwIfNoEntry: false })) return;
   const factory: Factory = JSON.parse(readFileSync(file, "utf8"));

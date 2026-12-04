@@ -52,6 +52,33 @@ export function lockSession(lock: string): string | null {
 
 export const hookSession = (input: HookInput) => input?.sessionId ?? input?.session_id ?? null;
 
+export function readHookInput(): Record<string, any> | null {
+  try {
+    const parsed = JSON.parse(readFileSync(0, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function findWorkerBySession(
+  file: string,
+  sessionId: string,
+): { role?: string; pane?: string; rule?: boolean } | null {
+  try {
+    const factory = JSON.parse(read(file) ?? "null");
+    for (const task of factory?.tasks ?? []) {
+      for (const [role, worker] of Object.entries<any>(task?.workers ?? {})) {
+        if (worker?.session === sessionId) return { role, pane: worker.pane ?? undefined };
+      }
+    }
+    if ((factory?.rules ?? []).some((rule: { worker?: { session?: unknown } }) => rule?.worker?.session === sessionId)) {
+      return { rule: true };
+    }
+  } catch {}
+  return null;
+}
+
 export function ownsLock(file: string | null, sessionId: string | null) {
   return Boolean(file && sessionId && lockSession(lockPath(file)) === sessionId);
 }
@@ -72,18 +99,7 @@ export function isWorker(input: HookInput, env: NodeJS.ProcessEnv = process.env)
   const sessionId = hookSession(input);
   if (typeof sessionId !== "string" || !sessionId) return false;
   const file = factoryFile(input?.cwd ?? process.cwd(), env);
-  if (!file) return false;
-  try {
-    const factory = JSON.parse(read(file) ?? "null");
-    return (
-      (factory?.tasks ?? []).some((task: { workers?: Record<string, { session?: unknown }> }) =>
-        Object.values(task?.workers ?? {}).some((worker) => worker?.session === sessionId),
-      ) ||
-      (factory?.rules ?? []).some((rule: { worker?: { session?: unknown } }) => rule?.worker?.session === sessionId)
-    );
-  } catch {
-    return false;
-  }
+  return file ? findWorkerBySession(file, sessionId) !== null : false;
 }
 
 // Why the hooks would not run for the session that runs the caller, or null.
