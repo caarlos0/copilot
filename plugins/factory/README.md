@@ -94,4 +94,4 @@ bun run build
 Edit the `.ts` files, then build. The build writes two `.mjs` bundles
 (`factory.mjs` and `dashboard.mjs`). Never edit them by hand. Use the Bun
 version in `.bun-version`. From the repository root, run
-`node --test plugins/factory`. Read [AGENTS.md](AGENTS.md) for the rules.
+`node --test plugins/factory`.

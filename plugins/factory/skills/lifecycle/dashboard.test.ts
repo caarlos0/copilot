@@ -2141,12 +2141,11 @@ test("the settings dialog shows one tab at a time, supports keyboard navigation,
   assert.equal(ui.document.activeElement, budget);
 });
 
-test("the delegate-always rule is present in the agent, skill, and plugin rules", () => {
+test("the delegate-always rule is present in the agent and skill", () => {
   const plugin = join(import.meta.dirname, "..", "..");
   for (const file of [
     join(plugin, "agents", "general.agent.md"),
     join(import.meta.dirname, "SKILL.md"),
-    join(plugin, "AGENTS.md"),
   ]) {
     const text = readFileSync(file, "utf8");
     assert.match(text, /never do(es)? (actual )?work or investigation/i, file);
@@ -2162,25 +2161,19 @@ test("the delegate-always rule is present in the agent, skill, and plugin rules"
   }
 });
 
-test("the agent, skill, and plugin rules say the coordinator never exceeds the budget", () => {
+test("the agent and skill say the coordinator never exceeds the budget", () => {
   const plugin = join(import.meta.dirname, "..", "..");
-  for (const file of [join(plugin, "agents", "general.agent.md"), join(import.meta.dirname, "SKILL.md"), join(plugin, "AGENTS.md")]) {
+  for (const file of [join(plugin, "agents", "general.agent.md"), join(import.meta.dirname, "SKILL.md")]) {
     const text = readFileSync(file, "utf8");
     assert.match(text, /budget\.max_parallel_workers/, file);
     assert.match(text, /never\s+exceeds?\s+(it|the\s+budget)/i, file);
   }
 });
 
-test("the rules say only the user's click answers an attention prompt, and only an ask_user one", () => {
-  const plugin = join(import.meta.dirname, "..", "..");
-  const agents = readFileSync(join(plugin, "AGENTS.md"), "utf8");
+test("the skill and dashboard say only the user's click answers an attention prompt", () => {
   const skill = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
-  for (const [text, file] of [[agents, "AGENTS.md"], [skill, "SKILL.md"]]) {
-    assert.match(text, /click/, file);
-    assert.doesNotMatch(text, /dashboard\s+shows\s+the\s+open\s+items\s+read\s+only|dashboard\s+never\s+answers\s+a\s+prompt/i, file);
-  }
-  assert.match(agents, /POST \/api\/attention\/answer/);
-  assert.match(agents, /coordinator\s+still\s+never\s+answers/);
+  assert.match(skill, /click/);
+  assert.doesNotMatch(skill, /dashboard\s+shows\s+the\s+open\s+items\s+read\s+only|dashboard\s+never\s+answers\s+a\s+prompt/i);
   assert.match(skill, /never\s+answer\s+the\s+prompt,\s+never\s+type\s+or\s+send\s+keys\s+into\s+the\s+pane/);
   assert.match(html, /Select an option to send it to the pane/);
 });
@@ -2260,24 +2253,18 @@ printf '%s\\n' "$@" > "$REX_ARGS"
   }
 });
 
-test("the worker write boundary is present in the skill and plugin rules", () => {
-  for (const file of [join(import.meta.dirname, "SKILL.md"), join(import.meta.dirname, "..", "..", "AGENTS.md")]) {
-    const text = readFileSync(file, "utf8");
-    assert.match(text, /only\s+writable\s+root/i, file);
-    assert.match(text, /primary checkout/, file);
-    assert.match(text, /read\s+`plugins\/factory\/AGENTS\.md`\s+before\s+(its|the)\s+first\s+edit/i, file);
-  }
+test("the worker write boundary is present in the skill", () => {
+  const text = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
+  assert.match(text, /only\s+writable\s+root/i);
+  assert.match(text, /primary checkout/);
+  assert.match(text, /read\s+`plugins\/factory\/AGENTS\.md`\s+before\s+(its|the)\s+first\s+edit/i);
 });
 
 test("every brief requires the literal filled result JSON skeleton and emit commands", () => {
   const skill = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
-  const agents = readFileSync(join(import.meta.dirname, "..", "..", "AGENTS.md"), "utf8");
-  for (const [text, file] of [[skill, "SKILL.md"], [agents, "AGENTS.md"]]) {
-    assert.match(text, /literal\s+result\s+JSON\s+skeleton/i, file);
-    assert.match(text, /`backlog`.*`improve`/s, file);
-  }
+  assert.match(skill, /literal\s+result\s+JSON\s+skeleton/i);
+  assert.match(skill, /`backlog`.*`improve`/s);
   assert.match(skill, /Before\s+launch,\s+verify\s+that\s+the\s+brief\s+contains[^.]+literal\s+filled\s+result\s+JSON\s+skeleton/i);
-  assert.match(agents, /verifies\s+the\s+filled\s+skeleton\s+before\s+launch/i);
   assert.match(skill, /`task`\s+key\s+is\s+required/i);
   assert.match(skill, /`emit`\s+refuses\s+a\s+result/i);
 });
@@ -2295,18 +2282,15 @@ test("the standing cost lines are one block in the skill and are mapped in impro
   for (const signal of ["tools.manage_schedule.calls", "tools.create.failures", "tools.edit.failures"]) {
     assert.ok(improve.includes(signal), signal);
   }
-  assert.match(readFileSync(join(import.meta.dirname, "..", "..", "AGENTS.md"), "utf8"), /three\s+standing\s+cost\s+lines/);
 });
 
-test("the worker deny flags are one identical constant in the skill and plugin rules", () => {
-  const constants = [join(import.meta.dirname, "SKILL.md"), join(import.meta.dirname, "..", "..", "AGENTS.md")].map((file) => {
-    const lines = readFileSync(file, "utf8").split("\n").filter((line) => line.startsWith("--deny-tool="));
-    assert.equal(lines.length, 1, file);
-    return lines[0];
-  });
-  assert.equal(constants[0], constants[1]);
+test("the worker deny flags are one constant in the skill", () => {
+  const lines = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("--deny-tool="));
+  assert.equal(lines.length, 1);
   for (const rule of ["shell(git stash)", "shell(rex window:*)", "shell(rex session:*)", "shell(rex block:*)"]) {
-    assert.ok(constants[0].includes(`--deny-tool='${rule}'`), rule);
+    assert.ok(lines[0].includes(`--deny-tool='${rule}'`), rule);
   }
 });
 

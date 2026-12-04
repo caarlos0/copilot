@@ -1428,8 +1428,7 @@ roles. Append them to the `copilot` command, before `-i`:
 
 Deny rules win over every allow rule, including `--yolo`. They match the
 command text only, so `sh -c 'git stash'` is not caught. A worker can still run
-`rex whoami`, `rex ls`, and `rex capture`. Keep
-the same list in `plugins/factory/AGENTS.md`.
+`rex whoami`, `rex ls`, and `rex capture`.
 
 Every worker launch also carries these flags, after `--sandbox`:
 
@@ -1447,7 +1446,6 @@ all sessions. The worktree root comes from
 `worktreePathTemplate` in `$COPILOT_HOME/settings.json` (default
 `~/Developer/worktrees`). The
 state directory is the factory state directory that holds the factory file.
-Keep the same flags in `plugins/factory/AGENTS.md`.
 
 Every worker launch also sets `FACTORY_TASK` (the task ID; a rule worker has none),
 `FACTORY_ROLE` (the worker role) and `FACTORY_FILE` (the absolute factory file) with
@@ -1836,12 +1834,10 @@ a port. Share the printed HTTP URL, not a `file://` link. Do not
 open the browser for the user.
 
 Use `--host ADDR` only when the user asks to reach the dashboard from another
-device. The server then requires a token and prints how to use it. See
-`AGENTS.md` for the rules.
+device. The server then requires a token and prints how to use it.
 
 The page shows the flow with a task count per state, task lists, the read-only
-"Find work" panel, the "Waiting for you" list (an `ask_user` question has one button per option; the user's click, never the coordinator, types it into the pane; a proposed `improve` change has Accept and Decline buttons that record `improve.decided`), Create task (`ga`, one text field with image paste and drop; full text and attachment paths go to `details.request` and `details.attachments`), Move and Unblock, settings (`gs`), a Cmd+K / `go` palette, and an `r` refresh key (see
-`AGENTS.md`). It rereads the file every 30 seconds and shows saved state, not
+"Find work" panel, the "Waiting for you" list (an `ask_user` question has one button per option; the user's click, never the coordinator, types it into the pane; a proposed `improve` change has Accept and Decline buttons that record `improve.decided`), Create task (`ga`, one text field with image paste and drop; full text and attachment paths go to `details.request` and `details.attachments`), Move and Unblock, settings (`gs`), a Cmd+K / `go` palette, and an `r` refresh key. It rereads the file every 30 seconds and shows saved state, not
 live worker status. The server accepts writes only from its own origin, through
 the shared writer (JSON for state changes, raw image body for `/api/attachments`). Do not add a polling schedule only for the
 dashboard.
