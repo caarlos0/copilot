@@ -86,4 +86,4 @@ bun run build
 Edit the `.ts` files, then build. The build writes the `.mjs` bundles
 (`coordinator.mjs` and `board-data.mjs`). Never edit them by hand. Use the Bun
 version in `.bun-version`. From the repository root, run
-`node --test plugins/coordination`. Read [AGENTS.md](AGENTS.md) for the rules.
+`node --test plugins/coordination`.
