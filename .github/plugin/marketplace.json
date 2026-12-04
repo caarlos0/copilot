@@ -32,7 +32,7 @@
     {
       "name": "factory",
       "source": "./plugins/factory",
-      "version": "0.22.2"
+      "version": "0.22.3"
     },
     {
       "name": "home",
