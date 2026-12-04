@@ -329,7 +329,7 @@ uses every state without a PR. Review covers its local branch `head`. A
 local `git merge --ff-only` resolves it as `merged`, with the landed head SHA in
 `details.merge_commit`. Tasks with an issue keep the PR flow. `factory-data.ts`
 holds the schema. The writer,
-`factory.mjs migrate`, `factory.mjs serve` (port 8766, lists only `*-factory.json`), and
+`factory.mjs serve` (port 8766, lists only `*-factory.json`), and
 `dashboard.html` share it. `state-dir.ts` resolves per file, not per directory.
 A factory file can be in either directory, even when both exist. The new
 directory wins, then the legacy one. If a file is in neither, the writer creates
@@ -339,12 +339,9 @@ it lives. By default, it binds `127.0.0.1` with no token. A non-loopback `--host
 (to reach the dashboard from another device) requires a token on every request.
 The token is `--token`, else the one saved with mode 0600 as `dashboard-token` in
 the first state directory.
-`factory.mjs migrate` reads each handoff the same way and writes the factory file to
-the new directory. The lock, events log, waiter PID, archive, and sessions file
+The lock, events log, waiter PID, archive, and sessions file
 are beside the factory file, so they follow it. An explicit `--directory` means
-only that directory. Nothing moves files out of the legacy
-directory. `factory.mjs migrate` moves the implementer and coordinator handoffs
-into the factory file. It refuses to run against a live legacy lock.
+only that directory. Nothing moves files out of the legacy directory.
 
 The factory file is the only task tracker. Create every task there before
 launching its worker. Write the planned action with `factory.mjs write` before each
@@ -784,7 +781,7 @@ as `./name.ts`. The build of `factory.ts` bundles all of them, so `factory.mjs`
 needs no sibling file, no Bun and no `node_modules`. It loads the module of each
 command with `await import()` only when the command runs. The commands are
 `write` (the writer, in `tasks.ts`), `broker`, `reconcile`, `serve`, `worktree`,
-`worker-name`, `shot`, `archive`, `session-metrics`, `migrate` and `pr-watch`.
+`worker-name`, `shot`, `archive`, `session-metrics` and `pr-watch`.
 `hook guard|attention|stop|pr-title` runs a hook. Each module exports `main(argv)`, and the
 dispatcher calls it. A module has no `process.argv[1]` guard. An unknown first
 argument prints the usage and exits 2. Hooks, docs, usage text and tests call

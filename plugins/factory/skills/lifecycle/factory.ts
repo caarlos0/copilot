@@ -14,7 +14,6 @@ const commands: Record<string, Command> = {
   shot: () => import("./shot.ts"),
   archive: () => import("./archive.ts"),
   "session-metrics": () => import("./session-metrics.ts"),
-  migrate: () => import("./migrate.ts"),
   "pr-watch": () => import("./pr-watch.ts"),
 };
 
@@ -41,7 +40,6 @@ Commands:
   shot                      Screenshot the dashboard
   archive clean FILE        Delete old task artifacts
   session-metrics FILE      Count the events of the factory sessions
-  migrate                   Move legacy handoffs into a factory file
   pr-watch                  Watch a pull request
   hook guard|attention|stop|pr-title
                             Run a Copilot hook (the payload comes on stdin)
@@ -75,13 +73,7 @@ async function main(argv: string[]) {
     process.exitCode = 2;
     return;
   }
-  try {
-    await (await load()).main(rest);
-  } catch (error) {
-    if (name !== "migrate") throw error;
-    console.error((error as Error).message);
-    process.exitCode = 1;
-  }
+  await (await load()).main(rest);
 }
 
 await main(process.argv.slice(2));

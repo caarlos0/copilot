@@ -25,7 +25,6 @@ const commands: [string[], number, RegExp][] = [
   [["shot", "--help"], 0, /Screenshot the factory dashboard/],
   [["archive"], 2, /Usage: node factory\.mjs archive clean/],
   [["session-metrics", "--help"], 0, /Measure Copilot sessions/],
-  [["migrate", "--help"], 0, /Migrate legacy coordinator handoffs/],
   [["pr-watch", "--help"], 0, /Usage: node factory\.mjs pr-watch/],
 ];
 

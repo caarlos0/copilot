@@ -168,8 +168,7 @@ directory. Use the first file that exists, where it is, even if both
 directories exist. Create a new factory only in the new directory. The lock,
 events log, waiter PID, archive, and sessions file stay beside the factory
 file, in the same directory. `factory.mjs serve` lists and serves the factories of both
-directories (the new one wins on a name clash). `factory.mjs migrate` reads each
-handoff the same way. Never move files out of a legacy directory while a
+directories (the new one wins on a name clash). Never move files out of a legacy directory while a
 factory runs. To switch, stop the factories, then run
 `mv ~/.local/state/copilot-coordinator
 ~/.local/state/copilot-factory` (optionally `ln -s copilot-factory
@@ -1819,47 +1818,6 @@ worktree tip or an ancestor of it, and that the tree is still clean (never `--fo
 Never delete a reused worktree or one with pending work. The `merged-worktree`
 finding from `factory.mjs reconcile` flags the worktree of a merged task that is ready for
 this.
-
-## Migrate old handoffs
-
-Use this once per project to move `<project>-implementer.json` and
-`<project>-coordinator.json` into `<project>-factory.json`. The old coordinator
-skill and board keep working for projects that you do not migrate.
-
-1. Stop the old implementation and coordination agents (not their workers) and
-   release their locks. The migration stops if a lock exists, unless you pass
-   `--ignore-locks`.
-2. Run `node factory.mjs migrate --project owner/repo --dry-run`. Read the counts and
-   warnings.
-3. Run `node factory.mjs migrate --project owner/repo`. It refuses to overwrite an
-   existing factory file. It reads the sources and checks that they did not change.
-   Then it writes the file with `link`.
-4. Optionally add `--archive` to move the two sources to
-   `archive/<date>-factory-migration/`. The reviewer handoff stays in place.
-5. Start the factory. It reconciles each migrated task with its real PR, pane,
-   and worktree before it trusts any state.
-
-What `factory.mjs migrate` does:
-
-- Maps `done` to `resolved` (`completed`) and `blocked` to `blocked`. A task
-  with a PR and an issue goes to `implementation`. Every other open task goes
-  to `initial` with a reconcile `next_action`. It cannot know the real state
-  from legacy status names alone.
-- Joins tasks that share a PR or issue, keeps the newest, and saves the others
-  under `details.legacy_merged`. It never joins by task ID alone. A colliding
-  ID gets a role prefix. It keeps a reference to each original under
-  `details.legacy` (`role`, `file`, `status`, `task_id`), not a copy, so the
-  factory file stays small. The full task stays in the handoff file (under
-  `archive/` after `--archive`). An attached review does the same under
-  `details.legacy_reviewer`. Files that an earlier migration made, with the full `task`
-  embedded, stay valid.
-- Reads the issue from `details.ref`, an `issue-N` ID, or a single issue link.
-- Builds workers from pane, window, session, worktree, brief, and result data
-  with status `unknown`. It attaches reviews from the reviewer handoff by
-  matching PR. It leaves the reviews of other authors to `coordination:review`.
-- Writes through a temporary file, so the old files stay intact until archive.
-
-Do not keep updating both versions of a project.
 
 ## Show the dashboard
 
