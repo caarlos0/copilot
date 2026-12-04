@@ -64,6 +64,28 @@ const eventTypes = {
 export const eventsFile = (file: string) =>
   join(dirname(file), `${basename(file, extname(file))}-events.jsonl`);
 
+// Reads parsed events from the factory events log whose raw line matches at least one substring
+// filter. Returns [] when the log does not exist. Malformed lines are skipped.
+export async function readEventLog<T = BrokerEvent>(file: string, filters: readonly string[]): Promise<T[]> {
+  let text: string;
+  try {
+    text = await readFile(eventsFile(file), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const events: T[] = [];
+  for (const line of text.split("\n")) {
+    if (!filters.some((token) => line.includes(token))) continue;
+    try {
+      events.push(JSON.parse(line));
+    } catch {
+      continue;
+    }
+  }
+  return events;
+}
+
 const waiterFile = (file: string) =>
   join(dirname(file), `${basename(file, extname(file))}-waiter.pid`);
 

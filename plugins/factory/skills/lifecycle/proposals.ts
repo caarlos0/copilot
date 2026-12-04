@@ -1,5 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { emit, eventsFile, resolveFactory } from "./broker.ts";
+import { emit, readEventLog, resolveFactory } from "./broker.ts";
 
 type ProposalEvent = {
   type: string;
@@ -31,23 +30,9 @@ export type Proposal = {
 // proposal_id. `open` has the proposals nobody decided, oldest first; `decided` has the rest, each
 // with its decision event. A proposal waits for the user for as long as it takes: it never expires.
 export async function scanProposals(file: string) {
-  let text: string;
-  try {
-    text = await readFile(eventsFile(file), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { open: [], decided: [] };
-    throw error;
-  }
   const proposals = new Map<string, ProposalEvent>();
   const decisions = new Map<string, ProposalEvent>();
-  for (const line of text.split("\n")) {
-    if (!line.includes('"improve.')) continue;
-    let event: ProposalEvent;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for (const event of await readEventLog<ProposalEvent>(file, ['"improve.'])) {
     const id = event?.data?.proposal_id;
     if (typeof id !== "string") continue;
     if (event.type === "improve.proposed") proposals.set(id, event);

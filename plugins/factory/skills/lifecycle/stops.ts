@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { emit, eventsFile, resolveFactory, stopCauses, stopClasses, type BrokerEvent } from "./broker.ts";
+import { emit, readEventLog, resolveFactory, stopCauses, stopClasses, type BrokerEvent } from "./broker.ts";
 import type { Factory, WorkerRole } from "./factory-data.ts";
 
 export const causes = stopCauses;
@@ -47,33 +46,12 @@ const taskMovedAutoCauses = new Set(["blocked", "worker-blocked"]);
 
 // Reads recorded stops (oldest first), dismissed stop_ids, and stops auto-resolved by later events.
 async function readStopEvents(file: string) {
-  let text: string;
-  try {
-    text = await readFile(eventsFile(file), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return {
-        stops: new Map<string, StopEvent>(),
-        dismissed: new Set<string>(),
-        resolved: new Set<string>(),
-        movedResolved: new Map<string, string>(),
-      };
-    }
-    throw error;
-  }
   const stops = new Map<string, StopEvent>();
   const dismissed = new Set<string>();
   const resolved = new Set<string>();
   // Tracks stops whose task or cause task moved to resolved after the stop, for tasks later archived.
   const movedResolved = new Map<string, string>();
-  for (const line of text.split("\n")) {
-    if (!line.includes('"stop.') && !line.includes('"worker.result"') && !line.includes('"task.moved"')) continue;
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for (const event of await readEventLog<any>(file, ['"stop.', '"worker.result"', '"task.moved"'])) {
     if (event?.type === "worker.result") {
       const role = typeof event.data?.role === "string" ? event.data.role : null;
       const outcome = typeof event.data?.outcome === "string" ? event.data.outcome : null;
@@ -145,12 +123,13 @@ export async function dismissStop(file: string, id: string) {
   return { dismissed: true, recorded: true };
 }
 
-export async function isStopDismissed(file: string, id: string) {
-  return (await readStopEvents(await resolveFactory(file))).dismissed.has(id);
+export async function stopStatus(file: string, id: string) {
+  const { stops, dismissed } = await readStopEvents(await resolveFactory(file));
+  return { recorded: stops.has(id), dismissed: dismissed.has(id) };
 }
 
-export async function isStopRecorded(file: string, id: string) {
-  return (await readStopEvents(await resolveFactory(file))).stops.has(id);
+export async function isStopDismissed(file: string, id: string) {
+  return (await stopStatus(file, id)).dismissed;
 }
 
 function isResolvedByFactory(

@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { type FileHandle, open, readFile, readdir, stat } from "node:fs/promises";
+import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { emit, eventsFile, resolveFactory } from "./broker.ts";
+import { emit, eventsFile, readEventLog, resolveFactory } from "./broker.ts";
 import type { Task } from "./factory-data.ts";
 import { sessionStateDirectory } from "./sessions.ts";
-import { readJSON } from "./state-dir.ts";
+import { alive, readJSON } from "./state-dir.ts";
 
 type LogEvent = { type?: string; timestamp: string; data?: { toolName?: string; toolCallId?: string } };
 type AttentionEvent = {
@@ -160,23 +160,8 @@ export async function scanAttention(
   file: string,
   { now = Date.now(), panes }: ScanOptions = {},
 ): Promise<{ open: AttentionItem[]; resolved: { item: AttentionItem; reason: string }[] }> {
-  let text: string;
-  try {
-    text = await readFile(eventsFile(file), "utf8");
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return { open: [], resolved: [] };
-    throw error;
-  }
   const requests = new Map<string, AttentionEvent>();
-  for (const line of text.split("\n")) {
-    // Most lines are task events, so skip the parse for them.
-    if (!line.includes('"attention.')) continue;
-    let event: AttentionEvent;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for (const event of await readEventLog<AttentionEvent>(file, ['"attention.'])) {
     const session = event?.data?.session;
     if (typeof session !== "string") continue;
     // The hook no longer records `other` (an inbox message or a finished shell command is not a
@@ -287,17 +272,8 @@ export async function sendAnswer(item: { kind?: string; options?: string[]; pane
   }
 }
 
-const pidAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
-};
-
 async function isCopilotPid(pid: number): Promise<boolean> {
-  if (!pidAlive(pid)) return false;
+  if (!alive(pid)) return false;
   try {
     const { stdout } = await run("ps", ["-o", "command=", "-p", String(pid)], { timeout: 5_000 });
     return /(?:^|\/|\s)copilot(?:\s|$)/i.test(stdout.trim());

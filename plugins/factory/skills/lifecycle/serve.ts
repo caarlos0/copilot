@@ -23,7 +23,7 @@ import { update } from "./tasks.ts";
 import { decideProposal, scanProposals } from "./proposals.ts";
 import type { Proposal } from "./proposals.ts";
 import { registryFile, sessionStateDirectory } from "./sessions.ts";
-import { causeTaskId, causeTaskValues, dismissStop, isStopDismissed, isStopRecorded, scanStops } from "./stops.ts";
+import { causeTaskId, causeTaskValues, dismissStop, scanStops, stopStatus } from "./stops.ts";
 import { factoryUsage } from "./usage.ts";
 import { candidates, readJSON, stateDirectories } from "./state-dir.ts";
 
@@ -818,8 +818,9 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
       const data = await loadFactory(file);
       const stop = (await scanStops(target, data)).find(({ stop_id }) => stop_id === id);
       if (!stop) {
-        if (await isStopDismissed(target, id)) throw new HttpError(409, "The stop is already dismissed.");
-        if (await isStopRecorded(target, id)) throw new HttpError(409, "The stop is already resolved.");
+        const { dismissed, recorded } = await stopStatus(target, id);
+        if (dismissed) throw new HttpError(409, "The stop is already dismissed.");
+        if (recorded) throw new HttpError(409, "The stop is already resolved.");
         throw new HttpError(404, "The stop does not exist.");
       }
       const existing = stop.cause_task ??
@@ -977,6 +978,18 @@ p{margin:0;color:#f87171}
     response.end();
   }
 
+  const postRoutes: Record<string, [number, (request: IncomingMessage, file: string | null) => Promise<Body>]> = {
+    "/api/tasks": [201, createTask],
+    "/api/attachments": [201, uploadAttachment],
+    "/api/attachments/delete": [200, deleteAttachment],
+    "/api/move": [200, moveTask],
+    "/api/settings": [200, setSettings],
+    "/api/attention/answer": [200, answerAttention],
+    "/api/improve/decide": [200, decideImprove],
+    "/api/stops/dismiss": [200, dismissStopRequest],
+    "/api/stops/cause-task": [200, createStopCauseTask],
+  };
+
   const server = createServer(async (request, response) => {
     try {
       const port = (server.address() as AddressInfo).port;
@@ -993,24 +1006,9 @@ p{margin:0;color:#f87171}
         url.searchParams.delete("token");
         return loginPage(response, url.pathname === "/login" ? "/" : safeNext(url.pathname + url.search), queryToken);
       }
-      if (request.method === "POST" && url.pathname === "/api/tasks") {
-        send(response, 201, await createTask(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/attachments") {
-        send(response, 201, await uploadAttachment(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/attachments/delete") {
-        send(response, 200, await deleteAttachment(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/move") {
-        send(response, 200, await moveTask(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/settings") {
-        send(response, 200, await setSettings(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/attention/answer") {
-        send(response, 200, await answerAttention(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/improve/decide") {
-        send(response, 200, await decideImprove(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/stops/dismiss") {
-        send(response, 200, await dismissStopRequest(request, url.searchParams.get("file")));
-      } else if (request.method === "POST" && url.pathname === "/api/stops/cause-task") {
-        send(response, 200, await createStopCauseTask(request, url.searchParams.get("file")));
+      const postRoute = request.method === "POST" ? postRoutes[url.pathname] : undefined;
+      if (postRoute) {
+        send(response, postRoute[0], await postRoute[1](request, url.searchParams.get("file")));
       } else if (request.method !== "GET") {
         throw new HttpError(405, "Use GET. To change the dashboard, use POST /api/tasks, /api/attachments, /api/attachments/delete, /api/move, /api/settings, /api/attention/answer, /api/improve/decide, /api/stops/dismiss or /api/stops/cause-task.");
       } else if (url.pathname === "/" || url.pathname === "/dashboard.html") {
