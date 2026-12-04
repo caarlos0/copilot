@@ -1995,11 +1995,7 @@
           error.hidden = true;
           mutation += 1;
           try {
-            const data = await requestJSON(`/api/settings?${new URLSearchParams({ file })}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ set, expected: saw }),
-            });
+            const data = await postJSON("/api/settings", { set, expected: saw }, file);
             validate(data);
             if (settingsDialog.querySelector("form") === form) settingsDialog.close();
             if (selection === file) load(data, file);
@@ -2215,11 +2211,7 @@
             const payload = { text: text.value };
             const names = attachments.map((item) => item.name).filter(Boolean);
             if (names.length) payload.attachments = names;
-            const data = await requestJSON(`/api/tasks?${new URLSearchParams({ file })}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload),
-            });
+            const data = await postJSON("/api/tasks", payload, file);
             validate(data);
             submitted = true;
             for (const item of attachments) revoke(item);
@@ -2379,14 +2371,10 @@
           mutation += 1;
           try {
             const destination = state.value;
-            const data = await requestJSON(`/api/move?${new URLSearchParams({ file })}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                task: task.id, state: destination, comment: comment.value, revision: current.revision ?? 0,
-                ...(destination === "resolved" ? { resolution: resolution.value } : {}),
-              }),
-            });
+            const data = await postJSON("/api/move", {
+              task: task.id, state: destination, comment: comment.value, revision: current.revision ?? 0,
+              ...(destination === "resolved" ? { resolution: resolution.value } : {}),
+            }, file);
             validate(data);
             const ownsDialog = moveDialog.querySelector("form") === form;
             if (ownsDialog) moveDialog.close();
@@ -2825,7 +2813,13 @@
           const button = element("button", option, "attention-answer");
           button.type = "button";
           button.title = option;
-          button.addEventListener("click", () => answer(item, index, box, buttons, status));
+          button.addEventListener("click", () => runRowAction({
+            endpoint: "/api/attention/answer",
+            body: { id: item.id, index },
+            box, buttons, status,
+            okText: () => `The page sent "${item.options[index]}". Wait for the prompt to close.`,
+            failPrefix: "The page did not send the answer",
+          }));
           return button;
         });
         const status = element("p", null, "muted");
@@ -2835,22 +2829,18 @@
         return box;
       }
 
-      async function answer(item, index, box, buttons, status) {
+      async function runRowAction({ endpoint, body, box, buttons, status, okText, failPrefix }) {
         const file = selection;
         for (const button of buttons) button.disabled = true;
         box.setAttribute("aria-busy", "true");
         status.hidden = true;
         try {
-          await requestJSON(`/api/attention/answer?${new URLSearchParams({ file })}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: item.id, index }),
-          });
-          status.textContent = `The page sent "${item.options[index]}". Wait for the prompt to close.`;
+          const result = await postJSON(endpoint, body, file);
+          status.textContent = okText(result);
           status.hidden = false;
           if (selection === file) refresh();
         } catch (cause) {
-          status.textContent = `The page did not send the answer: ${cause.message}`;
+          status.textContent = `${failPrefix}: ${cause.message}`;
           status.hidden = false;
           for (const button of buttons) button.disabled = false;
         } finally {
@@ -2906,35 +2896,18 @@
           const button = element("button", item.recommended === answer ? `${label} (recommended)` : label, "attention-answer");
           button.type = "button";
           button.dataset.decision = decision;
-          button.addEventListener("click", () => decide(item, decision, box, buttons, status));
+          button.addEventListener("click", () => runRowAction({
+            endpoint: "/api/improve/decide",
+            body: { proposal_id: item.id, decision },
+            box, buttons, status,
+            okText: (result) => `Recorded: ${result.decision}.`,
+            failPrefix: "The factory did not record the decision",
+          }));
           return button;
         });
         box.append(...buttons, status);
         node.append(box);
         return node;
-      }
-
-      async function decide(item, decision, box, buttons, status) {
-        const file = selection;
-        for (const button of buttons) button.disabled = true;
-        box.setAttribute("aria-busy", "true");
-        status.hidden = true;
-        try {
-          const result = await requestJSON(`/api/improve/decide?${new URLSearchParams({ file })}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ proposal_id: item.id, decision }),
-          });
-          status.textContent = `Recorded: ${result.decision}.`;
-          status.hidden = false;
-          if (selection === file) refresh();
-        } catch (cause) {
-          status.textContent = `The factory did not record the decision: ${cause.message}`;
-          status.hidden = false;
-          for (const button of buttons) button.disabled = false;
-        } finally {
-          box.setAttribute("aria-busy", "false");
-        }
       }
 
       function renderAttention() {
@@ -3045,44 +3018,25 @@
           if (stop.cause_task) {
             addAction("Open cause task", "open-cause", () => openTask(stop.cause_task));
           } else {
-            addAction("Create cause task", "create-cause", () => runStopAction(
-              "/api/stops/cause-task", stop, box, buttons, status,
-              (result) => (result.created ? `Created cause task ${result.task}.` : `Cause task ${result.task} already exists.`),
-              "The factory did not create the cause task",
-            ));
+            addAction("Create cause task", "create-cause", () => runRowAction({
+              endpoint: "/api/stops/cause-task",
+              body: { stop_id: stop.stop_id },
+              box, buttons, status,
+              okText: (result) => (result.created ? `Created cause task ${result.task}.` : `Cause task ${result.task} already exists.`),
+              failPrefix: "The factory did not create the cause task",
+            }));
           }
         }
-        addAction("Dismiss", "dismiss", () => runStopAction(
-          "/api/stops/dismiss", stop, box, buttons, status,
-          () => "Dismissed.",
-          "The factory did not dismiss the stop",
-        ));
+        addAction("Dismiss", "dismiss", () => runRowAction({
+          endpoint: "/api/stops/dismiss",
+          body: { stop_id: stop.stop_id },
+          box, buttons, status,
+          okText: () => "Dismissed.",
+          failPrefix: "The factory did not dismiss the stop",
+        }));
         box.append(...buttons, status);
         node.append(box);
         return node;
-      }
-
-      async function runStopAction(endpoint, stop, box, buttons, status, okText, failPrefix) {
-        const file = selection;
-        for (const button of buttons) button.disabled = true;
-        box.setAttribute("aria-busy", "true");
-        status.hidden = true;
-        try {
-          const result = await requestJSON(`${endpoint}?${new URLSearchParams({ file })}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ stop_id: stop.stop_id }),
-          });
-          status.textContent = okText(result);
-          status.hidden = false;
-          if (selection === file) refresh();
-        } catch (cause) {
-          status.textContent = `${failPrefix}: ${cause.message}`;
-          status.hidden = false;
-          for (const button of buttons) button.disabled = false;
-        } finally {
-          box.setAttribute("aria-busy", "false");
-        }
       }
 
       async function dismissStopGroup(group, section, head, status) {
@@ -3095,11 +3049,7 @@
         let lastError = "";
         for (const stop of group.stops) {
           try {
-            await requestJSON(`/api/stops/dismiss?${new URLSearchParams({ file })}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ stop_id: stop.stop_id }),
-            });
+            await postJSON("/api/stops/dismiss", { stop_id: stop.stop_id }, file);
           } catch (cause) {
             failed += 1;
             lastError = cause.message;
@@ -3238,6 +3188,13 @@
         if (conditional && response.headers.get("ETag")) etags.set(path, response.headers.get("ETag"));
         return data;
       }
+
+      const postJSON = (endpoint, body, file = selection) =>
+        requestJSON(`${endpoint}?${new URLSearchParams({ file })}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
 
       function renderFactories() {
         const items = listed.map((item) => ({
