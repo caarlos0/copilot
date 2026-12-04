@@ -44,4 +44,3 @@ Ask Copilot to use a skill by name, or run `/coding:review` or
 - Agents and skills use short names. The plugin name is the namespace.
 - `dependabot-merge` and `go-conventions` fit the `goreleaser` organization and
   the projects of the author.
-- Read [AGENTS.md](AGENTS.md) for agent routing, GitHub CLI, and review rules.
