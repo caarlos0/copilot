@@ -4243,5 +4243,255 @@ test("? opens the accessible keyboard shortcuts dialog, ignores fields and other
   assert.equal(ui.document.activeElement, trigger);
 });
 
+test("POST /api/tasks wakes an idle coordinator pane when no broker waiter is armed", async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "factory-dashboard-wake-"));
+  const stateDir = await mkdtemp(join(tmpdir(), "factory-dashboard-sessions-"));
+  t.after(() => Promise.all([rm(bin, { recursive: true, force: true }), rm(stateDir, { recursive: true, force: true })]));
+  const sent = join(bin, "sent.txt");
+  const live = "block:01a1ec35-3f53-74d2-aff0-333e3af7524f";
+  await writeFile(join(bin, "rex"), `#!/bin/sh
+[ "$1" = "--autostart=false" ] && shift
+case "$1" in
+  ls) echo session:factory ;;
+  block) [ "$4" = "session:factory" ] && echo ${live} ;;
+  send|send-key) printf '%s\\n' "$*" >> "${sent}" ;;
+esac
+`);
+  await chmod(join(bin, "rex"), 0o755);
+  await writeFile(join(bin, "ps"), `#!/bin/sh
+echo "copilot --resume s-coord"
+`);
+  await chmod(join(bin, "ps"), 0o755);
+  const coordDir = join(stateDir, "s-coord");
+  await mkdir(coordDir, { recursive: true });
+  await writeFile(join(coordDir, `inuse.${process.pid}.lock`), `${process.pid}\n`);
+  await writeFile(join(coordDir, "events.jsonl"), `${JSON.stringify({ type: "session.resume", timestamp: new Date().toISOString() })}\n`);
+
+  const { url, directory } = await server(t, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    FACTORY_SESSION_STATE: stateDir,
+  });
+  const lock = join(directory, "owner.repo-factory.lock");
+  await mkdir(lock, { recursive: true });
+  await writeFile(join(lock, "owner"), `copilot session s-coord pane ${live}\n`);
+  const readSent = () => readFile(sent, "utf8").catch(() => "");
+  const expected = `send -s session:factory -b ${live} reconcile\nsend-key -s session:factory -b ${live} enter\n`;
+
+  const first = await createTaskReq(url, { text: "Fix flaky CI job\nCheck logs." });
+  assert.equal(first.status, 201, await first.clone().text());
+  for (let i = 0; i < 40 && (await readSent()) !== expected; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(await readSent(), expected);
+
+  // Immediate second write is coalesced by the per-factory cooldown.
+  const second = await createTaskReq(url, { text: "Second quick task" });
+  assert.equal(second.status, 201, await second.clone().text());
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), expected);
+});
+
+test("POST /api/tasks skips unsafe wakes (live waiter, missing attention hook, stale/recycled pane, missing file, finished) and retries after grace period", async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "factory-dashboard-wake-guards-"));
+  const stateDir = await mkdtemp(join(tmpdir(), "factory-dashboard-sessions-"));
+  t.after(() => Promise.all([rm(bin, { recursive: true, force: true }), rm(stateDir, { recursive: true, force: true })]));
+  const sent = join(bin, "sent.txt");
+  const live = "block:01a1ec35-3f53-74d2-aff0-333e3af7524f";
+  await writeFile(join(bin, "rex"), `#!/bin/sh
+[ "$1" = "--autostart=false" ] && shift
+case "$1" in
+  ls) echo session:factory ;;
+  block) [ "$4" = "session:factory" ] && echo ${live} ;;
+  send|send-key) printf '%s\\n' "$*" >> "${sent}" ;;
+esac
+`);
+  await chmod(join(bin, "rex"), 0o755);
+  const psMode = join(bin, "ps-mode.txt");
+  await writeFile(psMode, "copilot");
+  await writeFile(join(bin, "ps"), `#!/bin/sh
+case "$*" in
+  *ppid=*) exec /bin/ps "$@" ;;
+  *)
+    mode=$(cat "${psMode}" 2>/dev/null || echo copilot)
+    if [ "$mode" = "shell" ]; then echo "-zsh"; else echo "copilot --resume s-coord"; fi ;;
+esac
+`);
+  await chmod(join(bin, "ps"), 0o755);
+  const coordDir = join(stateDir, "s-coord");
+  await mkdir(coordDir, { recursive: true });
+  const inuseLock = join(coordDir, `inuse.${process.pid}.lock`);
+  const sessionEvents = join(coordDir, "events.jsonl");
+  const setSessionEvents = (types: string[]) => writeFile(
+    sessionEvents,
+    types.map((type) => `${JSON.stringify({ type, timestamp: new Date().toISOString() })}\n`).join(""),
+  );
+  await writeFile(inuseLock, `${process.pid}\n`);
+  await setSessionEvents(["assistant.turn_end"]);
+
+  const { url, directory } = await server(t, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    FACTORY_SESSION_STATE: stateDir,
+  });
+  const target = join(directory, factoryFile);
+  const lock = join(directory, "owner.repo-factory.lock");
+  await mkdir(lock, { recursive: true });
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ copilot_session: "s-coord", pane: live }));
+  const readSent = () => readFile(sent, "utf8").catch(() => "");
+  const expected = `send -s session:factory -b ${live} reconcile\nsend-key -s session:factory -b ${live} enter\n`;
+
+  // 1. Live broker waiter: event wakes the waiter directly, so no Rex send.
+  const waiter = spawn(process.execPath, [join(import.meta.dirname, "factory.mjs"), "broker", "wait", target, "--timeout", "30"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const waiterDone = new Promise<void>((resolve) => waiter.once("close", () => resolve()));
+  t.after(async () => {
+    waiter.kill();
+    await waiterDone;
+  });
+  const pidFile = join(directory, "owner.repo-factory-waiter.pid");
+  for (let i = 0; i < 40; i++) {
+    if (await stat(pidFile).catch(() => null)) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(await stat(pidFile).catch(() => null), "waiter armed");
+  assert.equal((await createTaskReq(url, { text: "Task with live waiter" })).status, 201);
+  await waiterDone;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+  await rm(join(directory, "owner.repo-factory-waiter-exit.json"), { force: true });
+
+  // 2. Missing attention hook / racing permission prompt: events.jsonl shows permission.requested without any attention.requested event.
+  await setSessionEvents(["assistant.turn_start", "permission.requested"]);
+  assert.equal((await createTaskReq(url, { text: "Task during unhooked permission prompt" })).status, 201);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+
+  // 3. Stale pane (no live inuse.<pid>.lock, recycled non-copilot PID, or session.shutdown): never sends terminal input to a shell.
+  await rm(inuseLock, { force: true });
+  await setSessionEvents(["assistant.turn_end"]);
+  assert.equal((await createTaskReq(url, { text: "Task with stale lock" })).status, 201);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+
+  await writeFile(inuseLock, `${process.pid}\n`);
+  await writeFile(psMode, "shell");
+  assert.equal((await createTaskReq(url, { text: "Task with recycled non-copilot PID" })).status, 201);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+  await writeFile(psMode, "copilot");
+
+  await setSessionEvents(["assistant.turn_end", "session.shutdown"]);
+  assert.equal((await createTaskReq(url, { text: "Task after session shutdown" })).status, 201);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+  await setSessionEvents(["assistant.turn_end"]);
+
+  // 4. Invalid/missing factory file before wake check: do not wake.
+  const savedFactory = await readFile(target, "utf8");
+  await writeFile(
+    join(directory, "owner.repo-factory-waiter-exit.json"),
+    `${JSON.stringify({ at: new Date(Date.now() - 29_800).toISOString(), reason: "event" })}\n`,
+  );
+  assert.equal((await createTaskReq(url, { text: "Task before file becomes invalid" })).status, 201);
+  await writeFile(target, "{invalid json");
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(await readSent(), "");
+  await writeFile(target, savedFactory);
+  await rm(join(directory, "owner.repo-factory-waiter-exit.json"), { force: true });
+
+  // 4. Finished factory: do not wake.
+  const current = JSON.parse(await readFile(target, "utf8"));
+  await writeFile(target, JSON.stringify({ ...current, status: "finished" }));
+  assert.equal((await createTaskReq(url, { text: "Task on finished factory" })).status, 201);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), "");
+  await writeFile(target, JSON.stringify({ ...JSON.parse(await readFile(target, "utf8")), status: "active" }));
+
+  // 5. Write during waiter-exit grace window skips immediate wake, keeps wake pending, and wakes once grace expires.
+  await writeFile(
+    join(directory, "owner.repo-factory-waiter-exit.json"),
+    `${JSON.stringify({ at: new Date(Date.now() - 29_700).toISOString(), reason: "event" })}\n`,
+  );
+  assert.equal((await createTaskReq(url, { text: "Task during grace period" })).status, 201);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await readSent(), "", "Must not wake before grace period expires.");
+  for (let i = 0; i < 40 && (await readSent()) !== expected; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(await readSent(), expected, "Pending wake fires after grace period expires.");
+});
+
+test("POST /api/tasks returns immediately even when Rex stalls", async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "factory-dashboard-wake-stall-"));
+  const stateDir = await mkdtemp(join(tmpdir(), "factory-dashboard-sessions-stall-"));
+  t.after(() => Promise.all([rm(bin, { recursive: true, force: true }), rm(stateDir, { recursive: true, force: true })]));
+  const live = "block:01a1ec35-3f53-74d2-aff0-333e3af7524f";
+  await writeFile(join(bin, "rex"), `#!/bin/sh
+sleep 5
+`);
+  await chmod(join(bin, "rex"), 0o755);
+  await writeFile(join(bin, "ps"), `#!/bin/sh
+echo "copilot --resume s-coord"
+`);
+  await chmod(join(bin, "ps"), 0o755);
+  const coordDir = join(stateDir, "s-coord");
+  await mkdir(coordDir, { recursive: true });
+  await writeFile(join(coordDir, `inuse.${process.pid}.lock`), `${process.pid}\n`);
+  await writeFile(join(coordDir, "events.jsonl"), `${JSON.stringify({ type: "session.resume", timestamp: new Date().toISOString() })}\n`);
+
+  const { url, directory } = await server(t, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    FACTORY_SESSION_STATE: stateDir,
+  });
+  const lock = join(directory, "owner.repo-factory.lock");
+  await mkdir(lock, { recursive: true });
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ copilot_session: "s-coord", pane: live }));
+
+  const started = Date.now();
+  const response = await createTaskReq(url, { text: "Task while Rex hangs" });
+  const elapsed = Date.now() - started;
+  assert.equal(response.status, 201);
+  assert.ok(elapsed < 1500, `Expected fast response despite stalled Rex, took ${elapsed}ms`);
+});
+
+test("wake aborts before Enter if a permission prompt opens after the idle check", async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "factory-dashboard-wake-race-"));
+  const stateDir = await mkdtemp(join(tmpdir(), "factory-dashboard-sessions-race-"));
+  t.after(() => Promise.all([rm(bin, { recursive: true, force: true }), rm(stateDir, { recursive: true, force: true })]));
+  const sent = join(bin, "sent.txt");
+  const live = "block:01a1ec35-3f53-74d2-aff0-333e3af7524f";
+  const coordDir = join(stateDir, "s-coord");
+  await mkdir(coordDir, { recursive: true });
+  await writeFile(join(coordDir, `inuse.${process.pid}.lock`), `${process.pid}\n`);
+  const sessionEvents = join(coordDir, "events.jsonl");
+  await writeFile(sessionEvents, `${JSON.stringify({ type: "assistant.turn_end", timestamp: new Date().toISOString() })}\n`);
+  await writeFile(join(bin, "rex"), `#!/bin/sh
+[ "$1" = "--autostart=false" ] && shift
+case "$1" in
+  ls) echo session:factory ;;
+  block) [ "$4" = "session:factory" ] && echo ${live} ;;
+  send)
+    printf '%s\\n' "$*" >> "${sent}"
+    printf '{"type":"permission.requested","timestamp":"2026-12-04T00:00:00Z"}\\n' >> "${sessionEvents}" ;;
+  send-key) printf '%s\\n' "$*" >> "${sent}" ;;
+esac
+`);
+  await chmod(join(bin, "rex"), 0o755);
+  await writeFile(join(bin, "ps"), `#!/bin/sh
+echo "copilot --resume s-coord"
+`);
+  await chmod(join(bin, "ps"), 0o755);
+
+  const { url, directory } = await server(t, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    FACTORY_SESSION_STATE: stateDir,
+  });
+  const lock = join(directory, "owner.repo-factory.lock");
+  await mkdir(lock, { recursive: true });
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ copilot_session: "s-coord", pane: live }));
+
+  assert.equal((await createTaskReq(url, { text: "Task while prompt races open" })).status, 201);
+  const readSent = () => readFile(sent, "utf8").catch(() => "");
+  for (let i = 0; i < 40 && !(await readSent()); i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await readSent(), `send -s session:factory -b ${live} reconcile\n`, "Must abort before send-key enter when permission.requested opens.");
+});
+
 
 

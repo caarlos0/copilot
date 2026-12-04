@@ -14,16 +14,18 @@ import {
 } from "./factory-data.ts";
 import type { Factory, Worker } from "./factory-data.ts";
 import { archiveDirectory, attachmentsDirectory, readArchive } from "./archive.ts";
-import { resolveAttention, scanStamp, sendAnswer } from "./attention.ts";
+import { resolveAttention, scanStamp, sendAnswer, sessionWakeState, wakePane } from "./attention.ts";
 import type { AttentionItem } from "./attention.ts";
+import { resolveFactory, waiterExitRemainingMs, waiterPid } from "./broker.ts";
 import { ConflictError } from "./conflict.ts";
+import { lockOwner, lockPath } from "./gate.ts";
 import { update } from "./tasks.ts";
 import { decideProposal, scanProposals } from "./proposals.ts";
 import type { Proposal } from "./proposals.ts";
 import { registryFile, sessionStateDirectory } from "./sessions.ts";
 import { causeTaskId, causeTaskValues, dismissStop, isStopDismissed, isStopRecorded, scanStops } from "./stops.ts";
 import { factoryUsage } from "./usage.ts";
-import { candidates, stateDirectories } from "./state-dir.ts";
+import { candidates, readJSON, stateDirectories } from "./state-dir.ts";
 
 const factoryFile = /-factory\.json$/i;
 const maxBody = 16384;
@@ -499,14 +501,115 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
   const readJSONBody = async (request: IncomingMessage): Promise<any> =>
     JSON.parse(await readBody(request, "application/json"));
 
-  async function write(file: string | null, values: Json, operator = true, createOnly = false) {
+  const wakeCooldownMs = 15_000;
+  const wakeRetryBaseMs = 2_000;
+  const wakeRetryMaxMs = 15_000;
+  const lastWake = new Map<string, number>();
+  const waking = new Set<string>();
+  const wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const wakeRetryDelays = new Map<string, number>();
+
+  function clearWakeTimer(resolved: string) {
+    const timer = wakeTimers.get(resolved);
+    if (timer) {
+      clearTimeout(timer);
+      wakeTimers.delete(resolved);
+    }
+  }
+
+  function scheduleWakeRetry(resolved: string, delayMs?: number) {
+    let waitMs = delayMs;
+    if (waitMs === undefined) {
+      waitMs = wakeRetryDelays.get(resolved) ?? wakeRetryBaseMs;
+      wakeRetryDelays.set(resolved, Math.min(waitMs * 2, wakeRetryMaxMs));
+    }
+    clearWakeTimer(resolved);
+    const timer = setTimeout(() => {
+      wakeTimers.delete(resolved);
+      void attemptWake(resolved);
+    }, Math.max(50, waitMs));
+    timer.unref?.();
+    wakeTimers.set(resolved, timer);
+  }
+
+  async function attemptWake(resolved: string) {
+    if (waking.has(resolved)) return;
+    waking.add(resolved);
     try {
-      return await update(await localFile(file), values, { operator, source: "dashboard", createOnly });
+      const data = await readJSON(resolved).catch(() => null);
+      if (!data || data.status === "finished") {
+        wakeRetryDelays.delete(resolved);
+        clearWakeTimer(resolved);
+        return;
+      }
+      const owner = lockOwner(lockPath(resolved));
+      if (!owner.session || !owner.pane || !/^block:[\w-]+$/.test(owner.pane)) {
+        wakeRetryDelays.delete(resolved);
+        return;
+      }
+      if (await waiterPid(resolved) !== null) {
+        wakeRetryDelays.delete(resolved);
+        clearWakeTimer(resolved);
+        return;
+      }
+      const remainingGrace = await waiterExitRemainingMs(resolved);
+      if (remainingGrace >= 0) {
+        scheduleWakeRetry(resolved, remainingGrace + 50);
+        return;
+      }
+      const sessionState = await sessionWakeState(owner.session);
+      if (sessionState === "stale") {
+        wakeRetryDelays.delete(resolved);
+        return;
+      }
+      if (sessionState === "busy" || (await pendingAttention(resolved)).some((item) => item.session === owner.session)) {
+        scheduleWakeRetry(resolved);
+        return;
+      }
+      const sinceLast = Date.now() - (lastWake.get(resolved) ?? 0);
+      if (sinceLast < wakeCooldownMs) {
+        scheduleWakeRetry(resolved, wakeCooldownMs - sinceLast);
+        return;
+      }
+      const session = owner.session;
+      const stillIdle = async () =>
+        (await waiterPid(resolved)) === null &&
+        (await sessionWakeState(session)) === "idle" &&
+        !(await pendingAttention(resolved)).some((item) => item.session === session);
+      if (await wakePane(owner.pane, "reconcile", stillIdle)) {
+        lastWake.set(resolved, Date.now());
+        wakeRetryDelays.delete(resolved);
+      } else if ((await sessionWakeState(session)) === "busy") {
+        scheduleWakeRetry(resolved);
+      }
+    } catch {
+      // Best-effort wake: never fail a dashboard write.
+    } finally {
+      waking.delete(resolved);
+    }
+  }
+
+  function wakeCoordinator(target: string, status?: string) {
+    if (status === "finished") return;
+    void resolveFactory(target).catch(() => target).then((resolved) => {
+      wakeRetryDelays.delete(resolved);
+      clearWakeTimer(resolved);
+      return attemptWake(resolved);
+    }).catch(() => {});
+  }
+
+  async function write(file: string | null, values: Json, operator = true, createOnly = false) {
+    const target = await localFile(file);
+    let updated: Factory;
+    try {
+      updated = await update(target, values, { operator, source: "dashboard", createOnly });
     } catch (error) {
       if (error instanceof ConflictError) throw new HttpError(409, error.message);
       if (errorCode(error)) throw error;
       throw new HttpError(400, errorMessage(error));
     }
+    wakeCoordinator(target, updated.status);
+    return updated;
   }
 
   async function uploadAttachment(request: IncomingMessage, file: string | null) {
@@ -682,6 +785,9 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     deciding = run.catch(() => {});
     const result = await run;
     if (!result) throw new HttpError(404, "The proposal does not exist.");
+    if (result.recorded) {
+      wakeCoordinator(target);
+    }
     return result;
   }
 
@@ -954,6 +1060,10 @@ p{margin:0;color:#f87171}
     }
     console.log("The page uses plain HTTP. The token travels in clear text on this network. Use only a trusted network.");
   }
+  server.on("close", () => {
+    for (const timer of wakeTimers.values()) clearTimeout(timer);
+    wakeTimers.clear();
+  });
   process.on("SIGINT", () => server.close(() => { process.exitCode = 130; }));
   process.on("SIGTERM", () => server.close());
 }

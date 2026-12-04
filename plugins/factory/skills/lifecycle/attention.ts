@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { type FileHandle, open, readFile, stat } from "node:fs/promises";
+import { type FileHandle, open, readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { emit, eventsFile, resolveFactory } from "./broker.ts";
@@ -60,7 +60,7 @@ export const sameId = (a: string, b: string) => bare(a).endsWith(bare(b)) || bar
 // Session logs reach 500 MB, so read the last bytes only. A busy session writes more than one
 // tail after a prompt (tool output, streaming), so the tail grows until it reaches an event
 // from before `since`, the start of the log, or the cap. The first line of a tail is cut.
-async function tailEvents(file: string, since: number) {
+async function tailEvents(file: string, since: number, maxBytes = maxTailBytes) {
   let handle: FileHandle;
   try {
     handle = await open(file, "r");
@@ -85,7 +85,7 @@ async function tailEvents(file: string, since: number) {
         }
       }
       const oldest = events.map(({ timestamp }) => Date.parse(timestamp)).find(Number.isFinite);
-      if (start === 0 || bytes >= maxTailBytes || (oldest !== undefined && oldest < since - lookBackMs)) return events;
+      if (start === 0 || bytes >= maxBytes || (oldest !== undefined && oldest < since - lookBackMs)) return events;
     }
   } finally {
     await handle.close();
@@ -95,7 +95,7 @@ async function tailEvents(file: string, since: number) {
 // The last event of a session log, from its last 256 KiB, or null when there is none.
 export async function lastEvent(session: string) {
   if (!/^[\w-]+$/.test(session)) return null;
-  const events = await tailEvents(join(sessionStateDirectory(), session, "events.jsonl"), Date.now());
+  const events = await tailEvents(join(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
@@ -258,6 +258,8 @@ const fail = (status: number, message: string) => Object.assign(new Error(messag
 // item has one option, its first row, so Enter alone picks it.
 const answerKeys = (index: number) => [...Array(index).fill("down"), "enter"];
 
+const plainBlock = /^block:[\w-]+$/;
+
 // Types the user's click into the item's pane. The caller has checked that the item is pending.
 // Rex gets an argument array and no shell; the pane must be a plain block ID that Rex still lists.
 // Only ask-user and sandbox-bypass items have options. Other permission prompts get nothing.
@@ -269,7 +271,7 @@ export async function sendAnswer(item: { kind?: string; options?: string[]; pane
     throw fail(400, `Option must be a whole number from 0 to ${item.options.length - 1}.`);
   }
   const { pane } = item;
-  if (typeof pane !== "string" || !/^block:[\w-]+$/.test(pane)) {
+  if (typeof pane !== "string" || !plainBlock.test(pane)) {
     throw fail(409, "This prompt has no pane to answer in.");
   }
   const live = await liveBlocks();
@@ -282,5 +284,149 @@ export async function sendAnswer(item: { kind?: string; options?: string[]; pane
     const { stderr, message } = error as { stderr?: unknown; message: string };
     const reason = String(stderr ?? message).trim().split("\n")[0];
     throw fail(502, `Rex could not send the answer: ${reason}`);
+  }
+}
+
+const pidAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) === "EPERM";
+  }
+};
+
+async function isCopilotPid(pid: number): Promise<boolean> {
+  if (!pidAlive(pid)) return false;
+  try {
+    const { stdout } = await run("ps", ["-o", "command=", "-p", String(pid)], { timeout: 5_000 });
+    return /(?:^|\/|\s)copilot(?:\s|$)/i.test(stdout.trim());
+  } catch {
+    return false;
+  }
+}
+
+const wakeStateCache = new Map<string, { stamp: string; state: "idle" | "busy" | "stale" }>();
+
+// Classifies a Copilot session from its own state directory:
+// - "stale": no live Copilot inuse.<pid>.lock or session ended with session.shutdown
+// - "idle": live process, session log ended idle with no open prompt, tool, or hook
+// - "busy": live process mid-turn, awaiting permission/ask_user, running a hook, or unknown state
+export async function sessionWakeState(session: string): Promise<"idle" | "busy" | "stale"> {
+  if (!/^[\w-]+$/.test(session)) return "stale";
+  const dir = join(sessionStateDirectory(), session);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return "stale";
+    return "busy";
+  }
+  const pids = entries.flatMap((name) => {
+    const match = name.match(/^inuse\.(\d+)\.lock$/);
+    return match ? [Number(match[1])] : [];
+  });
+  let live = false;
+  for (const pid of pids) {
+    if (await isCopilotPid(pid)) {
+      live = true;
+      break;
+    }
+  }
+  if (!live) return "stale";
+
+  const logPath = join(dir, "events.jsonl");
+  let stamp: string;
+  try {
+    const { size, mtimeMs } = await stat(logPath);
+    stamp = `${size}:${mtimeMs}`;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return "stale";
+    return "busy";
+  }
+  const cached = wakeStateCache.get(logPath);
+  if (cached?.stamp === stamp) return cached.state;
+
+  const events = await tailEvents(logPath, Date.now(), tailBytes);
+  if (!events.length) return "stale";
+
+  let state: "unknown" | "idle" | "busy" | "stale" = "unknown";
+  let openPermissions = 0;
+  const openTools = new Set<string>();
+  let openHooks = 0;
+  for (const event of events) {
+    switch (event.type) {
+      case "permission.requested":
+        openPermissions++;
+        state = "busy";
+        break;
+      case "permission.completed":
+        openPermissions = Math.max(0, openPermissions - 1);
+        break;
+      case "tool.execution_start":
+        if (event.data?.toolCallId) openTools.add(event.data.toolCallId);
+        state = "busy";
+        break;
+      case "tool.execution_complete":
+        if (event.data?.toolCallId) openTools.delete(event.data.toolCallId);
+        break;
+      case "hook.start":
+        openHooks++;
+        break;
+      case "hook.end":
+        openHooks = Math.max(0, openHooks - 1);
+        break;
+      case "user.message":
+      case "assistant.turn_start":
+      case "assistant.message":
+      case "system.notification":
+        state = "busy";
+        break;
+      case "session.resume":
+      case "session.start":
+        openPermissions = 0;
+        openTools.clear();
+        openHooks = 0;
+        state = "idle";
+        break;
+      case "assistant.turn_end":
+      case "session.idle":
+        state = "idle";
+        break;
+      case "session.shutdown":
+        state = "stale";
+        break;
+    }
+  }
+  const result: "idle" | "busy" | "stale" = state === "stale"
+    ? "stale"
+    : state === "idle" && openPermissions === 0 && openTools.size === 0 && openHooks === 0
+      ? "idle"
+      : "busy";
+  if (wakeStateCache.size >= 64) wakeStateCache.clear();
+  wakeStateCache.set(logPath, { stamp, state: result });
+  return result;
+}
+
+// Sends a message and Enter to a live Rex pane. Best-effort: returns false when
+// Rex is unavailable, the pane is gone, `confirm` rejects before sending text or
+// Enter, or sending fails.
+export async function wakePane(
+  pane: unknown,
+  message: string,
+  confirm?: () => Promise<boolean>,
+): Promise<boolean> {
+  if (typeof pane !== "string" || !plainBlock.test(pane)) return false;
+  const live = await liveBlocks();
+  const block = live?.find(({ id }) => sameId(id, pane));
+  if (!block) return false;
+  try {
+    if (confirm && !(await confirm())) return false;
+    await run("rex", ["--autostart=false", "send", "-s", block.session, "-b", block.id, message], { timeout: 10_000 });
+    if (confirm && !(await confirm())) return false;
+    await run("rex", ["--autostart=false", "send-key", "-s", block.session, "-b", block.id, "enter"], { timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
   }
 }

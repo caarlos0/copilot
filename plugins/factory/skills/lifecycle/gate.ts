@@ -28,14 +28,26 @@ const read = (path: string) => {
   }
 };
 
-// The Copilot session the lock records, or null. `owner.json` is the format the
-// lifecycle skill writes; `owner` is the older "session ID pane ID" text.
-export function lockSession(lock: string): string | null {
+// The Copilot session and Rex pane the lock records, or nulls. `owner.json` is
+// the format the lifecycle skill writes; `owner` is the older "session ID pane ID" text.
+export function lockOwner(lock: string): { session: string | null; pane: string | null } {
   try {
-    const session = JSON.parse(read(join(lock, "owner.json")) ?? "null")?.copilot_session;
-    if (typeof session === "string" && session) return session;
+    const data = JSON.parse(read(join(lock, "owner.json")) ?? "null");
+    if (data && typeof data === "object") {
+      const session = typeof data.copilot_session === "string" && data.copilot_session ? data.copilot_session : null;
+      const pane = typeof data.pane === "string" && data.pane ? data.pane : null;
+      if (session || pane) return { session, pane };
+    }
   } catch {}
-  return read(join(lock, "owner"))?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null;
+  const legacy = read(join(lock, "owner"));
+  return {
+    session: legacy?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null,
+    pane: legacy?.match(/\bpane\s+(block:[\w-]+)/)?.[1] ?? null,
+  };
+}
+
+export function lockSession(lock: string): string | null {
+  return lockOwner(lock).session;
 }
 
 export const hookSession = (input: HookInput) => input?.sessionId ?? input?.session_id ?? null;

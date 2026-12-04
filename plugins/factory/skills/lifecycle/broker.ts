@@ -122,23 +122,28 @@ export async function waiterPid(factory: string): Promise<number | null> {
   return Number.isInteger(pid) && pid > 0 && isWaiter(pid) ? pid : null;
 }
 
-export async function recentWaiterExit(factory: string, now = Date.now(), graceMs = waiterExitGraceMs): Promise<boolean> {
+export async function waiterExitRemainingMs(factory: string, now = Date.now(), graceMs = waiterExitGraceMs): Promise<number> {
   let raw: string;
   try {
     raw = await readFile(waiterExitFile(factory), "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return -1;
     throw error;
   }
   try {
     const data = JSON.parse(raw);
     const at = typeof data?.at === "string" ? Date.parse(data.at) : Number.NaN;
-    if (!Number.isFinite(at)) return false;
+    if (!Number.isFinite(at)) return -1;
     const age = now - at;
-    return age >= 0 && age <= graceMs;
+    const remaining = graceMs - age;
+    return age >= 0 && remaining >= 0 ? remaining : -1;
   } catch {
-    return false;
+    return -1;
   }
+}
+
+export async function recentWaiterExit(factory: string, now = Date.now(), graceMs = waiterExitGraceMs): Promise<boolean> {
+  return (await waiterExitRemainingMs(factory, now, graceMs)) >= 0;
 }
 
 async function writeWaiterExit(factory: string, result: WaitResult) {

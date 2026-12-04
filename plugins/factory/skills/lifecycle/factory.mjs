@@ -1633,6 +1633,7 @@ __export(exports_broker, {
   waitForEvents: () => waitForEvents,
   waiterExitFile: () => waiterExitFile,
   waiterExitGraceMs: () => waiterExitGraceMs,
+  waiterExitRemainingMs: () => waiterExitRemainingMs,
   waiterPid: () => waiterPid
 });
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -1672,25 +1673,29 @@ async function waiterPid(factory) {
   const pid = Number.parseInt(text, 10);
   return Number.isInteger(pid) && pid > 0 && isWaiter(pid) ? pid : null;
 }
-async function recentWaiterExit(factory, now = Date.now(), graceMs = waiterExitGraceMs) {
+async function waiterExitRemainingMs(factory, now = Date.now(), graceMs = waiterExitGraceMs) {
   let raw;
   try {
     raw = await readFile4(waiterExitFile(factory), "utf8");
   } catch (error) {
     if (error.code === "ENOENT")
-      return false;
+      return -1;
     throw error;
   }
   try {
     const data = JSON.parse(raw);
     const at = typeof data?.at === "string" ? Date.parse(data.at) : Number.NaN;
     if (!Number.isFinite(at))
-      return false;
+      return -1;
     const age = now - at;
-    return age >= 0 && age <= graceMs;
+    const remaining = graceMs - age;
+    return age >= 0 && remaining >= 0 ? remaining : -1;
   } catch {
-    return false;
+    return -1;
   }
+}
+async function recentWaiterExit(factory, now = Date.now(), graceMs = waiterExitGraceMs) {
+  return await waiterExitRemainingMs(factory, now, graceMs) >= 0;
 }
 async function writeWaiterExit(factory, result) {
   const reason = result.timeout ? "timeout" : result.events[0]?.type ?? "event";
@@ -3538,10 +3543,10 @@ var init_tasks = __esm(() => {
 
 // plugins/factory/skills/lifecycle/attention.ts
 import { execFile } from "node:child_process";
-import { open as open3, readFile as readFile7, stat as stat5 } from "node:fs/promises";
+import { open as open3, readFile as readFile7, readdir as readdir3, stat as stat5 } from "node:fs/promises";
 import { join as join5 } from "node:path";
 import { promisify } from "node:util";
-async function tailEvents(file, since) {
+async function tailEvents(file, since, maxBytes = maxTailBytes) {
   let handle;
   try {
     handle = await open3(file, "r");
@@ -3567,7 +3572,7 @@ async function tailEvents(file, since) {
         } catch {}
       }
       const oldest = events.map(({ timestamp }) => Date.parse(timestamp)).find(Number.isFinite);
-      if (start === 0 || bytes >= maxTailBytes || oldest !== undefined && oldest < since - lookBackMs)
+      if (start === 0 || bytes >= maxBytes || oldest !== undefined && oldest < since - lookBackMs)
         return events;
     }
   } finally {
@@ -3577,7 +3582,7 @@ async function tailEvents(file, since) {
 async function lastEvent(session) {
   if (!/^[\w-]+$/.test(session))
     return null;
-  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), Date.now());
+  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
@@ -3721,7 +3726,7 @@ async function sendAnswer(item, index) {
     throw fail(400, `Option must be a whole number from 0 to ${item.options.length - 1}.`);
   }
   const { pane } = item;
-  if (typeof pane !== "string" || !/^block:[\w-]+$/.test(pane)) {
+  if (typeof pane !== "string" || !plainBlock.test(pane)) {
     throw fail(409, "This prompt has no pane to answer in.");
   }
   const live = await liveBlocks();
@@ -3739,11 +3744,144 @@ async function sendAnswer(item, index) {
     throw fail(502, `Rex could not send the answer: ${reason}`);
   }
 }
+async function isCopilotPid(pid) {
+  if (!pidAlive(pid))
+    return false;
+  try {
+    const { stdout } = await run("ps", ["-o", "command=", "-p", String(pid)], { timeout: 5000 });
+    return /(?:^|\/|\s)copilot(?:\s|$)/i.test(stdout.trim());
+  } catch {
+    return false;
+  }
+}
+async function sessionWakeState(session) {
+  if (!/^[\w-]+$/.test(session))
+    return "stale";
+  const dir = join5(sessionStateDirectory(), session);
+  let entries;
+  try {
+    entries = await readdir3(dir);
+  } catch (error) {
+    if (errorCode2(error) === "ENOENT")
+      return "stale";
+    return "busy";
+  }
+  const pids = entries.flatMap((name) => {
+    const match = name.match(/^inuse\.(\d+)\.lock$/);
+    return match ? [Number(match[1])] : [];
+  });
+  let live = false;
+  for (const pid of pids) {
+    if (await isCopilotPid(pid)) {
+      live = true;
+      break;
+    }
+  }
+  if (!live)
+    return "stale";
+  const logPath = join5(dir, "events.jsonl");
+  let stamp;
+  try {
+    const { size, mtimeMs } = await stat5(logPath);
+    stamp = `${size}:${mtimeMs}`;
+  } catch (error) {
+    if (errorCode2(error) === "ENOENT")
+      return "stale";
+    return "busy";
+  }
+  const cached = wakeStateCache.get(logPath);
+  if (cached?.stamp === stamp)
+    return cached.state;
+  const events = await tailEvents(logPath, Date.now(), tailBytes);
+  if (!events.length)
+    return "stale";
+  let state = "unknown";
+  let openPermissions = 0;
+  const openTools = new Set;
+  let openHooks = 0;
+  for (const event of events) {
+    switch (event.type) {
+      case "permission.requested":
+        openPermissions++;
+        state = "busy";
+        break;
+      case "permission.completed":
+        openPermissions = Math.max(0, openPermissions - 1);
+        break;
+      case "tool.execution_start":
+        if (event.data?.toolCallId)
+          openTools.add(event.data.toolCallId);
+        state = "busy";
+        break;
+      case "tool.execution_complete":
+        if (event.data?.toolCallId)
+          openTools.delete(event.data.toolCallId);
+        break;
+      case "hook.start":
+        openHooks++;
+        break;
+      case "hook.end":
+        openHooks = Math.max(0, openHooks - 1);
+        break;
+      case "user.message":
+      case "assistant.turn_start":
+      case "assistant.message":
+      case "system.notification":
+        state = "busy";
+        break;
+      case "session.resume":
+      case "session.start":
+        openPermissions = 0;
+        openTools.clear();
+        openHooks = 0;
+        state = "idle";
+        break;
+      case "assistant.turn_end":
+      case "session.idle":
+        state = "idle";
+        break;
+      case "session.shutdown":
+        state = "stale";
+        break;
+    }
+  }
+  const result = state === "stale" ? "stale" : state === "idle" && openPermissions === 0 && openTools.size === 0 && openHooks === 0 ? "idle" : "busy";
+  if (wakeStateCache.size >= 64)
+    wakeStateCache.clear();
+  wakeStateCache.set(logPath, { stamp, state: result });
+  return result;
+}
+async function wakePane(pane, message, confirm) {
+  if (typeof pane !== "string" || !plainBlock.test(pane))
+    return false;
+  const live = await liveBlocks();
+  const block = live?.find(({ id }) => sameId(id, pane));
+  if (!block)
+    return false;
+  try {
+    if (confirm && !await confirm())
+      return false;
+    await run("rex", ["--autostart=false", "send", "-s", block.session, "-b", block.id, message], { timeout: 1e4 });
+    if (confirm && !await confirm())
+      return false;
+    await run("rex", ["--autostart=false", "send-key", "-s", block.session, "-b", block.id, "enter"], { timeout: 1e4 });
+    return true;
+  } catch {
+    return false;
+  }
+}
 var errorCode2 = (error) => error.code, run, tailBytes, maxTailBytes, lookBackMs = 60000, expireMs, bypassOptions, bare = (id) => id.replace(/^\w+:/, ""), sameId = (a, b) => bare(a).endsWith(bare(b)) || bare(b).endsWith(bare(a)), rexLines = async (prefix, args) => {
   const { stdout } = await run("rex", ["--autostart=false", ...args], { timeout: 1e4 });
   return stdout.split(`
 `).map((line) => line.trim()).filter((line) => line.startsWith(prefix));
-}, fail = (status, message) => Object.assign(new Error(message), { status }), answerKeys = (index) => [...Array(index).fill("down"), "enter"];
+}, fail = (status, message) => Object.assign(new Error(message), { status }), answerKeys = (index) => [...Array(index).fill("down"), "enter"], plainBlock, pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode2(error) === "EPERM";
+  }
+}, wakeStateCache;
 var init_attention = __esm(() => {
   init_broker();
   init_sessions();
@@ -3753,6 +3891,8 @@ var init_attention = __esm(() => {
   maxTailBytes = 64 * 1024 * 1024;
   expireMs = 24 * 3600000;
   bypassOptions = ["Yes, run it outside the sandbox this once"];
+  plainBlock = /^block:[\w-]+$/;
+  wakeStateCache = new Map;
 });
 
 // plugins/factory/skills/lifecycle/gate.ts
@@ -3766,13 +3906,24 @@ function factoryFile(cwd, env = process.env) {
   const match = remote.status === 0 && remote.stdout.trim().match(/[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/);
   return match ? stateFile(`${match[1]}.${match[2]}-factory.json`) : null;
 }
-function lockSession(lock) {
+function lockOwner2(lock) {
   try {
-    const session = JSON.parse(read(join6(lock, "owner.json")) ?? "null")?.copilot_session;
-    if (typeof session === "string" && session)
-      return session;
+    const data = JSON.parse(read(join6(lock, "owner.json")) ?? "null");
+    if (data && typeof data === "object") {
+      const session = typeof data.copilot_session === "string" && data.copilot_session ? data.copilot_session : null;
+      const pane = typeof data.pane === "string" && data.pane ? data.pane : null;
+      if (session || pane)
+        return { session, pane };
+    }
   } catch {}
-  return read(join6(lock, "owner"))?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null;
+  const legacy = read(join6(lock, "owner"));
+  return {
+    session: legacy?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null,
+    pane: legacy?.match(/\bpane\s+(block:[\w-]+)/)?.[1] ?? null
+  };
+}
+function lockSession(lock) {
+  return lockOwner2(lock).session;
 }
 function ownsLock(file, sessionId) {
   return Boolean(file && sessionId && lockSession(lockPath(file)) === sessionId);
@@ -4650,7 +4801,7 @@ __export(exports_serve, {
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { lstat, mkdir as mkdir2, readFile as readFile10, readdir as readdir3, realpath as realpath4, rename, stat as stat8, unlink } from "node:fs/promises";
+import { lstat, mkdir as mkdir2, readFile as readFile10, readdir as readdir4, realpath as realpath4, rename, stat as stat8, unlink } from "node:fs/promises";
 import { homedir as homedir4, networkInterfaces } from "node:os";
 import { dirname as dirname6, extname as extname5, join as join10, resolve as resolve6 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -4897,7 +5048,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     if (cached?.mtimeMs === mtimeMs)
       return cached.names;
     const names = [];
-    for (const entry of await readdir3(directory, { withFileTypes: true })) {
+    for (const entry of await readdir4(directory, { withFileTypes: true })) {
       if (!entry.isFile() && !entry.isSymbolicLink() || !factoryFile2.test(entry.name) || entry.name.startsWith("."))
         continue;
       names.push(entry.name);
@@ -5024,9 +5175,100 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return (await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8");
   }
   const readJSONBody = async (request) => JSON.parse(await readBody(request, "application/json"));
-  async function write(file, values, operator = true, createOnly = false) {
+  const wakeCooldownMs = 15000;
+  const wakeRetryBaseMs = 2000;
+  const wakeRetryMaxMs = 15000;
+  const lastWake = new Map;
+  const waking = new Set;
+  const wakeTimers = new Map;
+  const wakeRetryDelays = new Map;
+  function clearWakeTimer(resolved) {
+    const timer = wakeTimers.get(resolved);
+    if (timer) {
+      clearTimeout(timer);
+      wakeTimers.delete(resolved);
+    }
+  }
+  function scheduleWakeRetry(resolved, delayMs) {
+    let waitMs = delayMs;
+    if (waitMs === undefined) {
+      waitMs = wakeRetryDelays.get(resolved) ?? wakeRetryBaseMs;
+      wakeRetryDelays.set(resolved, Math.min(waitMs * 2, wakeRetryMaxMs));
+    }
+    clearWakeTimer(resolved);
+    const timer = setTimeout(() => {
+      wakeTimers.delete(resolved);
+      attemptWake(resolved);
+    }, Math.max(50, waitMs));
+    timer.unref?.();
+    wakeTimers.set(resolved, timer);
+  }
+  async function attemptWake(resolved) {
+    if (waking.has(resolved))
+      return;
+    waking.add(resolved);
     try {
-      return await update(await localFile(file), values, { operator, source: "dashboard", createOnly });
+      const data = await readJSON(resolved).catch(() => null);
+      if (!data || data.status === "finished") {
+        wakeRetryDelays.delete(resolved);
+        clearWakeTimer(resolved);
+        return;
+      }
+      const owner = lockOwner2(lockPath(resolved));
+      if (!owner.session || !owner.pane || !/^block:[\w-]+$/.test(owner.pane)) {
+        wakeRetryDelays.delete(resolved);
+        return;
+      }
+      if (await waiterPid(resolved) !== null) {
+        wakeRetryDelays.delete(resolved);
+        clearWakeTimer(resolved);
+        return;
+      }
+      const remainingGrace = await waiterExitRemainingMs(resolved);
+      if (remainingGrace >= 0) {
+        scheduleWakeRetry(resolved, remainingGrace + 50);
+        return;
+      }
+      const sessionState = await sessionWakeState(owner.session);
+      if (sessionState === "stale") {
+        wakeRetryDelays.delete(resolved);
+        return;
+      }
+      if (sessionState === "busy" || (await pendingAttention(resolved)).some((item) => item.session === owner.session)) {
+        scheduleWakeRetry(resolved);
+        return;
+      }
+      const sinceLast = Date.now() - (lastWake.get(resolved) ?? 0);
+      if (sinceLast < wakeCooldownMs) {
+        scheduleWakeRetry(resolved, wakeCooldownMs - sinceLast);
+        return;
+      }
+      const session = owner.session;
+      const stillIdle = async () => await waiterPid(resolved) === null && await sessionWakeState(session) === "idle" && !(await pendingAttention(resolved)).some((item) => item.session === session);
+      if (await wakePane(owner.pane, "reconcile", stillIdle)) {
+        lastWake.set(resolved, Date.now());
+        wakeRetryDelays.delete(resolved);
+      } else if (await sessionWakeState(session) === "busy") {
+        scheduleWakeRetry(resolved);
+      }
+    } catch {} finally {
+      waking.delete(resolved);
+    }
+  }
+  function wakeCoordinator(target, status) {
+    if (status === "finished")
+      return;
+    resolveFactory(target).catch(() => target).then((resolved) => {
+      wakeRetryDelays.delete(resolved);
+      clearWakeTimer(resolved);
+      return attemptWake(resolved);
+    }).catch(() => {});
+  }
+  async function write(file, values, operator = true, createOnly = false) {
+    const target = await localFile(file);
+    let updated;
+    try {
+      updated = await update(target, values, { operator, source: "dashboard", createOnly });
     } catch (error) {
       if (error instanceof ConflictError)
         throw new HttpError(409, error.message);
@@ -5034,6 +5276,8 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
         throw error;
       throw new HttpError(400, errorMessage2(error));
     }
+    wakeCoordinator(target, updated.status);
+    return updated;
   }
   async function uploadAttachment(request, file) {
     checkSameOrigin(request);
@@ -5204,6 +5448,9 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     const result = await run;
     if (!result)
       throw new HttpError(404, "The proposal does not exist.");
+    if (result.recorded) {
+      wakeCoordinator(target);
+    }
     return result;
   }
   let stopping = Promise.resolve();
@@ -5458,6 +5705,11 @@ p{margin:0;color:#f87171}
     }
     console.log("The page uses plain HTTP. The token travels in clear text on this network. Use only a trusted network.");
   }
+  server.on("close", () => {
+    for (const timer of wakeTimers.values())
+      clearTimeout(timer);
+    wakeTimers.clear();
+  });
   process.on("SIGINT", () => server.close(() => {
     process.exitCode = 130;
   }));
@@ -5474,7 +5726,9 @@ var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
   init_attention();
+  init_broker();
   init_conflict();
+  init_gate();
   init_tasks();
   init_proposals();
   init_sessions();
