@@ -1,6 +1,6 @@
 ---
 name: context-audit
-description: Audit unstructured agent-facing text in a repository, replace enforceable rules with code, types, lints, or tests, and run a blinded 3-condition ablation eval to keep only prose that earns its context window.
+description: Audit agent-facing prose, move enforceable rules into code or tests, and ablation-test the rest.
 disable-model-invocation: true
 ---
 

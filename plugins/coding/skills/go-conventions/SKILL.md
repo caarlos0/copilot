@@ -1,6 +1,6 @@
 ---
 name: go-conventions
-description: Carlos Becker's Go implementation and review conventions. Use when writing or reviewing Go in caarlos0, GoReleaser, nFPM, env, svu, fang, and related projects.
+description: Carlos Becker's Go conventions for caarlos0, GoReleaser, and related projects.
 ---
 
 # Go Conventions

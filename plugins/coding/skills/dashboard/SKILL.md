@@ -1,6 +1,6 @@
 ---
 name: dashboard
-description: Design and review dashboards that are informative, honest, accessible, and visually polished, independent of any tool. Use when planning, building, critiquing, or simplifying a dashboard, KPI page, monitoring board, wallboard, or report with charts.
+description: Design and review dashboards, KPI pages, monitoring boards, and chart reports.
 user_invocable: true
 ---
 

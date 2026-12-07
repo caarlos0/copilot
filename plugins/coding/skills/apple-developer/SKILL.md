@@ -1,9 +1,6 @@
 ---
 name: apple-developer
-description: Build, debug, and review native macOS, iPadOS, and iOS apps.
-  Use for Swift, SwiftUI, UIKit, AppKit, Xcode, performance, platform UX,
-  accessibility, persistence, Apple APIs, privacy, signing, StoreKit,
-  TestFlight, and App Store submission work.
+description: Build, debug, and review Swift apps for macOS, iOS, and iPadOS, from SwiftUI to App Store submission.
 ---
 
 # Apple Developer

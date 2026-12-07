@@ -1,6 +1,6 @@
 ---
 name: maintainer-briefing
-description: Generate a prioritized maintainer briefing from current GitHub repository state, including issue/PR dependencies, CI, review blockers, regressions, and drift.
+description: Write a prioritized briefing of a repo's issues, PRs, CI, and blockers.
 user_invocable: true
 ---
 

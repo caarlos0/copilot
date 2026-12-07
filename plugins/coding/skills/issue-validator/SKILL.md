@@ -1,6 +1,6 @@
 ---
 name: issue-validator
-description: Verify a GitHub issue against current code and related pull requests. Use for issue triage, stale reports, duplicates, regressions, or "is this still true?" investigations.
+description: Check if a GitHub issue is still valid against current code and PRs.
 ---
 
 # Issue Validator

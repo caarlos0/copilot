@@ -1,6 +1,6 @@
 ---
 name: rust-performance
-description: Profile and optimize Rust CPU, memory, I/O, async, and build performance with representative benchmarks.
+description: Profile and optimize Rust performance with benchmarks.
 ---
 
 # Rust Performance

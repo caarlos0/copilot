@@ -1,6 +1,6 @@
 ---
 name: runtime-process-debugging
-description: Debug cross-platform process, shell, sandbox, pipe, handle, startup, and shutdown behavior. Use for hangs, output loss, focus changes, lifecycle races, or platform-specific runtime failures.
+description: Debug process, shell, sandbox, and pipe issues such as hangs, lost output, and lifecycle races.
 ---
 
 # Runtime Process Debugging

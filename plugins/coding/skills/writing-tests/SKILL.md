@@ -1,6 +1,6 @@
 ---
 name: writing-tests
-description: Write deterministic tests that fail for real product defects. Use when adding tests, fixing flakes, or reviewing test coverage and reliability.
+description: Write deterministic tests and fix flaky ones.
 user_invocable: true
 ---
 

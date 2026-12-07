@@ -1,6 +1,6 @@
 ---
 name: go-performance
-description: Profile and optimize Go CPU, allocations, GC, concurrency, and I/O with benchmarks and pprof.
+description: Profile and optimize Go with benchmarks and pprof.
 ---
 
 # Go Performance
