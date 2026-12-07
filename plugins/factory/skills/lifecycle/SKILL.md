@@ -1,6 +1,6 @@
 ---
 name: lifecycle
-description: Lever-backed task lifecycle for the factory:general agent. Preload it through the skills frontmatter. Do not invoke it independently.
+description: Task lifecycle for the factory:general agent. Preload only.
 disable-model-invocation: true
 user-invocable: false
 ---
