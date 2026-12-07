@@ -42,7 +42,7 @@
     {
       "name": "database",
       "source": "./plugins/database",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   ]
 }
