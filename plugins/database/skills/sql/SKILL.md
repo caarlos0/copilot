@@ -1,6 +1,6 @@
 ---
 name: sql
-description: Diagnose and fix SQL performance in SQLite and PostgreSQL. Use for slow queries, query plans, index design, pagination, N+1 queries, bulk writes, locking, and schema migrations on large tables.
+description: Fix slow SQLite and PostgreSQL queries, indexes, locking, and migrations.
 ---
 
 # SQL
