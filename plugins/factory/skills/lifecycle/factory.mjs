@@ -8484,30 +8484,85 @@ var init_release = __esm(() => {
 // plugins/factory/skills/lifecycle/session-metrics.ts
 var exports_session_metrics = {};
 __export(exports_session_metrics, {
+  applyUsageEvent: () => applyUsageEvent,
+  cloneUsageAccumulator: () => cloneUsageAccumulator,
+  createUsageAccumulator: () => createUsageAccumulator,
   main: () => main10,
   measureFile: () => measureFile,
-  report: () => report
+  parseEventLine: () => parseEventLine,
+  report: () => report,
+  usageWallMinutes: () => usageWallMinutes
 });
 import { createReadStream } from "node:fs";
 import { homedir as homedir4 } from "node:os";
 import { join as join13, resolve as resolve9 } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs as parseArgs10 } from "node:util";
+function parseEventLine(line) {
+  if (!line)
+    return "empty";
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return "invalid";
+  }
+  if (!parsed || typeof parsed !== "object")
+    return "undated";
+  const event = parsed;
+  const at = Date.parse(event.timestamp);
+  if (Number.isNaN(at))
+    return "undated";
+  return { event, at };
+}
+function createUsageAccumulator() {
+  return {
+    events: 0,
+    first: null,
+    last: null,
+    usage: { cost: 0, nano_aiu: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, model_seconds: 0 },
+    models: new Set
+  };
+}
+function cloneUsageAccumulator(acc) {
+  return {
+    events: acc.events,
+    first: acc.first,
+    last: acc.last,
+    usage: { ...acc.usage },
+    models: new Set(acc.models)
+  };
+}
+function applyUsageEvent(acc, event, at) {
+  acc.events += 1;
+  acc.first ??= at;
+  acc.last = at;
+  const item = event.type === "session.usage_record" ? event.data?.usage : undefined;
+  if (!item)
+    return;
+  acc.usage.cost += item.cost ?? 0;
+  acc.usage.nano_aiu += item.copilotUsage?.totalNanoAiu ?? 0;
+  acc.usage.input_tokens += item.inputTokens ?? 0;
+  acc.usage.output_tokens += item.outputTokens ?? 0;
+  acc.usage.cache_read_tokens += item.cacheReadTokens ?? 0;
+  acc.usage.model_seconds += (item.duration ?? 0) / 1000;
+  if (item.model)
+    acc.models.add(item.model);
+}
+function usageWallMinutes(acc) {
+  return acc.first === null ? 0 : minutes(acc.last - acc.first);
+}
 async function measure(lines, from = null) {
   const tools = {};
   const calls = new Map;
   const commands = { sleep: 0, gh_wait: 0, watch: 0, status_reads: 0 };
-  const usage = { cost: 0, nano_aiu: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, model_seconds: 0 };
-  const models = new Set;
+  const summary = createUsageAccumulator();
   const idle = { ms: 0, over_10_minutes: 0, longest: 0 };
   let userMessages = 0;
   let turns = 0;
   let waitingSince = null;
   let began = null;
-  let first = null;
-  let last = null;
   let skipped = 0;
-  let events = 0;
   const endIdle = (at) => {
     if (waitingSince === null)
       return;
@@ -8519,24 +8574,18 @@ async function measure(lines, from = null) {
     waitingSince = null;
   };
   for await (const line of lines) {
-    if (!line)
+    const parsed = parseEventLine(line);
+    if (parsed === "empty" || parsed === "undated")
       continue;
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch {
+    if (parsed === "invalid") {
       skipped += 1;
       continue;
     }
-    const at = Date.parse(event.timestamp);
-    if (Number.isNaN(at))
-      continue;
+    const { event, at } = parsed;
     began ??= at;
     if (from !== null && at < from)
       continue;
-    events += 1;
-    first ??= at;
-    last = at;
+    applyUsageEvent(summary, event, at);
     const data = event.data ?? {};
     if (event.type === "user.message") {
       userMessages += 1;
@@ -8563,30 +8612,20 @@ async function measure(lines, from = null) {
     } else if (event.type === "tool.execution_complete") {
       if (data.success === false && calls.has(data.toolCallId))
         tools[calls.get(data.toolCallId)].failures += 1;
-    } else if (event.type === "session.usage_record" && data.usage) {
-      const item = data.usage;
-      usage.cost += item.cost ?? 0;
-      usage.nano_aiu += item.copilotUsage?.totalNanoAiu ?? 0;
-      usage.input_tokens += item.inputTokens ?? 0;
-      usage.output_tokens += item.outputTokens ?? 0;
-      usage.cache_read_tokens += item.cacheReadTokens ?? 0;
-      usage.model_seconds += (item.duration ?? 0) / 1000;
-      if (item.model)
-        models.add(item.model);
     }
   }
   return {
-    events,
+    events: summary.events,
     skipped_lines: skipped,
-    started_at: first === null ? null : new Date(first).toISOString(),
-    ended_at: last === null ? null : new Date(last).toISOString(),
-    wall_minutes: first === null ? 0 : minutes(last - first),
+    started_at: summary.first === null ? null : new Date(summary.first).toISOString(),
+    ended_at: summary.last === null ? null : new Date(summary.last).toISOString(),
+    wall_minutes: usageWallMinutes(summary),
     user_messages: userMessages,
     turns,
     idle: { minutes: minutes(idle.ms), over_10_minutes: idle.over_10_minutes, longest_minutes: minutes(idle.longest) },
     tools,
     commands,
-    usage: { ...usage, model_seconds: Math.round(usage.model_seconds), models: [...models].sort() },
+    usage: { ...summary.usage, model_seconds: Math.round(summary.usage.model_seconds), models: [...summary.models].sort() },
     ...from === null ? {} : { started_before_window: began !== null && began < from }
   };
 }
@@ -8720,55 +8759,193 @@ var init_session_metrics = __esm(() => {
 });
 
 // plugins/factory/skills/lifecycle/usage.ts
-import { stat as stat7 } from "node:fs/promises";
+import { open as open4, stat as stat7 } from "node:fs/promises";
 import { join as join14 } from "node:path";
-function remember(file, entry) {
-  cache.delete(file);
-  cache.set(file, entry);
-  if (cache.size > maxCached)
-    cache.delete(cache.keys().next().value);
+function projectUsage(acc) {
+  if (acc.events === 0)
+    return null;
+  const credits = acc.usage.nano_aiu > 0 ? Math.round(acc.usage.nano_aiu / 1e7) / 100 : null;
+  return {
+    models: [...acc.models].sort(),
+    credits,
+    usd: usdOf(credits),
+    input_tokens: acc.usage.input_tokens,
+    output_tokens: acc.usage.output_tokens,
+    active_minutes: usageWallMinutes(acc)
+  };
 }
-async function readLogWithProof(file, now = Date.now) {
-  let info;
-  try {
-    info = await stat7(file, { bigint: true });
-  } catch (error) {
-    const code = errorCode3(error);
-    if (code === "ENOENT" || code === "ENOTDIR")
-      return { usage: null, cacheable: true, refreshAt: null };
-    return { usage: null, cacheable: false, refreshAt: null };
+function consumeLine(totals, line) {
+  const parsed = parseEventLine(line);
+  if (parsed === "empty" || parsed === "invalid" || parsed === "undated")
+    return;
+  applyUsageEvent(totals, parsed.event, parsed.at);
+}
+function createLogReader(options) {
+  const maxLogBytes = options?.maxLogBytes ?? defaultMaxLogBytes;
+  const maxTailBytes = options?.maxTailBytes ?? defaultMaxTailBytes;
+  const refreshMs = options?.refreshMs ?? defaultRefreshMs;
+  const maxCached = options?.maxCached ?? defaultMaxCached;
+  const chunkSize = options?.chunkSize ?? defaultChunkSize;
+  const defaultNow = options?.now ?? (() => Date.now());
+  const statFile = options?.stat ?? stat7;
+  const openFile = options?.open ?? ((path, flags) => open4(path, flags));
+  const cache = new Map;
+  const reading = new Map;
+  function remember(file, entry) {
+    cache.delete(file);
+    cache.set(file, entry);
+    if (cache.size > maxCached)
+      cache.delete(cache.keys().next().value);
   }
-  if (!info.isFile())
-    return { usage: null, cacheable: false, refreshAt: null };
-  if (info.size > BigInt(maxLogBytes))
-    return { usage: null, cacheable: true, refreshAt: null };
-  const stamp = `${info.dev.toString(36)}:${info.ino.toString(36)}:${info.size.toString(36)}:${info.mtimeNs.toString(36)}:${info.ctimeNs.toString(36)}`;
-  const hit = cache.get(file);
-  const current = now();
-  if (hit) {
-    if (hit.stamp === stamp)
-      return { usage: hit.usage, cacheable: true, refreshAt: null };
-    if (current >= hit.at && current - hit.at < refreshMs) {
-      return { usage: hit.usage, cacheable: true, refreshAt: hit.at + refreshMs };
+  async function refresh(file, now) {
+    let info;
+    try {
+      info = await statFile(file);
+    } catch (error) {
+      cache.delete(file);
+      const code = errorCode3(error);
+      return { usage: null, cacheable: code === "ENOENT" || code === "ENOTDIR", refreshAt: null };
+    }
+    if (info.size > maxLogBytes) {
+      cache.delete(file);
+      return { usage: null, cacheable: true, refreshAt: null };
+    }
+    let hit = cache.get(file);
+    if (hit && (hit.dev !== info.dev || hit.ino !== info.ino || info.size < hit.size || info.size < hit.nextOffset)) {
+      cache.delete(file);
+      hit = undefined;
+    }
+    if (hit) {
+      if (hit.size === info.size && hit.mtimeMs === info.mtimeMs) {
+        return { usage: hit.usage, cacheable: true, refreshAt: null };
+      }
+      const current = now();
+      if (current >= hit.at && current - hit.at < refreshMs) {
+        return { usage: hit.usage, cacheable: true, refreshAt: hit.at + refreshMs };
+      }
+    }
+    let fh = null;
+    try {
+      fh = await openFile(file, "r");
+      const opened = await fh.stat();
+      if (opened.size > maxLogBytes) {
+        cache.delete(file);
+        return { usage: null, cacheable: true, refreshAt: null };
+      }
+      const cached = hit && hit.dev === opened.dev && hit.ino === opened.ino ? hit : null;
+      if (cached && opened.size === cached.size && opened.mtimeMs === cached.mtimeMs) {
+        return { usage: cached.usage, cacheable: true, refreshAt: null };
+      }
+      const incremental = cached !== null && opened.size > cached.size;
+      const totals = incremental ? cloneUsageAccumulator(cached.totals) : createUsageAccumulator();
+      const startOffset = incremental ? cached.nextOffset : 0;
+      const endOffset = opened.size;
+      const pendingChunks = incremental && cached.tail.length > 0 ? [cached.tail] : [];
+      let pendingBytes = incremental ? cached.tail.length : 0;
+      if (startOffset < endOffset) {
+        const buf = Buffer.allocUnsafe(Math.min(chunkSize, endOffset - startOffset));
+        let pos = startOffset;
+        while (pos < endOffset) {
+          const toRead = Math.min(buf.length, endOffset - pos);
+          const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+          if (bytesRead <= 0)
+            throw new Error("short read");
+          const chunk = buf.subarray(0, bytesRead);
+          let lineStart = 0;
+          let nextCR = chunk.indexOf(13, 0);
+          while (lineStart < bytesRead) {
+            const nextLF = chunk.indexOf(10, lineStart);
+            let delim;
+            if (nextCR !== -1 && (nextLF === -1 || nextCR < nextLF)) {
+              delim = nextCR;
+              nextCR = chunk.indexOf(13, delim + 1);
+            } else if (nextLF !== -1) {
+              delim = nextLF;
+            } else {
+              break;
+            }
+            if (pendingChunks.length === 0) {
+              if (delim > lineStart)
+                consumeLine(totals, chunk.toString("utf8", lineStart, delim));
+            } else {
+              if (delim > lineStart) {
+                pendingChunks.push(chunk.subarray(lineStart, delim));
+                pendingBytes += delim - lineStart;
+              }
+              consumeLine(totals, Buffer.concat(pendingChunks, pendingBytes).toString("utf8"));
+              pendingChunks.length = 0;
+              pendingBytes = 0;
+            }
+            lineStart = delim + 1;
+          }
+          if (lineStart < bytesRead) {
+            const rem = Buffer.from(chunk.subarray(lineStart, bytesRead));
+            pendingChunks.push(rem);
+            pendingBytes += rem.length;
+          }
+          pos += bytesRead;
+        }
+      }
+      const afterFd = await fh.stat();
+      if (afterFd.size < endOffset)
+        throw new Error("post-read shrink");
+      const afterPath = await statFile(file);
+      if (afterPath.dev !== opened.dev || afterPath.ino !== opened.ino || afterPath.size < endOffset) {
+        throw new Error("path changed during read");
+      }
+      let usage;
+      let nextOffset = endOffset;
+      let tail = emptyBuffer;
+      if (pendingBytes > 0) {
+        const tailBuf = pendingChunks.length === 1 ? pendingChunks[0] : Buffer.concat(pendingChunks, pendingBytes);
+        const parsedTail = parseEventLine(tailBuf.toString("utf8"));
+        if (parsedTail !== "empty" && parsedTail !== "invalid" && parsedTail !== "undated") {
+          const provisional = cloneUsageAccumulator(totals);
+          applyUsageEvent(provisional, parsedTail.event, parsedTail.at);
+          usage = projectUsage(provisional);
+        } else {
+          usage = projectUsage(totals);
+        }
+        if (pendingBytes <= maxTailBytes) {
+          tail = tailBuf;
+        } else {
+          nextOffset = endOffset - pendingBytes;
+        }
+      } else {
+        usage = projectUsage(totals);
+      }
+      remember(file, {
+        dev: opened.dev,
+        ino: opened.ino,
+        size: opened.size,
+        mtimeMs: opened.mtimeMs,
+        at: now(),
+        nextOffset,
+        tail,
+        totals,
+        usage
+      });
+      return { usage, cacheable: true, refreshAt: null };
+    } catch {
+      cache.delete(file);
+      return { usage: null, cacheable: false, refreshAt: null };
+    } finally {
+      if (fh)
+        await fh.close().catch(() => {});
     }
   }
-  if (!reading.has(file)) {
-    reading.set(file, measureFile(file).then((metrics) => {
-      const { usage } = metrics;
-      const credits = usage.nano_aiu > 0 ? Math.round(usage.nano_aiu / 1e7) / 100 : null;
-      const value = metrics.events === 0 ? null : {
-        models: usage.models,
-        credits,
-        usd: usdOf(credits),
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        active_minutes: metrics.wall_minutes
-      };
-      remember(file, { stamp, at: now(), usage: value });
-      return { usage: value, cacheable: true, refreshAt: null };
-    }).catch(() => ({ usage: null, cacheable: false, refreshAt: null })).finally(() => reading.delete(file)));
+  function readWithProof(file, clock) {
+    const pending = reading.get(file);
+    if (pending)
+      return pending;
+    const promise = refresh(file, clock ?? defaultNow).finally(() => reading.delete(file));
+    reading.set(file, promise);
+    return promise;
   }
-  return await reading.get(file);
+  function read(file) {
+    return readWithProof(file).then((result) => result.usage);
+  }
+  return { read, readWithProof, cacheSize: () => cache.size };
 }
 function total(items) {
   const found = items.filter((item) => Boolean(item));
@@ -8878,7 +9055,7 @@ async function factoryUsageWithProof(data, directory, options) {
   }
   const list = [...ids];
   const files = list.map((id) => join14(directory, id, "events.jsonl"));
-  const results = await mapLimit(files, readers, (file) => readLogWithProof(file, now));
+  const results = await mapLimit(files, readers, (file) => defaultReader.readWithProof(file, now));
   const measured = new Map(list.map((id, index) => [id, results[index].usage]));
   const read = (id) => measured.get(id);
   const usage = {};
@@ -8898,16 +9075,18 @@ async function factoryUsageWithProof(data, directory, options) {
     proof: { cacheable: allCacheable, files, refreshAt }
   };
 }
-var maxLogBytes, refreshMs = 30000, readers = 4, maxCached = 1024, usdPerCredit = 0.01, usdOf = (credits) => credits === null ? null : Math.round(credits * usdPerCredit * 1e4) / 1e4, cache, reading, errorCode3 = (error) => error.code, sessionUsage = (session, directory) => {
+var defaultMaxLogBytes, defaultMaxTailBytes, defaultRefreshMs = 30000, defaultChunkSize, readers = 4, defaultMaxCached = 1024, emptyBuffer, usdPerCredit = 0.01, usdOf = (credits) => credits === null ? null : Math.round(credits * usdPerCredit * 1e4) / 1e4, errorCode3 = (error) => error.code, defaultReader, sessionUsage = (session, directory) => {
   const id = sessionID(session);
-  return id === null ? null : readLogWithProof(join14(directory, id, "events.jsonl")).then((result) => result.usage);
+  return id === null ? null : defaultReader.read(join14(directory, id, "events.jsonl"));
 };
 var init_usage = __esm(() => {
   init_session_metrics();
   init_sessions();
-  maxLogBytes = 512 * 1024 * 1024;
-  cache = new Map;
-  reading = new Map;
+  defaultMaxLogBytes = 512 * 1024 * 1024;
+  defaultMaxTailBytes = 64 * 1024;
+  defaultChunkSize = 64 * 1024;
+  emptyBuffer = Buffer.alloc(0);
+  defaultReader = createLogReader();
 });
 
 // plugins/factory/skills/lifecycle/serve.ts

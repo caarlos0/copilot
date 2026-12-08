@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, rename, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
+import { measureFile } from "./session-metrics.ts";
 
 const ids = {
   a: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -296,4 +297,288 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
     }],
   }, directory, { registry: soloRegistry });
   assert.equal(solo["solo-task"].workers.implementation, null, "Solo relaunched worker cannot re-attach its superseded registry session.");
+});
+
+async function referenceUsage(file: string) {
+  const metrics = await measureFile(file);
+  if (metrics.events === 0) return null;
+  const credits = metrics.usage.nano_aiu > 0 ? Math.round(metrics.usage.nano_aiu / 1e7) / 100 : null;
+  return {
+    models: metrics.usage.models,
+    credits,
+    usd: credits === null ? null : Math.round(credits * 0.01 * 1e4) / 1e4,
+    input_tokens: metrics.usage.input_tokens,
+    output_tokens: metrics.usage.output_tokens,
+    active_minutes: metrics.wall_minutes,
+  };
+}
+
+test("incremental reader reads only appended suffix bytes and matches measureFile across snapshots", async (t) => {
+  const { createLogReader } = await import("./usage.ts");
+  const directory = await sessions(t, {
+    [ids.a]: [event(0, "session.start"), record("m1", 1_500_000_000, 100, 10)],
+  });
+  const file = join(directory, ids.a, "events.jsonl");
+
+  let clock = 1_700_000_000_000;
+  const readRanges: [number, number][] = [];
+  let opens = 0;
+  const reader = createLogReader({
+    now: () => clock,
+    open: async (path, flags) => {
+      opens += 1;
+      const fh = await open(path, flags);
+      return {
+        stat: () => fh.stat(),
+        read: async (buf, offset, length, position) => {
+          const res = await fh.read(buf, offset, length, position);
+          readRanges.push([position, position + res.bytesRead]);
+          return res;
+        },
+        close: () => fh.close(),
+      };
+    },
+  });
+
+  const size0 = (await stat(file)).size;
+  const first = await reader.read(file);
+  assert.deepEqual(first, await referenceUsage(file));
+  assert.equal(opens, 1);
+  assert.deepEqual(readRanges, [[0, size0]]);
+
+  // Unchanged file skips open completely.
+  assert.deepEqual(await reader.read(file), first);
+  assert.equal(opens, 1);
+
+  // Append within 30s throttle window serves cached usage without opening.
+  await appendFile(file, `\n{bad json\n${record("m2", 2_000_000_000, 200, 20)}\n${event(4, "assistant.turn_end")}\n`);
+  clock += 10_000;
+  assert.deepEqual(await reader.read(file), first);
+  assert.equal(opens, 1);
+
+  // After 30s expiry, read only [size0, size1) and match full measureFile.
+  clock += 20_001;
+  const size1 = (await stat(file)).size;
+  const second = await reader.read(file);
+  assert.deepEqual(second, await referenceUsage(file));
+  assert.equal(opens, 2);
+  assert.deepEqual(readRanges.at(-1), [size0, size1]);
+
+  // Second append after another 30s reads only [size1, size2).
+  await appendFile(file, `${record("m1", 500_000_000, 50, 5)}\n${event(7, "assistant.turn_end")}\n`);
+  clock += 30_001;
+  const size2 = (await stat(file)).size;
+  const third = await reader.read(file);
+  assert.deepEqual(third, await referenceUsage(file));
+  assert.equal(opens, 3);
+  assert.deepEqual(readRanges.at(-1), [size1, size2]);
+});
+
+test("incremental reader handles split UTF-8, CRLF, bare CR, no-LF EOF without double count, and tail cap", async (t) => {
+  const { createLogReader } = await import("./usage.ts");
+  const directory = await sessions(t, {});
+  const file = join(directory, ids.a, "events.jsonl");
+  await mkdir(join(directory, ids.a));
+
+  let clock = 1_700_000_000_000;
+  const reader = createLogReader({ now: () => clock });
+
+  // Split a JSON record containing a 4-byte UTF-8 emoji in the model name right through the UTF-8 sequence.
+  const line1 = event(0, "session.start");
+  const line2 = record("模型-🚀", 1_000_000_000, 100, 10);
+  const line2Buf = Buffer.from(line2, "utf8");
+  const emojiStart = line2Buf.indexOf(Buffer.from("🚀", "utf8"));
+  await writeFile(file, Buffer.concat([Buffer.from(`${line1}\r\n\r\n{broken\r`), line2Buf.subarray(0, emojiStart + 2)]));
+  assert.deepEqual(await reader.read(file), await referenceUsage(file));
+
+  // Complete the UTF-8 sequence and terminate with CR only (LF arrives on next poll).
+  clock += 30_001;
+  await appendFile(file, Buffer.concat([line2Buf.subarray(emojiStart + 2), Buffer.from("\r")]));
+  const afterCR = await reader.read(file);
+  assert.deepEqual(afterCR, await referenceUsage(file));
+  assert.deepEqual(afterCR?.models, ["模型-🚀"]);
+
+  // Append the matching LF plus a valid record with NO trailing newline (provisional EOF).
+  clock += 30_001;
+  const line3 = record("m2", 2_000_000_000, 50, 5);
+  await appendFile(file, `\n${line3}`);
+  const provisional = await reader.read(file);
+  assert.deepEqual(provisional, await referenceUsage(file));
+  assert.equal(provisional?.input_tokens, 150);
+
+  // Append only the newline terminating line3: must NOT double-count line3.
+  clock += 30_001;
+  await appendFile(file, "\n");
+  const committed = await reader.read(file);
+  assert.deepEqual(committed, await referenceUsage(file));
+  assert.equal(committed?.input_tokens, 150);
+  assert.equal(committed?.credits, 3);
+
+  // Oversized tail cap: partial tail > maxTailBytes is not retained in cache; next refresh rereads from last committed offset.
+  const cappedFile = join(directory, ids.b, "events.jsonl");
+  await mkdir(join(directory, ids.b));
+  const starts: number[] = [];
+  const cappedReader = createLogReader({
+    maxTailBytes: 64,
+    now: () => clock,
+    open: async (path, flags) => {
+      const fh = await open(path, flags);
+      return {
+        stat: () => fh.stat(),
+        read: async (buf, offset, length, position) => {
+          starts.push(position);
+          return fh.read(buf, offset, length, position);
+        },
+        close: () => fh.close(),
+      };
+    },
+  });
+  const prefix = `${event(0, "session.start")}\n`;
+  const bigLine = record("long-model-name-exceeding-the-64-byte-tail-cap", 1_000_000_000, 40, 4);
+  assert.ok(Buffer.byteLength(bigLine) > 64);
+  await writeFile(cappedFile, `${prefix}${bigLine}`);
+  const bigProvisional = await cappedReader.read(cappedFile);
+  assert.deepEqual(bigProvisional, await referenceUsage(cappedFile));
+  assert.equal(bigProvisional?.input_tokens, 40);
+
+  // Next poll after delimiter must start reading from prefix.length (last committed offset), not end of bigLine.
+  clock += 30_001;
+  starts.length = 0;
+  await appendFile(cappedFile, `\n${event(3, "assistant.turn_end")}\n`);
+  const bigCommitted = await cappedReader.read(cappedFile);
+  assert.equal(starts[0], Buffer.byteLength(prefix));
+  assert.deepEqual(bigCommitted, await referenceUsage(cappedFile));
+  assert.equal(bigCommitted?.input_tokens, 40);
+});
+
+test("incremental reader invalidates on truncation, same-size rewrite, rename-over, removal, and cap crossing", async (t) => {
+  const { createLogReader, sessionUsage } = await import("./usage.ts");
+  const directory = await sessions(t, {
+    [ids.a]: [event(0, "session.start"), record("m1", 2_000_000_000, 200, 20), event(5, "assistant.turn_end")],
+  });
+  const file = join(directory, ids.a, "events.jsonl");
+
+  let clock = 1_700_000_000_000;
+  t.mock.method(Date, "now", () => clock);
+
+  const initial = await sessionUsage(ids.a, directory);
+  assert.equal(initial?.credits, 2);
+
+  // Truncation (shrink) invalidates immediately even within 30s throttle.
+  const shorter = `${event(0, "session.start")}\n${record("m2", 1_000_000_000, 10, 1)}\n`;
+  await writeFile(file, shorter);
+  const afterShrink = await sessionUsage(ids.a, directory);
+  assert.deepEqual(afterShrink, await referenceUsage(file));
+  assert.equal(afterShrink?.credits, 1);
+
+  // Same-size same-inode rewrite with new mtime stays throttled until 30s, then rebuilds from byte 0.
+  const sameSize = `${event(0, "session.start")}\n${record("m3", 3_000_000_000, 30, 3)}\n`;
+  assert.equal(Buffer.byteLength(sameSize), Buffer.byteLength(shorter));
+  const future = new Date(clock + 120_000);
+  await writeFile(file, sameSize);
+  await utimes(file, future, future);
+  assert.deepEqual(await sessionUsage(ids.a, directory), afterShrink, "Throttled before 30s.");
+  clock += 30_001;
+  const afterSameSize = await sessionUsage(ids.a, directory);
+  assert.deepEqual(afterSameSize, await referenceUsage(file));
+  assert.deepEqual(afterSameSize?.models, ["m3"]);
+
+  // Rename-over with preserved size and mtime (new inode) invalidates immediately.
+  const prevStat = await stat(file);
+  const replaced = `${event(0, "session.start")}\n${record("m4", 4_000_000_000, 40, 4)}\n`;
+  assert.equal(Buffer.byteLength(replaced), prevStat.size);
+  const tmpFile = join(directory, ids.a, "events.jsonl.tmp");
+  await writeFile(tmpFile, replaced);
+  await utimes(tmpFile, prevStat.atime, prevStat.mtime);
+  await rename(tmpFile, file);
+  const afterRename = await sessionUsage(ids.a, directory);
+  assert.deepEqual(afterRename, await referenceUsage(file));
+  assert.deepEqual(afterRename?.models, ["m4"]);
+
+  // Removal clears cache and returns null; recreating rebuilds cleanly.
+  await rm(file);
+  assert.equal(await sessionUsage(ids.a, directory), null);
+  await writeFile(file, `${event(0, "session.start")}\n${record("m5", 5_000_000_000, 50, 5)}\n`);
+  const afterRecreate = await sessionUsage(ids.a, directory);
+  assert.deepEqual(afterRecreate, await referenceUsage(file));
+  assert.deepEqual(afterRecreate?.models, ["m5"]);
+
+  // Sparse file crossing >512 MiB cap invalidates immediately; returning below cap rebuilds from byte 0.
+  await truncate(file, 512 * 1024 * 1024 + 1);
+  assert.equal(await sessionUsage(ids.a, directory), null);
+  await writeFile(file, `${event(0, "session.start")}\n${record("m6", 6_000_000_000, 60, 6)}\n`);
+  const afterCapReturn = await sessionUsage(ids.a, directory);
+  assert.deepEqual(afterCapReturn, await referenceUsage(file));
+  assert.deepEqual(afterCapReturn?.models, ["m6"]);
+
+  // Exact maxLogBytes equality is allowed; maxLogBytes + 1 is rejected.
+  const exactContent = `${event(0, "session.start")}\n${record("m7", 1_000_000_000, 7, 1)}\n`;
+  const exactBytes = Buffer.byteLength(exactContent);
+  const capFile = join(directory, ids.b, "events.jsonl");
+  await mkdir(join(directory, ids.b));
+  await writeFile(capFile, exactContent);
+  const exactReader = createLogReader({ maxLogBytes: exactBytes });
+  assert.deepEqual(await exactReader.read(capFile), await referenceUsage(capFile));
+  await appendFile(capFile, "\n");
+  assert.equal(await exactReader.read(capFile), null);
+});
+
+test("incremental reader coalesces concurrent reads and retries cleanly after short read without partial commit", async (t) => {
+  const { createLogReader } = await import("./usage.ts");
+  const directory = await sessions(t, {
+    [ids.a]: [event(0, "session.start"), record("m1", 1_000_000_000, 100, 10)],
+  });
+  const file = join(directory, ids.a, "events.jsonl");
+
+  let clock = 1_700_000_000_000;
+  let openCount = 0;
+  let closeCount = 0;
+  let failSecondChunk = false;
+
+  const reader = createLogReader({
+    chunkSize: 64,
+    now: () => clock,
+    open: async (path, flags) => {
+      openCount += 1;
+      const fh = await open(path, flags);
+      let chunkIndex = 0;
+      return {
+        stat: () => fh.stat(),
+        read: async (buf, offset, length, position) => {
+          chunkIndex += 1;
+          if (failSecondChunk && chunkIndex === 2) {
+            return { bytesRead: 0 };
+          }
+          return fh.read(buf, offset, length, position);
+        },
+        close: async () => {
+          closeCount += 1;
+          await fh.close();
+        },
+      };
+    },
+  });
+
+  // Concurrent cold misses issue a single open and return identical results.
+  const concurrent = await Promise.all([reader.read(file), reader.read(file), reader.read(file)]);
+  assert.equal(openCount, 1);
+  assert.equal(closeCount, 1);
+  const expectedInitial = await referenceUsage(file);
+  for (const res of concurrent) assert.deepEqual(res, expectedInitial);
+
+  // Append >64 bytes so incremental refresh needs multiple chunks, then inject a short read on chunk 2.
+  await appendFile(file, `${record("m2", 2_000_000_000, 200, 20)}\n${event(5, "assistant.turn_end")}\n`);
+  clock += 30_001;
+  failSecondChunk = true;
+  assert.equal(await reader.read(file), null);
+  assert.equal(openCount, 2);
+  assert.equal(closeCount, 2, "File handle must be closed on failure.");
+
+  // Retry succeeds with exact totals and no partial commit or double-counting.
+  failSecondChunk = false;
+  const recovered = await reader.read(file);
+  assert.deepEqual(recovered, await referenceUsage(file));
+  assert.equal(recovered?.input_tokens, 300);
+  assert.equal(openCount, 3);
+  assert.equal(closeCount, 3);
 });

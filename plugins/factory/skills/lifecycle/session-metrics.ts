@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { readSessions, sessionID } from "./sessions.ts";
 import type { SessionEntry } from "./sessions.ts";
 
-type LogEvent = {
+export type LogEvent = {
   type?: string;
   timestamp?: string;
   data?: {
@@ -26,7 +26,7 @@ type LogEvent = {
   };
 };
 
-type UsageTotals = {
+export type UsageTotals = {
   cost: number;
   nano_aiu: number;
   input_tokens: number;
@@ -35,10 +35,74 @@ type UsageTotals = {
   model_seconds: number;
 };
 
+export type UsageAccumulator = {
+  events: number;
+  first: number | null;
+  last: number | null;
+  usage: UsageTotals;
+  models: Set<string>;
+};
+
+export type ParsedEventLine = { event: LogEvent; at: number } | "empty" | "invalid" | "undated";
+
 type Commands = { sleep: number; gh_wait: number; watch: number; status_reads: number };
 
 const idleOver = 10 * 60_000;
 const minutes = (ms: number) => Math.round(ms / 600) / 100;
+
+export function parseEventLine(line: string): ParsedEventLine {
+  if (!line) return "empty";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return "invalid";
+  }
+  if (!parsed || typeof parsed !== "object") return "undated";
+  const event = parsed as LogEvent;
+  const at = Date.parse(event.timestamp as string);
+  if (Number.isNaN(at)) return "undated";
+  return { event, at };
+}
+
+export function createUsageAccumulator(): UsageAccumulator {
+  return {
+    events: 0,
+    first: null,
+    last: null,
+    usage: { cost: 0, nano_aiu: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, model_seconds: 0 },
+    models: new Set<string>(),
+  };
+}
+
+export function cloneUsageAccumulator(acc: UsageAccumulator): UsageAccumulator {
+  return {
+    events: acc.events,
+    first: acc.first,
+    last: acc.last,
+    usage: { ...acc.usage },
+    models: new Set(acc.models),
+  };
+}
+
+export function applyUsageEvent(acc: UsageAccumulator, event: LogEvent, at: number): void {
+  acc.events += 1;
+  acc.first ??= at;
+  acc.last = at;
+  const item = event.type === "session.usage_record" ? event.data?.usage : undefined;
+  if (!item) return;
+  acc.usage.cost += item.cost ?? 0;
+  acc.usage.nano_aiu += item.copilotUsage?.totalNanoAiu ?? 0;
+  acc.usage.input_tokens += item.inputTokens ?? 0;
+  acc.usage.output_tokens += item.outputTokens ?? 0;
+  acc.usage.cache_read_tokens += item.cacheReadTokens ?? 0;
+  acc.usage.model_seconds += (item.duration ?? 0) / 1000;
+  if (item.model) acc.models.add(item.model);
+}
+
+export function usageWallMinutes(acc: UsageAccumulator): number {
+  return acc.first === null ? 0 : minutes((acc.last as number) - acc.first);
+}
 
 const commandPatterns = {
   sleep: /\bsleep\s+\d/,
@@ -53,17 +117,13 @@ async function measure(lines: AsyncIterable<string>, from: number | null = null)
   const tools: Record<string, { calls: number; failures: number }> = {};
   const calls = new Map<string | undefined, string | undefined>();
   const commands: Commands = { sleep: 0, gh_wait: 0, watch: 0, status_reads: 0 };
-  const usage: UsageTotals = { cost: 0, nano_aiu: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, model_seconds: 0 };
-  const models = new Set<string>();
+  const summary = createUsageAccumulator();
   const idle = { ms: 0, over_10_minutes: 0, longest: 0 };
   let userMessages = 0;
   let turns = 0;
   let waitingSince: number | null = null;
   let began: number | null = null;
-  let first: number | null = null;
-  let last: number | null = null;
   let skipped = 0;
-  let events = 0;
 
   const endIdle = (at: number) => {
     if (waitingSince === null) return;
@@ -75,21 +135,16 @@ async function measure(lines: AsyncIterable<string>, from: number | null = null)
   };
 
   for await (const line of lines) {
-    if (!line) continue;
-    let event: LogEvent;
-    try {
-      event = JSON.parse(line);
-    } catch {
+    const parsed = parseEventLine(line);
+    if (parsed === "empty" || parsed === "undated") continue;
+    if (parsed === "invalid") {
       skipped += 1;
       continue;
     }
-    const at = Date.parse(event.timestamp as string);
-    if (Number.isNaN(at)) continue;
+    const { event, at } = parsed;
     began ??= at;
     if (from !== null && at < from) continue;
-    events += 1;
-    first ??= at;
-    last = at;
+    applyUsageEvent(summary, event, at);
     const data = event.data ?? {};
     if (event.type === "user.message") {
       userMessages += 1;
@@ -113,30 +168,21 @@ async function measure(lines: AsyncIterable<string>, from: number | null = null)
       }
     } else if (event.type === "tool.execution_complete") {
       if (data.success === false && calls.has(data.toolCallId)) tools[calls.get(data.toolCallId) as string].failures += 1;
-    } else if (event.type === "session.usage_record" && data.usage) {
-      const item = data.usage;
-      usage.cost += item.cost ?? 0;
-      usage.nano_aiu += item.copilotUsage?.totalNanoAiu ?? 0;
-      usage.input_tokens += item.inputTokens ?? 0;
-      usage.output_tokens += item.outputTokens ?? 0;
-      usage.cache_read_tokens += item.cacheReadTokens ?? 0;
-      usage.model_seconds += (item.duration ?? 0) / 1000;
-      if (item.model) models.add(item.model);
     }
   }
 
   return {
-    events,
+    events: summary.events,
     skipped_lines: skipped,
-    started_at: first === null ? null : new Date(first).toISOString(),
-    ended_at: last === null ? null : new Date(last).toISOString(),
-    wall_minutes: first === null ? 0 : minutes((last as number) - first),
+    started_at: summary.first === null ? null : new Date(summary.first).toISOString(),
+    ended_at: summary.last === null ? null : new Date(summary.last).toISOString(),
+    wall_minutes: usageWallMinutes(summary),
     user_messages: userMessages,
     turns,
     idle: { minutes: minutes(idle.ms), over_10_minutes: idle.over_10_minutes, longest_minutes: minutes(idle.longest) },
     tools,
     commands,
-    usage: { ...usage, model_seconds: Math.round(usage.model_seconds), models: [...models].sort() },
+    usage: { ...summary.usage, model_seconds: Math.round(summary.usage.model_seconds), models: [...summary.models].sort() },
     ...(from === null ? {} : { started_before_window: began !== null && began < from }),
   };
 }
