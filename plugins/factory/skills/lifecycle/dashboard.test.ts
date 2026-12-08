@@ -4442,5 +4442,441 @@ echo "copilot --resume s-coord"
   assert.equal(await readSent(), `send -s session:factory -b ${live} reconcile\n`, "Must abort before send-key enter when permission.requested opens.");
 });
 
+test("snapshot cache serves unchanged 304 and repeat 200 (identity and gzip) without rebuilding, and preserves ETag semantics", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-cache-hit-"));
+  const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-sessions-"));
+  const prevSessionState = process.env.FACTORY_SESSION_STATE;
+  process.env.FACTORY_SESSION_STATE = sessionDir;
+  // Remove worker brief symlinks/unresolved inference: use explicit sessions on all tasks
+  const cleanFactory = structuredClone(example);
+  for (const task of cleanFactory.tasks) {
+    for (const worker of Object.values(task.workers) as Json[]) {
+      if (worker) {
+        delete worker.brief;
+        worker.session = "sess-explicit-1";
+      }
+    }
+  }
+  await writeFile(join(directory, factoryFile), JSON.stringify(cleanFactory));
+  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  t.after(async () => {
+    await srv.close();
+    if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
+    else process.env.FACTORY_SESSION_STATE = prevSessionState;
+    await rm(directory, { recursive: true, force: true });
+    await rm(sessionDir, { recursive: true, force: true });
+  });
+
+  const path = `/api/factory?file=${factoryFile}`;
+  const first = await get(srv.url, path);
+  assert.equal(first.status, 200);
+  const tag = first.headers.get("etag")!;
+  const firstBody = await first.text();
+  assert.equal(srv.stats.builds, 1);
+  assert.equal(srv.stats.serializes, 1);
+  assert.equal(srv.stats.cacheHits, 0);
+
+  // Exact, weak, list, and wildcard If-None-Match all short-circuit to 304 without rebuilding.
+  for (const header of [tag, `W/${tag}`, `"other", ${tag}`, "*"]) {
+    const res = await get(srv.url, path, { headers: { "If-None-Match": header } });
+    assert.equal(res.status, 304, `If-None-Match: ${header}`);
+    assert.equal(res.headers.get("etag"), tag);
+    assert.equal(await res.text(), "");
+  }
+  assert.equal(srv.stats.builds, 1);
+  assert.equal(srv.stats.serializes, 1);
+  assert.equal(srv.stats.cacheHits, 4);
+
+  // Repeat unconditional identity 200 serves cached serialized body without rebuilding or reserializing.
+  const repeatId = await get(srv.url, path);
+  assert.equal(repeatId.status, 200);
+  assert.equal(repeatId.headers.get("etag"), tag);
+  assert.equal(await repeatId.text(), firstBody);
+  assert.equal(srv.stats.builds, 1);
+  assert.equal(srv.stats.serializes, 1);
+  assert.equal(srv.stats.cacheHits, 5);
+
+  // Repeat gzip 200 compresses once and preserves exact identity/gzip parity.
+  const gz1 = await get(srv.url, path, { headers: { "Accept-Encoding": "gzip" } });
+  assert.equal(gz1.status, 200);
+  assert.equal(gz1.headers.get("etag"), tag);
+  assert.equal(await gz1.text(), firstBody);
+  const gz2 = await get(srv.url, path, { headers: { "Accept-Encoding": "gzip" } });
+  assert.equal(gz2.status, 200);
+  assert.equal(await gz2.text(), firstBody);
+  assert.equal(srv.stats.builds, 1);
+  assert.equal(srv.stats.serializes, 1);
+  assert.equal(srv.stats.compresses, 1);
+  assert.equal(srv.stats.cacheHits, 7);
+});
+
+test("snapshot cache invalidates on atomic factory, broker, proposal, stop, attention, usage, and brief mutations", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-cache-inv-"));
+  const outside = await mkdtemp(join(tmpdir(), "factory-cache-out-"));
+  const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-sess-inv-"));
+  const prevSessionState = process.env.FACTORY_SESSION_STATE;
+  process.env.FACTORY_SESSION_STATE = sessionDir;
+
+  const usageSessionId = "11111111-1111-4111-8111-111111111111";
+  let clock = Date.parse("2026-12-08T12:00:00.000Z");
+  const baseFactory = structuredClone(example);
+  for (const task of baseFactory.tasks) {
+    for (const worker of Object.values(task.workers) as Json[]) {
+      if (worker) {
+        delete worker.brief;
+        worker.session = usageSessionId;
+      }
+    }
+  }
+  const target = join(directory, factoryFile);
+  const eventsPath = join(directory, "owner.repo-factory-events.jsonl");
+  await writeFile(target, JSON.stringify(baseFactory));
+
+  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" }, { now: () => clock });
+  t.after(async () => {
+    await srv.close();
+    if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
+    else process.env.FACTORY_SESSION_STATE = prevSessionState;
+    await rm(directory, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+    await rm(sessionDir, { recursive: true, force: true });
+  });
+
+  const path = `/api/factory?file=${factoryFile}`;
+  const poll = (tag?: string) => get(srv.url, path, tag ? { headers: { "If-None-Match": tag } } : undefined);
+
+  let res = await poll();
+  assert.equal(res.status, 200);
+  let tag = res.headers.get("etag")!;
+
+  // 1. Atomic factory edit with no broker event (settings/rule change) invalidates cache.
+  const edited = structuredClone(baseFactory);
+  edited.goal = "Updated goal without event";
+  const tmpFile = join(directory, ".tmp-factory.json");
+  await writeFile(tmpFile, JSON.stringify(edited));
+  await import("node:fs/promises").then((fs) => fs.rename(tmpFile, target));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.notEqual(res.headers.get("etag"), tag);
+  assert.equal((await res.json()).goal, "Updated goal without event");
+  tag = res.headers.get("etag")!;
+  assert.equal((await poll(tag)).status, 304);
+
+  // 2. Irrelevant broker append leaves digest/ETag unchanged.
+  await appendFile(eventsPath, `${JSON.stringify({ id: "e1", at: new Date(clock).toISOString(), type: "note.noop", data: {} })}\n`);
+  assert.equal((await poll(tag)).status, 304);
+
+  // 3. Proposal append and decision invalidate cache.
+  await appendFile(eventsPath, `${JSON.stringify({
+    id: "e2", at: new Date(clock).toISOString(), type: "improve.proposed",
+    data: { proposal_id: "prop-1", title: "Speed up poll" },
+  })}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).proposals.length, 1);
+  tag = res.headers.get("etag")!;
+  await appendFile(eventsPath, `${JSON.stringify({
+    id: "e3", at: new Date(clock + 1000).toISOString(), type: "improve.decided",
+    data: { proposal_id: "prop-1", decision: "accepted" },
+  })}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).proposals.length, 0);
+  tag = res.headers.get("etag")!;
+
+  // 4. Stop record and dismiss invalidate cache.
+  const blockedSince = edited.tasks.find((task: Json) => task.id === "issue-5").blocker.since;
+  const stopKey = `blocked:issue-5:-:${blockedSince}`;
+  await appendFile(eventsPath, `${JSON.stringify({
+    id: "e4", at: new Date(clock).toISOString(), type: "stop.recorded", task: "issue-5",
+    data: { stop_id: stopKey, cause: "blocked", role: null, class: "needs-decision", detail: "Waiting", count: 1 },
+  })}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).stops.length, 1);
+  tag = res.headers.get("etag")!;
+  await appendFile(eventsPath, `${JSON.stringify({
+    id: "e5", at: new Date(clock + 1000).toISOString(), type: "stop.dismissed",
+    data: { stop_id: stopKey },
+  })}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).stops.length, 0);
+  tag = res.headers.get("etag")!;
+
+  // 5. Non-pane attention: requested -> factory title edit updates cached attention -> session log answer clears it.
+  await appendFile(eventsPath, `${JSON.stringify({
+    id: "att-1", at: new Date(clock).toISOString(), type: "attention.requested", task: "issue-5",
+    data: { session: "sess-att-1", kind: "permission", text: "Allow?", pane: null, options: [] },
+  })}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  let payload = await res.json();
+  assert.equal(payload.attention.length, 1);
+  assert.equal(payload.attention[0].title, edited.tasks.find((task: Json) => task.id === "issue-5").title);
+  tag = res.headers.get("etag")!;
+
+  // Factory task title edit with unchanged broker log updates attention.title.
+  edited.tasks.find((task: Json) => task.id === "issue-5").title = "Renamed blocked task";
+  await writeFile(tmpFile, JSON.stringify(edited));
+  await import("node:fs/promises").then((fs) => fs.rename(tmpFile, target));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  payload = await res.json();
+  assert.equal(payload.attention[0].title, "Renamed blocked task");
+  tag = res.headers.get("etag")!;
+
+  // Answering in waiting session log with unchanged broker log invalidates cache and clears attention.
+  await mkdir(join(sessionDir, "sess-att-1"), { recursive: true });
+  await writeFile(
+    join(sessionDir, "sess-att-1", "events.jsonl"),
+    `${JSON.stringify({ type: "permission.completed", timestamp: new Date(clock + 5000).toISOString() })}\n`,
+  );
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).attention.length, 0);
+  tag = res.headers.get("etag")!;
+
+  // 6. Usage: missing log -> created -> throttled update within 30s -> clock past 30s refreshes with no second write.
+  await mkdir(join(sessionDir, usageSessionId), { recursive: true });
+  const usageLog = join(sessionDir, usageSessionId, "events.jsonl");
+  const usageEvent = (ts: string, tokens: number) => JSON.stringify({
+    type: "session.usage_record",
+    timestamp: ts,
+    data: { usage: { model: "claude-sonnet-5.5", inputTokens: tokens, outputTokens: 100, copilotUsage: { totalNanoAiu: 1e8 } } },
+  });
+  await writeFile(usageLog, `${usageEvent(new Date(clock).toISOString(), 1000)}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  payload = await res.json();
+  assert.equal(payload.usage["issue-9"].total.input_tokens, 1000);
+  tag = res.headers.get("etag")!;
+
+  // Mutate usage log 5s later (within 30s throttle): usage.ts throttles, but cache MUST record refreshAt!
+  clock += 5_000;
+  await appendFile(usageLog, `${usageEvent(new Date(clock).toISOString(), 2000)}\n`);
+  res = await poll(tag);
+  assert.equal(res.status, 304); // still throttled at 1000 tokens
+  // Advance clock past 30s with NO second write: snapshot expires and usage refreshes to 3000 tokens!
+  clock += 30_000;
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  payload = await res.json();
+  assert.equal(payload.usage["issue-9"].total.input_tokens, 3000);
+  tag = res.headers.get("etag")!;
+
+  // 7. Briefs: create in briefs/ -> content-only edit keeps tag -> remove -> dangling symlink recovery.
+  const briefsDir = join(directory, "briefs");
+  await mkdir(briefsDir, { recursive: true });
+  await writeFile(join(briefsDir, "issue-5.md"), "# Initial\n");
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).briefs["issue-5"].task, "briefs/issue-5.md");
+  tag = res.headers.get("etag")!;
+
+  // Content-only edit of existing brief keeps the same ETag and hits cache.
+  const hitsBefore = srv.stats.cacheHits;
+  await writeFile(join(briefsDir, "issue-5.md"), "# Edited content only\n");
+  res = await poll(tag);
+  assert.equal(res.status, 304);
+  assert.equal(srv.stats.cacheHits, hitsBefore + 1);
+
+  // Removing brief invalidates cache.
+  await rm(join(briefsDir, "issue-5.md"));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).briefs["issue-5"]?.task, undefined);
+  tag = res.headers.get("etag")!;
+
+  // Dangling symlink -> target appears later (inside briefs/) must not stay stale in cache.
+  const targetBrief = join(briefsDir, "real-target.md");
+  await symlink(targetBrief, join(briefsDir, "issue-5.md"));
+  res = await poll(tag);
+  assert.equal(res.status, 304); // still absent while dangling
+  await writeFile(targetBrief, "# Now valid\n");
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).briefs["issue-5"].task, "briefs/issue-5.md");
+});
+
+test("snapshot cache expires at exact stop 30-day, attention 24-hour, and backwards-clock boundaries", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-cache-clock-"));
+  const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-clock-sess-"));
+  const prevSessionState = process.env.FACTORY_SESSION_STATE;
+  process.env.FACTORY_SESSION_STATE = sessionDir;
+
+  const t0 = Date.parse("2026-12-08T00:00:00.000Z");
+  let clock = t0;
+  const cleanFactory = structuredClone(example);
+  for (const task of cleanFactory.tasks) {
+    for (const worker of Object.values(task.workers) as Json[]) {
+      if (worker) {
+        delete worker.brief;
+        worker.session = "sess-clock-1";
+      }
+    }
+  }
+  await writeFile(join(directory, factoryFile), JSON.stringify(cleanFactory));
+  const eventsPath = join(directory, "owner.repo-factory-events.jsonl");
+  const dayMs = 24 * 60 * 60 * 1000;
+  const blockedSince = cleanFactory.tasks.find((task: Json) => task.id === "issue-5").blocker.since;
+  await writeFile(eventsPath, [
+    JSON.stringify({
+      id: "s1", at: new Date(t0).toISOString(), type: "stop.recorded", task: "issue-5",
+      data: { stop_id: `blocked:issue-5:-:${blockedSince}`, cause: "blocked", role: null, class: "needs-decision", detail: "Stop", count: 1 },
+    }),
+    JSON.stringify({
+      id: "a1", at: new Date(t0).toISOString(), type: "attention.requested", task: "issue-5",
+      data: { session: "sess-clock-att", kind: "permission", text: "Wait?", pane: null, options: [] },
+    }),
+  ].join("\n") + "\n");
+
+  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" }, { now: () => clock });
+  t.after(async () => {
+    await srv.close();
+    if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
+    else process.env.FACTORY_SESSION_STATE = prevSessionState;
+    await rm(directory, { recursive: true, force: true });
+    await rm(sessionDir, { recursive: true, force: true });
+  });
+
+  const path = `/api/factory?file=${factoryFile}`;
+  const first = await get(srv.url, path);
+  let tag = first.headers.get("etag")!;
+  const initialBody = await first.json();
+  assert.equal(initialBody.attention.length, 1);
+  assert.equal(initialBody.stops.length, 1);
+
+  // Attention boundary: exact at + 24h is still valid (cache hit), at + 24h + 1ms expires!
+  clock = t0 + dayMs;
+  assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag } })).status, 304);
+  assert.equal(srv.stats.builds, 1);
+
+  clock = t0 + dayMs + 1;
+  const afterAtt = await get(srv.url, path, { headers: { "If-None-Match": tag } });
+  assert.equal(afterAtt.status, 200);
+  const afterAttBody = await afterAtt.json();
+  assert.equal(afterAttBody.attention.length, 0);
+  assert.equal(afterAttBody.stops.length, 1);
+  tag = afterAtt.headers.get("etag")!;
+
+  // Stabilize cache after attention.resolved was appended by the scan above.
+  assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag } })).status, 304);
+  const buildsBeforeStopBoundary = srv.stats.builds;
+
+  // Stop boundary: exact at + 30d is still valid (cache hit), at + 30d + 1ms expires!
+  clock = t0 + 30 * dayMs;
+  assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag } })).status, 304);
+  assert.equal(srv.stats.builds, buildsBeforeStopBoundary);
+
+  clock = t0 + 30 * dayMs + 1;
+  const afterStop = await get(srv.url, path, { headers: { "If-None-Match": tag } });
+  assert.equal(afterStop.status, 200);
+  assert.equal((await afterStop.json()).stops.length, 0);
+  tag = afterStop.headers.get("etag")!;
+
+  // Wall clock moving backwards invalidates cache.
+  const buildsBeforeBackwards = srv.stats.builds;
+  clock -= 5_000;
+  await get(srv.url, path, { headers: { "If-None-Match": tag } });
+  assert.equal(srv.stats.builds, buildsBeforeBackwards + 1);
+});
+
+test("snapshot cache discards mid-build mutations and never bypasses Host/auth even with matching ETag", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-cache-race-"));
+  const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-race-sess-"));
+  const prevSessionState = process.env.FACTORY_SESSION_STATE;
+  process.env.FACTORY_SESSION_STATE = sessionDir;
+
+  const cleanFactory = structuredClone(example);
+  for (const task of cleanFactory.tasks) {
+    for (const worker of Object.values(task.workers) as Json[]) {
+      if (worker) {
+        delete worker.brief;
+        worker.session = "sess-race-1";
+      }
+    }
+  }
+  const target = join(directory, factoryFile);
+  await writeFile(target, JSON.stringify(cleanFactory));
+
+  let mutateOnce = true;
+  const token = "test-cache-auth-token-1234";
+  const srv = await startServer(
+    { directory, port: "0", host: "127.0.0.1", token },
+    {
+      onBeforeCommitSnapshot: async () => {
+        if (!mutateOnce) return;
+        mutateOnce = false;
+        const mutated = structuredClone(cleanFactory);
+        mutated.goal = "Mutated mid-build";
+        const tmpFile = join(directory, ".tmp-race.json");
+        await writeFile(tmpFile, JSON.stringify(mutated));
+        await import("node:fs/promises").then((fs) => fs.rename(tmpFile, target));
+      },
+    },
+  );
+  // Also start a token-requiring server on 0.0.0.0 to test auth enforcement with matching ETag.
+  const authSrv = await startServer({ directory, port: "0", host: "0.0.0.0", token });
+  t.after(async () => {
+    await srv.close();
+    await authSrv.close();
+    if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
+    else process.env.FACTORY_SESSION_STATE = prevSessionState;
+    await rm(directory, { recursive: true, force: true });
+    await rm(sessionDir, { recursive: true, force: true });
+  });
+
+  const path = `/api/factory?file=${factoryFile}`;
+  // First build sees mid-build mutation -> must discard snapshot (not cache stale pre-mutation view).
+  const r1 = await get(srv.url, path);
+  assert.equal(r1.status, 200);
+  const tag1 = r1.headers.get("etag")!;
+  assert.equal((await r1.json()).goal, cleanFactory.goal);
+
+  // Next poll with tag1 MUST rebuild and return the mutated goal (200 + new ETag).
+  const r2 = await get(srv.url, path, { headers: { "If-None-Match": tag1 } });
+  assert.equal(r2.status, 200);
+  const tag2 = r2.headers.get("etag")!;
+  assert.notEqual(tag2, tag1);
+  assert.equal((await r2.json()).goal, "Mutated mid-build");
+  assert.equal(srv.stats.builds, 2);
+  assert.equal(srv.stats.cacheHits, 0);
+
+  // Subsequent poll hits the clean cached snapshot.
+  assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag2 } })).status, 304);
+  assert.equal(srv.stats.cacheHits, 1);
+
+  // Auth and Host checks still reject even when sending a matching ETag!
+  const authUrl = `http://127.0.0.1:${authSrv.port}/`;
+  const authed = await get(authUrl, path, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(authed.status, 200);
+  const authTag = authed.headers.get("etag")!;
+  const authed304 = await get(authUrl, path, { headers: { Authorization: `Bearer ${token}`, "If-None-Match": authTag } });
+  assert.equal(authed304.status, 304);
+
+  const unauthWithTag = await get(authUrl, path, { headers: { "If-None-Match": authTag } });
+  assert.equal(unauthWithTag.status, 401);
+
+  const badHostStatus = await new Promise<number>((resolve) => {
+    const fakeReq = {
+      method: "GET",
+      url: path,
+      headers: { host: "evil.example.com", "if-none-match": tag2 },
+    } as unknown as http.IncomingMessage;
+    let status = 0;
+    const fakeRes = {
+      writeHead(code: number) { status = code; return this; },
+      end() { resolve(status); return this; },
+    } as unknown as http.ServerResponse;
+    srv.server.emit("request", fakeReq, fakeRes);
+  });
+  assert.equal(badHostStatus, 403);
+});
+
 
 

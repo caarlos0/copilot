@@ -46,7 +46,8 @@ const run = promisify(execFile);
 const tailBytes = 256 * 1024;
 const maxTailBytes = 64 * 1024 * 1024;
 const lookBackMs = 60_000;
-const expireMs = 24 * 3_600_000;
+export const attentionExpireMs = 24 * 3_600_000;
+const expireMs = attentionExpireMs;
 
 // No hook payload and no session log holds the rows of a sandbox-bypass prompt: the CLI draws
 // them from runtime state. Its first row is always "approve once" (the sole choice that a click
@@ -121,10 +122,11 @@ export async function scanStamp(file: string, sessions: string[] = []) {
     .map((session) => join(sessionStateDirectory(), session, "events.jsonl"))];
   return (await Promise.all(paths.map(async (path) => {
     try {
-      const { size, mtimeMs } = await stat(path);
-      return `${size}:${mtimeMs}`;
+      const info = await stat(path, { bigint: true });
+      return `${info.dev.toString(36)}:${info.ino.toString(36)}:${info.size.toString(36)}:${info.mtimeNs.toString(36)}:${info.ctimeNs.toString(36)}`;
     } catch (error) {
-      if (errorCode(error) === "ENOENT") return "none";
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") return "none";
       throw error;
     }
   }))).join(",");

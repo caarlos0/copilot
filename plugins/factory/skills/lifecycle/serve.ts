@@ -14,17 +14,17 @@ import {
 } from "./factory-data.ts";
 import type { Factory, Worker } from "./factory-data.ts";
 import { archiveDirectory, attachmentsDirectory, readArchive } from "./archive.ts";
-import { resolveAttention, scanStamp, sendAnswer, sessionWakeState, wakePane } from "./attention.ts";
+import { attentionExpireMs, resolveAttention, scanStamp, sendAnswer, sessionWakeState, wakePane } from "./attention.ts";
 import type { AttentionItem } from "./attention.ts";
-import { resolveFactory, waiterExitRemainingMs, waiterPid } from "./broker.ts";
+import { eventsFile, resolveFactory, waiterExitRemainingMs, waiterPid } from "./broker.ts";
 import { ConflictError } from "./conflict.ts";
 import { lockOwner, lockPath } from "./gate.ts";
 import { update } from "./tasks.ts";
 import { decideProposal, scanProposals } from "./proposals.ts";
 import type { Proposal } from "./proposals.ts";
-import { registryFile, sessionStateDirectory } from "./sessions.ts";
+import { registryFile, sessionID, sessionStateDirectory } from "./sessions.ts";
 import { causeTaskId, causeTaskValues, dismissStop, scanStops, stopStatus } from "./stops.ts";
-import { factoryUsage } from "./usage.ts";
+import { factoryUsageWithProof } from "./usage.ts";
 import { candidates, readJSON, stateDirectories } from "./state-dir.ts";
 
 const factoryFile = /-factory\.json$/i;
@@ -61,14 +61,91 @@ function matchesImageSignature(buffer: Buffer, mime: string) {
 }
 
 type Options = { help?: boolean; directory?: string; port: string; host: string; token?: string };
+export type ServeHooks = {
+  now?: () => number;
+  onBeforeCommitSnapshot?: () => void | Promise<void>;
+};
 type Directory = { configured: string; directory: string };
-type Entry = { file: string; target: string; tag: string };
+type Entry = { file: string; target: string; tag: string; stamp: string };
 type Listing = Entry | { file: string; error: unknown };
 type Body = string | Buffer | object;
 type Json = Record<string, any>;
+type BriefDirEntryType = "file" | "dir" | "other";
+type BriefDirIndex = {
+  dirPath: string;
+  stamp: string;
+  status: "ok" | "missing" | "fallback";
+  entries: Map<string, BriefDirEntryType>;
+};
+type BriefIndex = {
+  rootsKey: string;
+  roots: [BriefDirIndex, BriefDirIndex][];
+  dirStamps: [string, string][];
+};
+type ViewSnapshot = {
+  file: string;
+  target: string;
+  factoryStamp: string;
+  brokerPath: string;
+  brokerStamp: string;
+  sessionStamps: [string, string][];
+  briefRootsKey: string;
+  briefDirStamps: [string, string][];
+  builtAt: number;
+  expiresAt: number | null;
+  tag: string;
+  bodyText: string;
+};
 
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
 const errorMessage = (error: unknown) => (error as Error).message;
+
+function formatStatStamp(info: {
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}) {
+  const kind = info.isFile() ? "f" : info.isDirectory() ? "d" : info.isSymbolicLink() ? "l" : "o";
+  return `${kind}:${info.dev.toString(36)}:${info.ino.toString(36)}:${info.size.toString(36)}:${info.mtimeNs.toString(36)}:${info.ctimeNs.toString(36)}`;
+}
+
+async function statFileStamp(path: string): Promise<string> {
+  try {
+    return formatStatStamp(await stat(path, { bigint: true }));
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    throw error;
+  }
+}
+
+async function lstatDirStamp(path: string): Promise<string> {
+  try {
+    return formatStatStamp(await lstat(path, { bigint: true }));
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    throw error;
+  }
+}
+
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R> | R): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const run = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+}
 
 const bracket = (host: string) => (host.includes(":") ? `[${host}]` : host);
 const isWildcard = (host: string) => host === "0.0.0.0" || host === "::";
@@ -160,6 +237,24 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
 
+  const started = await startServer(options);
+  if (!started.requireToken) {
+    console.log(`http://127.0.0.1:${started.port}/`);
+  } else {
+    const addresses = isWildcard(options.host) ? lanAddresses() : [options.host];
+    for (const addr of addresses.length ? addresses : ["127.0.0.1"]) {
+      console.log(`http://${bracket(addr)}:${started.port}/?token=${started.token}`);
+    }
+    console.log("The page uses plain HTTP. The token travels in clear text on this network. Use only a trusted network.");
+  }
+  process.on("SIGINT", () => started.server.close(() => { process.exitCode = 130; }));
+  process.on("SIGTERM", () => started.server.close());
+}
+
+export async function startServer(options: Options, hooks: ServeHooks = {}) {
+  const now = hooks.now ?? Date.now;
+  const stats = { builds: 0, cacheHits: 0, serializes: 0, compresses: 0 };
+
   // An explicit --directory means only that directory. Otherwise a file may live
   // in either state directory, and the first one that has it (the new one) wins.
   // A directory that does not exist yet is skipped, and found when it appears.
@@ -203,69 +298,112 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     throw new HttpError(404, `${value} is not in the state directory.`);
   }
 
-  // Parsed and validated factories by real path. The tag changes on every write
-  // (mtime, size and inode: the writers replace the file atomically).
-  const parsed = new Map<string, { tag: string; data: Factory }>();
+  // Parsed and validated factories by real path. The stamp changes on every write
+  // (dev, ino, size, mtimeNs, ctimeNs).
+  const parsed = new Map<string, { stamp: string; data: Factory }>();
 
   async function factoryTag(file: string | null): Promise<Entry> {
     if (!file || !factoryFile.test(file) || file.includes("/")) {
       throw new HttpError(400, "Choose a <owner.repo>-factory.json file.");
     }
     const target = await localFile(file);
-    const { mtimeNs, size, ino } = await stat(target, { bigint: true });
-    return { file, target, tag: `"${[mtimeNs, size, ino].map((value) => value.toString(36)).join("-")}"` };
+    const info = await stat(target, { bigint: true });
+    const tag = `"${[info.mtimeNs, info.size, info.ino].map((value) => value.toString(36)).join("-")}"`;
+    const stamp = formatStatStamp(info);
+    return { file, target, tag, stamp };
   }
 
-  async function readFactory({ file, target, tag }: Entry): Promise<Factory> {
+  async function readFactory({ file, target, stamp }: Entry): Promise<Factory> {
     const cached = parsed.get(target);
-    if (cached?.tag === tag) return cached.data;
+    if (cached?.stamp === stamp) return cached.data;
     const data: Factory = JSON.parse(await readFile(target, "utf8"));
     try {
       validate(data);
     } catch (error) {
       throw new HttpError(400, `${file}: ${errorMessage(error)}`);
     }
-    parsed.set(target, { tag, data });
+    parsed.set(target, { stamp, data });
     return data;
   }
 
   // One scan per file at a time, so two polls never record the same resolution twice. A scan is
-  // reused while the events log and the logs of the waiting sessions keep their size and time,
-  // for at most a minute: the pane check and the 24 hour expiry depend on Rex and the clock.
+  // reused while the factory, events log, and waiting session logs keep their stamps, before the
+  // next 24h expiry, and for at most a minute: the pane check depends on Rex.
   const scans = new Map<string, Promise<AttentionItem[]>>();
-  const scanned = new Map<string, { at: number; sessions: string[]; stamp: string; open: AttentionItem[] }>();
+  const scanned = new Map<string, {
+    at: number;
+    factoryStamp: string;
+    expiresAt: number | null;
+    sessions: string[];
+    stamp: string;
+    open: AttentionItem[];
+  }>();
   const scanTtlMs = 60_000;
-  function pendingAttention(target: string) {
+  function pendingAttention(target: string, factoryStamp?: string) {
     if (!scans.has(target)) {
       scans.set(target, (async () => {
+        const currentNow = now();
+        const effectiveFactoryStamp = factoryStamp ?? await statFileStamp(target);
         const last = scanned.get(target);
-        if (last && Date.now() - last.at < scanTtlMs && last.stamp === await scanStamp(target, last.sessions)) {
+        if (
+          last &&
+          last.factoryStamp === effectiveFactoryStamp &&
+          currentNow >= last.at &&
+          currentNow - last.at < scanTtlMs &&
+          (last.expiresAt === null || currentNow < last.expiresAt) &&
+          last.stamp === await scanStamp(target, last.sessions)
+        ) {
           return last.open;
         }
-        const { open } = await resolveAttention(target, { source: "attention" });
+        const preBrokerStamp = await statFileStamp(eventsFile(target));
+        const { open, resolved } = await resolveAttention(target, { source: "attention", now: currentNow });
         const sessions = [...new Set(open.map((item) => item.session))];
-        scanned.set(target, { at: Date.now(), sessions, stamp: await scanStamp(target, sessions), open });
+        const postBrokerStamp = await statFileStamp(eventsFile(target));
+        if (resolved.length === 0 && postBrokerStamp === preBrokerStamp) {
+          let expiresAt: number | null = null;
+          for (const item of open) {
+            const at = Date.parse(item.at);
+            if (Number.isFinite(at)) {
+              const boundary = at + attentionExpireMs + 1;
+              if (expiresAt === null || boundary < expiresAt) expiresAt = boundary;
+            }
+          }
+          scanned.set(target, {
+            at: currentNow,
+            factoryStamp: effectiveFactoryStamp,
+            expiresAt,
+            sessions,
+            stamp: await scanStamp(target, sessions),
+            open,
+          });
+        } else {
+          scanned.delete(target);
+        }
         return open;
       })().finally(() => scans.delete(target)));
     }
     return scans.get(target)!;
   }
 
-  // Open improve proposals, reread only when the events log changes size or time.
+  // Open improve proposals, reread only when the events log changes stamp.
   const proposalScans = new Map<string, { stamp: string; open: Proposal[] }>();
   async function openProposals(target: string) {
-    const stamp = await scanStamp(target);
-    if (proposalScans.get(target)?.stamp !== stamp) {
-      proposalScans.set(target, { stamp, open: (await scanProposals(target)).open });
-    }
-    return proposalScans.get(target)!.open;
+    const brokerPath = eventsFile(target);
+    const preStamp = await statFileStamp(brokerPath);
+    const cached = proposalScans.get(target);
+    if (cached?.stamp === preStamp) return cached.open;
+    const open = (await scanProposals(target)).open;
+    const postStamp = await statFileStamp(brokerPath);
+    if (postStamp === preStamp) proposalScans.set(target, { stamp: preStamp, open });
+    else proposalScans.delete(target);
+    return open;
   }
 
   // Stops of the last 30 days, newest first, at most 50.
   const stopWindowMs = 30 * 24 * 60 * 60 * 1000;
   const stopLimit = 50;
-  async function recentStops(target: string, data: Factory) {
-    const since = Date.now() - stopWindowMs;
+  async function recentStops(target: string, data: Factory, currentNow = now()) {
+    const since = currentNow - stopWindowMs;
     return (await scanStops(target, data))
       .filter((stop) => Date.parse(stop.at) >= since)
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
@@ -295,7 +433,95 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
   }
 
-  async function taskBriefs(file: string, data: Factory) {
+  const currentBriefRootsKey = () => directories.map(({ configured, directory }) => `${configured}\0${directory}`).join("\n");
+
+  async function indexBriefDir(dirPath: string): Promise<BriefDirIndex> {
+    let info;
+    try {
+      info = await lstat(dirPath, { bigint: true });
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { dirPath, stamp: "missing", status: "missing", entries: new Map() };
+      }
+      return { dirPath, stamp: "", status: "fallback", entries: new Map() };
+    }
+    const stamp = formatStatStamp(info);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return { dirPath, stamp, status: "fallback", entries: new Map() };
+    }
+    try {
+      const entries = new Map<string, BriefDirEntryType>();
+      for (const dirent of await readdir(dirPath, { withFileTypes: true })) {
+        if (dirent.isFile()) entries.set(dirent.name, "file");
+        else if (dirent.isDirectory()) entries.set(dirent.name, "dir");
+        else entries.set(dirent.name, "other");
+      }
+      return { dirPath, stamp, status: "ok", entries };
+    } catch {
+      return { dirPath, stamp, status: "fallback", entries: new Map() };
+    }
+  }
+
+  async function buildBriefIndex(): Promise<BriefIndex> {
+    const rootsKey = currentBriefRootsKey();
+    const roots = await Promise.all(directories.map(async ({ directory }): Promise<[BriefDirIndex, BriefDirIndex]> => [
+      await indexBriefDir(directory),
+      await indexBriefDir(join(directory, "briefs")),
+    ]));
+    const dirStamps: [string, string][] = [];
+    for (const [rootDir, briefsDir] of roots) {
+      dirStamps.push([rootDir.dirPath, rootDir.stamp], [briefsDir.dirPath, briefsDir.stamp]);
+    }
+    return { rootsKey, roots, dirStamps };
+  }
+
+  async function taskBriefsWithIndex(file: string, data: Factory, index: BriefIndex) {
+    const checked = new Map<string, { exists: boolean; cacheable: boolean }>();
+    let allCacheable = index.roots.every(([rootDir, briefsDir]) =>
+      rootDir.status !== "fallback" && briefsDir.status !== "fallback");
+
+    const probe = async (name: string): Promise<boolean> => {
+      const memo = checked.get(name);
+      if (memo) return memo.exists;
+      try {
+        checkBriefName(name);
+      } catch {
+        checked.set(name, { exists: false, cacheable: true });
+        return false;
+      }
+      const isSub = name.startsWith("briefs/");
+      const base = isSub ? name.slice("briefs/".length) : name;
+      const folderIndex = isSub ? 1 : 0;
+      for (const root of index.roots) {
+        const dir = root[folderIndex];
+        if (dir.status === "fallback") {
+          allCacheable = false;
+          const exists = await existingBrief(name);
+          checked.set(name, { exists, cacheable: false });
+          return exists;
+        }
+        if (dir.status === "missing") continue;
+        const kind = dir.entries.get(base);
+        if (kind === undefined) continue;
+        if (kind === "file") {
+          checked.set(name, { exists: true, cacheable: true });
+          return true;
+        }
+        if (kind === "dir") {
+          // Matches localFile: a non-file in an earlier root returns 403 and does not fall back.
+          checked.set(name, { exists: false, cacheable: true });
+          return false;
+        }
+        allCacheable = false;
+        const exists = await existingBrief(name);
+        checked.set(name, { exists, cacheable: false });
+        return exists;
+      }
+      checked.set(name, { exists: false, cacheable: true });
+      return false;
+    };
+
     const briefs: Record<string, Record<string, string>> = {};
     for (const task of data.tasks) {
       const roles: [string, string[]][] = Object.entries(task.workers)
@@ -303,38 +529,231 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
       roles.push(["task", [taskBriefName(task)]]);
       for (const [role, names] of roles) {
         for (const name of names) {
-          if (await existingBrief(name)) {
+          if (await probe(name)) {
             (briefs[task.id] ??= {})[role] = name;
             break;
           }
         }
       }
     }
-    return briefs;
+    return { briefs, cacheable: allCacheable };
+  }
+
+  // Bounded validated view+body+ETag snapshot cache keyed by (requested filename, real target).
+  const maxViewSnapshots = 32;
+  const viewSnapshots = new Map<string, ViewSnapshot>();
+  const viewBuilds = new Map<string, Promise<void>>();
+
+  function storeSnapshot(key: string, snapshot: ViewSnapshot) {
+    viewSnapshots.delete(key);
+    viewSnapshots.set(key, snapshot);
+    if (viewSnapshots.size > maxViewSnapshots) {
+      viewSnapshots.delete(viewSnapshots.keys().next().value as string);
+    }
+  }
+
+  async function isSnapshotValid(snapshot: ViewSnapshot, entry: Entry, currentNow: number): Promise<boolean> {
+    if (snapshot.factoryStamp !== entry.stamp) return false;
+    if (currentNow < snapshot.builtAt) return false;
+    if (snapshot.expiresAt !== null && currentNow >= snapshot.expiresAt) return false;
+    if (snapshot.briefRootsKey !== currentBriefRootsKey()) return false;
+    try {
+      if (await statFileStamp(snapshot.brokerPath) !== snapshot.brokerStamp) return false;
+      const dirStamps = await Promise.all(snapshot.briefDirStamps.map(([path]) => lstatDirStamp(path)));
+      for (let i = 0; i < dirStamps.length; i++) {
+        if (dirStamps[i] !== snapshot.briefDirStamps[i][1]) return false;
+      }
+      if (snapshot.sessionStamps.length > 0) {
+        const logStamps = await mapLimit(snapshot.sessionStamps, 8, ([path]) => statFileStamp(path));
+        for (let i = 0; i < logStamps.length; i++) {
+          if (logStamps[i] !== snapshot.sessionStamps[i][1]) return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function explicitSessionLogPaths(data: Factory, sessionDir: string): string[] {
+    const ids = new Set<string>();
+    for (const task of data.tasks) {
+      for (const worker of Object.values(task.workers)) {
+        if (!worker) continue;
+        const id = sessionID(worker.session);
+        if (id) ids.add(id);
+      }
+    }
+    return [...ids].map((id) => join(sessionDir, id, "events.jsonl"));
   }
 
   // Pending attention items, oldest first. They live in the events log and the session logs, so the
   // tag covers them too: a change there refreshes the browser even when the factory file is the same.
   // The scan also records the items it finds closed (answered, pane gone, expired), so they
   // clear without waiting for a reconcile run. Open improve proposals ride along as `proposals`, recorded stops as `stops`, and per task usage from the session logs as `usage`, and the existing worker briefs as `briefs`.
-  async function factoryView(entry: Entry) {
-    const attention = (await pendingAttention(entry.target))
+  async function buildFactoryView(entry: Entry, viewKey: string) {
+    stats.builds++;
+    const builtAt = now();
+    const brokerPath = eventsFile(entry.target);
+    let cacheable = true;
+    let preBrokerStamp = "";
+    try {
+      preBrokerStamp = await statFileStamp(brokerPath);
+    } catch {
+      cacheable = false;
+    }
+    const briefIndex = await buildBriefIndex();
+    const data = await readFactory(entry);
+    const sessionDir = sessionStateDirectory();
+    const preUsagePaths = explicitSessionLogPaths(data, sessionDir);
+    const preSessionStampMap = new Map<string, string>();
+    if (cacheable && preUsagePaths.length > 0) {
+      try {
+        const stamps = await mapLimit(preUsagePaths, 8, (path) => statFileStamp(path));
+        for (let i = 0; i < preUsagePaths.length; i++) preSessionStampMap.set(preUsagePaths[i], stamps[i]);
+      } catch {
+        cacheable = false;
+      }
+    }
+
+    const attention = (await pendingAttention(entry.target, entry.stamp))
       .map(({ id, session, kind, text, options, role, pane, rex_session, task, title, worker, at }) =>
         ({ id, session, kind, text, options, role, pane, rex_session: rex_session ?? null, task, title, worker, at }))
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    if (attention.some((item) => item.pane !== null)) cacheable = false;
+
     const proposals = await openProposals(entry.target);
-    const data = await readFactory(entry);
-    const stops = await recentStops(entry.target, data);
-    const usage = await factoryUsage(data, sessionStateDirectory(), {
+    const stops = await recentStops(entry.target, data, builtAt);
+    const { usage, proof: usageProof } = await factoryUsageWithProof(data, sessionDir, {
       registry: registryFile(entry.target),
       scanCacheMs: 5_000,
+      now,
     });
-    const briefs = await taskBriefs(entry.file, data);
+    if (!usageProof.cacheable) cacheable = false;
+
+    const { briefs, cacheable: briefsCacheable } = await taskBriefsWithIndex(entry.file, data, briefIndex);
+    if (!briefsCacheable) cacheable = false;
+
     const digest = createHash("sha1").update(JSON.stringify([attention, proposals, stops, usage, briefs])).digest("base64url");
-    return {
-      tag: `${entry.tag.slice(0, -1)}-${digest}"`,
-      body: async () => ({ ...(await readFactory(entry)), attention, proposals, stops, usage, briefs }),
+    const tag = `${entry.tag.slice(0, -1)}-${digest}"`;
+    stats.serializes++;
+    const bodyText = JSON.stringify({ ...data, attention, proposals, stops, usage, briefs });
+
+    let expiresAt: number | null = usageProof.refreshAt;
+    const minExpiry = (boundary: number) => {
+      if (expiresAt === null || boundary < expiresAt) expiresAt = boundary;
     };
+    for (const stop of stops) {
+      const at = Date.parse(stop.at);
+      if (Number.isFinite(at)) minExpiry(at + stopWindowMs + 1);
+    }
+    for (const item of attention) {
+      const at = Date.parse(item.at);
+      if (Number.isFinite(at)) minExpiry(at + attentionExpireMs + 1);
+    }
+
+    // Add any waiting attention session logs to the tracked session stamp set before post-check.
+    const allSessionPaths = new Set<string>(usageProof.files);
+    for (const item of attention) {
+      if (/^[\w-]+$/.test(item.session)) allSessionPaths.add(join(sessionDir, item.session, "events.jsonl"));
+    }
+    if (cacheable) {
+      const newPaths = [...allSessionPaths].filter((path) => !preSessionStampMap.has(path));
+      if (newPaths.length > 0) {
+        try {
+          const stamps = await mapLimit(newPaths, 8, (path) => statFileStamp(path));
+          for (let i = 0; i < newPaths.length; i++) preSessionStampMap.set(newPaths[i], stamps[i]);
+        } catch {
+          cacheable = false;
+        }
+      }
+    }
+
+    if (hooks.onBeforeCommitSnapshot) await hooks.onBeforeCommitSnapshot();
+
+    if (cacheable) {
+      try {
+        const postNow = now();
+        const postFactoryStamp = await statFileStamp(entry.target);
+        const postBrokerStamp = await statFileStamp(brokerPath);
+        const postDirStamps = await Promise.all(briefIndex.dirStamps.map(([path]) => lstatDirStamp(path)));
+        const dirsMatch = briefIndex.rootsKey === currentBriefRootsKey() &&
+          postDirStamps.every((stamp, index) => stamp === briefIndex.dirStamps[index][1]);
+        const trackedSessions = [...allSessionPaths];
+        const postSessionStamps = trackedSessions.length > 0
+          ? await mapLimit(trackedSessions, 8, (path) => statFileStamp(path))
+          : [];
+        const sessionsMatch = postSessionStamps.every((stamp, index) =>
+          stamp === preSessionStampMap.get(trackedSessions[index]));
+        if (
+          postNow >= builtAt &&
+          (expiresAt === null || postNow < expiresAt) &&
+          postFactoryStamp === entry.stamp &&
+          postBrokerStamp === preBrokerStamp &&
+          dirsMatch &&
+          sessionsMatch
+        ) {
+          storeSnapshot(viewKey, {
+            file: entry.file,
+            target: entry.target,
+            factoryStamp: entry.stamp,
+            brokerPath,
+            brokerStamp: preBrokerStamp,
+            sessionStamps: trackedSessions.map((path, index) => [path, postSessionStamps[index]]),
+            briefRootsKey: briefIndex.rootsKey,
+            briefDirStamps: briefIndex.dirStamps,
+            builtAt,
+            expiresAt,
+            tag,
+            bodyText,
+          });
+        } else {
+          viewSnapshots.delete(viewKey);
+        }
+      } catch {
+        viewSnapshots.delete(viewKey);
+      }
+    } else {
+      viewSnapshots.delete(viewKey);
+    }
+
+    return { tag, body: () => bodyText };
+  }
+
+  async function factoryView(file: string | null) {
+    await resolveDirectories();
+    let entry = await factoryTag(file);
+    let viewKey = `${entry.file}\0${entry.target}`;
+    const existing = viewSnapshots.get(viewKey);
+    if (existing && await isSnapshotValid(existing, entry, now())) {
+      storeSnapshot(viewKey, existing);
+      stats.cacheHits++;
+      return { entry, viewKey, tag: existing.tag, body: () => existing.bodyText };
+    }
+    const inflight = viewBuilds.get(viewKey);
+    if (inflight) {
+      await inflight.catch(() => undefined);
+      await resolveDirectories();
+      entry = await factoryTag(file);
+      viewKey = `${entry.file}\0${entry.target}`;
+      const refreshed = viewSnapshots.get(viewKey);
+      if (refreshed && await isSnapshotValid(refreshed, entry, now())) {
+        storeSnapshot(viewKey, refreshed);
+        stats.cacheHits++;
+        return { entry, viewKey, tag: refreshed.tag, body: () => refreshed.bodyText };
+      }
+    }
+    let built!: { tag: string; body: () => string };
+    const promise = buildFactoryView(entry, viewKey).then((result) => {
+      built = result;
+    });
+    viewBuilds.set(viewKey, promise);
+    try {
+      await promise;
+    } finally {
+      if (viewBuilds.get(viewKey) === promise) viewBuilds.delete(viewKey);
+    }
+    return { entry, viewKey, tag: built.tag, body: built.body };
   }
 
   async function loadFactory(file: string | null) {
@@ -429,6 +848,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
 
   // The latest compressed body per resource: a changed tag compresses once, not once per request.
   // The body is built only when the identity response or a new compression needs it.
+  const maxCompressed = 64;
   const compressed = new Map<string, { tag: string; gzip: Buffer }>();
 
   async function sendBody(
@@ -440,8 +860,11 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     let entry = compressed.get(key);
     if (entry?.tag !== tag) {
       const data = await body();
+      stats.compresses++;
       entry = { tag, gzip: gzipSync(typeof data === "object" && !Buffer.isBuffer(data) ? JSON.stringify(data) : data, { level: 1 }) };
+      compressed.delete(key);
       compressed.set(key, entry);
+      if (compressed.size > maxCompressed) compressed.delete(compressed.keys().next().value as string);
     }
     send(response, 200, entry.gzip, type, { ...headers, "Content-Encoding": "gzip" });
   }
@@ -1019,9 +1442,8 @@ p{margin:0;color:#f87171}
         const { entries, tag } = await listingTags();
         await sendTagged(request, response, "listing", tag, () => listFactories(entries));
       } else if (url.pathname === "/api/factory") {
-        const entry = await factoryTag(url.searchParams.get("file"));
-        const view = await factoryView(entry);
-        await sendTagged(request, response, `factory:${entry.target}`, view.tag, view.body);
+        const view = await factoryView(url.searchParams.get("file"));
+        await sendTagged(request, response, `factory:${view.viewKey}`, view.tag, view.body);
       } else if (url.pathname === "/api/artifact") {
         const file = url.searchParams.get("file");
         const data = await loadFactory(file);
@@ -1049,21 +1471,19 @@ p{margin:0;color:#f87171}
     server.listen(Number(options.port), options.host, () => ready(undefined));
   });
   const port = (server.address() as AddressInfo).port;
-  if (!requireToken) {
-    console.log(`http://127.0.0.1:${port}/`);
-  } else {
-    const addresses = isWildcard(options.host) ? lanAddresses() : [options.host];
-    for (const addr of addresses.length ? addresses : ["127.0.0.1"]) {
-      console.log(`http://${bracket(addr)}:${port}/?token=${token}`);
-    }
-    console.log("The page uses plain HTTP. The token travels in clear text on this network. Use only a trusted network.");
-  }
   server.on("close", () => {
     for (const timer of wakeTimers.values()) clearTimeout(timer);
     wakeTimers.clear();
   });
-  process.on("SIGINT", () => server.close(() => { process.exitCode = 130; }));
-  process.on("SIGTERM", () => server.close());
+  return {
+    server,
+    port,
+    url: `http://${bracket(options.host)}:${port}/`,
+    token,
+    requireToken,
+    stats,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
 }
 
 export function main(argv: string[]) {

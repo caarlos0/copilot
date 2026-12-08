@@ -45,6 +45,19 @@ type RuleInput = {
 export type FactoryUsageOptions = {
   registry?: string;
   scanCacheMs?: number;
+  now?: () => number;
+};
+
+export type UsageProof = {
+  cacheable: boolean;
+  files: string[];
+  refreshAt: number | null;
+};
+
+type LogReadResult = {
+  usage: Usage | null;
+  cacheable: boolean;
+  refreshAt: number | null;
 };
 
 // 1 AI credit = $0.01 (docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing).
@@ -58,7 +71,7 @@ const usdOf = (credits: number | null) => credits === null ? null : Math.round(c
 // factory file, so it is capped, and the oldest entry goes first, instead of tracking references.
 const cache = new Map<string, { stamp: string; at: number; usage: Usage | null }>();
 export const cacheSize = () => cache.size;
-const reading = new Map<string, Promise<Usage | null>>();
+const reading = new Map<string, Promise<LogReadResult>>();
 
 function remember(file: string, entry: { stamp: string; at: number; usage: Usage | null }) {
   cache.delete(file);
@@ -66,38 +79,50 @@ function remember(file: string, entry: { stamp: string; at: number; usage: Usage
   if (cache.size > maxCached) cache.delete(cache.keys().next().value as string);
 }
 
-async function readLog(file: string): Promise<Usage | null> {
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
+
+async function readLogWithProof(file: string, now: () => number = Date.now): Promise<LogReadResult> {
+  let info;
   try {
-    const { mtimeMs, size } = await stat(file);
-    if (size > maxLogBytes) return null;
-    const stamp = `${mtimeMs}-${size}`;
-    const hit = cache.get(file);
-    if (hit && (hit.stamp === stamp || Date.now() - hit.at < refreshMs)) return hit.usage;
-    if (!reading.has(file)) {
-      reading.set(file, measureFile(file).then((metrics) => {
-        const { usage } = metrics;
-        const credits = usage.nano_aiu > 0 ? Math.round(usage.nano_aiu / 1e7) / 100 : null;
-        const value = metrics.events === 0 ? null : {
-          models: usage.models,
-          credits,
-          usd: usdOf(credits),
-          input_tokens: usage.input_tokens,
-          output_tokens: usage.output_tokens,
-          active_minutes: metrics.wall_minutes,
-        };
-        remember(file, { stamp, at: Date.now(), usage: value });
-        return value;
-      }).finally(() => reading.delete(file)));
-    }
-    return await (reading.get(file) as Promise<Usage | null>);
-  } catch {
-    return null;
+    info = await stat(file, { bigint: true });
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return { usage: null, cacheable: true, refreshAt: null };
+    return { usage: null, cacheable: false, refreshAt: null };
   }
+  if (!info.isFile()) return { usage: null, cacheable: false, refreshAt: null };
+  if (info.size > BigInt(maxLogBytes)) return { usage: null, cacheable: true, refreshAt: null };
+  const stamp = `${info.dev.toString(36)}:${info.ino.toString(36)}:${info.size.toString(36)}:${info.mtimeNs.toString(36)}:${info.ctimeNs.toString(36)}`;
+  const hit = cache.get(file);
+  const current = now();
+  if (hit) {
+    if (hit.stamp === stamp) return { usage: hit.usage, cacheable: true, refreshAt: null };
+    if (current >= hit.at && current - hit.at < refreshMs) {
+      return { usage: hit.usage, cacheable: true, refreshAt: hit.at + refreshMs };
+    }
+  }
+  if (!reading.has(file)) {
+    reading.set(file, measureFile(file).then((metrics) => {
+      const { usage } = metrics;
+      const credits = usage.nano_aiu > 0 ? Math.round(usage.nano_aiu / 1e7) / 100 : null;
+      const value = metrics.events === 0 ? null : {
+        models: usage.models,
+        credits,
+        usd: usdOf(credits),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        active_minutes: metrics.wall_minutes,
+      };
+      remember(file, { stamp, at: now(), usage: value });
+      return { usage: value, cacheable: true, refreshAt: null };
+    }).catch(() => ({ usage: null, cacheable: false, refreshAt: null })).finally(() => reading.delete(file)));
+  }
+  return await (reading.get(file) as Promise<LogReadResult>);
 }
 
 export const sessionUsage = (session: unknown, directory: string) => {
   const id = sessionID(session);
-  return id === null ? null : readLog(join(directory, id, "events.jsonl"));
+  return id === null ? null : readLogWithProof(join(directory, id, "events.jsonl")).then((result) => result.usage);
 };
 
 function total(items: (Usage | null | undefined)[]): Usage | null {
@@ -156,11 +181,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
-export async function factoryUsage(
+export async function factoryUsageWithProof(
   data: { project?: string; updated_at?: string; tasks: (TaskInput & { id: string })[]; rules?: RuleInput[] },
   directory: string,
   options?: FactoryUsageOptions,
 ) {
+  const now = options?.now ?? Date.now;
   const claimed = new Set<string>();
   const targets: SessionTarget[] = [];
   const consider = (
@@ -196,8 +222,9 @@ export async function factoryUsage(
     consider(rule.worker, `rule:${rule.id}`, role, { rule: rule.id }, [], []);
   }
 
+  const activeInference = targets.some((target) => !target.frozen);
   const inferred = new Map<string, string>();
-  if (targets.some((target) => !target.frozen)) {
+  if (activeInference) {
     let registry: SessionEntry[] | null = [];
     if (options?.registry) {
       try {
@@ -224,10 +251,30 @@ export async function factoryUsage(
     }
   }
   const list = [...ids];
-  const results = await mapLimit(list, readers, (id) => sessionUsage(id, directory));
-  const measured = new Map(list.map((id, index) => [id, results[index]]));
+  const files = list.map((id) => join(directory, id, "events.jsonl"));
+  const results = await mapLimit(files, readers, (file) => readLogWithProof(file, now));
+  const measured = new Map(list.map((id, index) => [id, results[index].usage]));
   const read: Read = (id) => measured.get(id);
   const usage: Record<string, Awaited<ReturnType<typeof taskUsage>>> = {};
   for (const task of data.tasks) usage[task.id] = await taskUsage(task, directory, read, inferred);
-  return usage;
+  let refreshAt: number | null = null;
+  let allCacheable = !activeInference;
+  for (const result of results) {
+    if (!result.cacheable) allCacheable = false;
+    if (result.refreshAt !== null && (refreshAt === null || result.refreshAt < refreshAt)) {
+      refreshAt = result.refreshAt;
+    }
+  }
+  return {
+    usage,
+    proof: { cacheable: allCacheable, files, refreshAt } satisfies UsageProof,
+  };
+}
+
+export async function factoryUsage(
+  data: { project?: string; updated_at?: string; tasks: (TaskInput & { id: string })[]; rules?: RuleInput[] },
+  directory: string,
+  options?: FactoryUsageOptions,
+) {
+  return (await factoryUsageWithProof(data, directory, options)).usage;
 }
