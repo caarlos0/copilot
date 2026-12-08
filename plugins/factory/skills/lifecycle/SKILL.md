@@ -136,10 +136,14 @@ started. Do not create, select, or rename a Rex session.
 3. Open the first worker of a task as a background tab in that session:
    `rex window new -s "$REX_SESSION" --focus=false --json "$NAME" -c "$WORKER_DIR" -- COMMAND`,
    where `NAME` is the worker name from "Launch rules".
-   Open any later worker of the same task (such as a review worker beside an
-   implementation worker, or an implementation worker beside an existing review
-   worker) as a split pane in that same tab:
+   When you review a PR authored by the factory (a task with an existing
+   implementation worker), open the review pane in that same tab as a vertical
+   split (side-by-side, `--split=right`), never in a separate tab. Use the same
+   vertical split for any later worker of the same task (for example, an
+   implementation worker beside an existing review worker):
    `rex split -s "$REX_SESSION" -b "$TASK_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- COMMAND`.
+   Open an external PR given for review (no implementation worker yet) in its
+   own tab with `rex window new`.
    Record the returned pane ID (`.block_ids[0]`) and the window ID (`.window_id`
    for `rex window new`, or the shared window ID for `rex split`).
 4. After a restart, read `rex_session`. Check with `rex ls --json` that the
@@ -1225,8 +1229,10 @@ printf '%s\n' "$SOURCES" | jq -e --arg source "$SOURCE" 'any(.[]; .sourcePath ==
 rex window new -c "$WORKER_DIR" -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK=fix-login FACTORY_ROLE=implementation FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
 ```
 
-If the task already has an open review worker pane (for example a PR given for
-review), replace `rex window new ...` with
+If the task already has an open review worker pane (for example, an external PR
+given for review), open the implementation worker in that same tab as a vertical
+split (side-by-side, `--split=right`), not a new tab. Replace `rex window new ...`
+with
 `rex split -s "$REX_SESSION" -b "$REVIEW_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- ...`
 and record the returned `.block_ids[0]` pane with the shared window ID.
 
@@ -1331,19 +1337,21 @@ Launch a named Copilot worker in the PR worktree. Use `coding:caarlos0` and a
 read-only brief that explicitly invokes `cross-model-review`. Keep the model
 choice within the user's preferences and the resolved spend budget.
 
-Open the review worker as a split pane in the same Rex tab (window) as the
-implementation worker of the task, using `rex split` (not `rex window new`):
+When you review a PR authored by the factory (a task with an existing
+implementation worker), open the review pane in the same Rex tab (window) as
+the implementation worker as a vertical split (side-by-side, `--split=right`),
+never in a separate tab. Use `rex split` (not `rex window new`):
 
 ```sh
 rex split -s "$REX_SESSION" -b "$IMPL_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK="$TASK" FACTORY_ROLE=review FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
 ```
 
 Record the new pane ID (`.block_ids[0]`) and the shared window ID of the
-implementation worker in the factory file. If the task has no implementation
-worker yet (for example a PR given for review), open the review worker in its
-own tab with `rex window new`, and split any later implementation worker into
-that tab with `rex split`. The review worker also stays open until the task is
-merged and `resolved`, or until the user tells the factory to close it.
+implementation worker in the factory file. For an external PR given for review
+(no implementation worker yet), open the review worker in its own tab with
+`rex window new`, and split any later implementation worker into that tab as a
+vertical split (`--split=right`). The review worker also stays open until the
+task is merged and `resolved`, or until the user tells the factory to close it.
 
 The worker must never check out, switch, reset, or clean a shared
 implementation worktree. It reads the exact remote PR head, not uncommitted
@@ -1511,10 +1519,13 @@ NAME=$(node /abs/path/to/factory.mjs worker-name --role review --ref '#57' --sum
 # favicon: Add a dashboard favicon (implement)   (task ID, no issue)
 ```
 
-Use `rex window new` for the first worker of a task only, with the worker name
-as the tab label. Open any later worker of the same task (such as a review
-worker beside an implementation worker, or an implementation worker beside an
-existing review worker) with
+Use `rex window new` for the first worker of a task (including an external PR
+given for review with no implementation worker yet), with the worker name as the
+tab label. When you review a PR authored by the factory (a task with an existing
+implementation worker), open the review pane in that same tab as a vertical
+split (side-by-side, `--split=right`), never in a separate tab. Use the same
+vertical split for any later worker of the same task (such as an implementation
+worker beside an existing review worker):
 `rex split -s "$REX_SESSION" -b "$TASK_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- ...`
 in that same window, and record the new pane ID (`.block_ids[0]`) and the
 shared window ID. Verify the visible label. Pass the first message in the launch
