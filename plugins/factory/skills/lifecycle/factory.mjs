@@ -6671,6 +6671,680 @@ var init_pr_watch = __esm(() => {
   };
 });
 
+// plugins/factory/skills/lifecycle/land.ts
+var exports_land = {};
+__export(exports_land, {
+  main: () => main11
+});
+import { execFile as execFile4, execFileSync as execFileSync5, spawn as spawn4 } from "node:child_process";
+import { readFile as readFile8, realpath as realpath5 } from "node:fs/promises";
+import { resolve as resolve10 } from "node:path";
+import { parseArgs as parseArgs11, promisify as promisify4 } from "node:util";
+function emitResult(result) {
+  console.log(JSON.stringify(result));
+  if (result.status === "refused" || result.status === "error") {
+    if (result.reason)
+      console.error(result.reason);
+    return 1;
+  }
+  return 0;
+}
+function errorMessage3(error) {
+  if (error instanceof Error) {
+    const stderr = error.stderr;
+    if (typeof stderr === "string" && stderr.trim())
+      return stderr.trim().split(`
+`)[0];
+    return error.message.split(`
+`)[0];
+  }
+  return String(error);
+}
+function git5(cwd, ...args) {
+  return execFileSync5("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"]
+  }).trim();
+}
+function isAncestor2(cwd, commit, tip) {
+  try {
+    git5(cwd, "merge-base", "--is-ancestor", commit, tip);
+    return true;
+  } catch (error) {
+    if (error.status === 1)
+      return false;
+    throw error;
+  }
+}
+function currentBranch(cwd) {
+  try {
+    return git5(cwd, "symbolic-ref", "--quiet", "--short", "HEAD");
+  } catch {
+    return null;
+  }
+}
+async function gitCommonDir(cwd) {
+  const dir = git5(cwd, "rev-parse", "--git-common-dir");
+  return realpath5(resolve10(cwd, dir));
+}
+function runRootTests(root) {
+  return new Promise((resolveRun, rejectRun) => {
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn4(process.execPath, ["--test"], {
+      cwd: root,
+      env,
+      stdio: "ignore"
+    });
+    child.on("error", rejectRun);
+    child.on("close", (code, signal) => resolveRun({ code, signal }));
+  });
+}
+function taskUpdateBase(task, revision) {
+  const values = {
+    task: task.id,
+    "expected-revision": String(revision)
+  };
+  if (task.feedback)
+    values["feedback-id"] = task.feedback.id;
+  return values;
+}
+async function resolveMergedTask(file, task, revision, detailsPatch) {
+  const updated = await update(file, {
+    ...taskUpdateBase(task, revision),
+    state: "resolved",
+    resolution: "merged",
+    details: JSON.stringify(detailsPatch)
+  });
+  const saved = updated.tasks.find((item) => item.id === task.id);
+  return { state: saved.state, revision: saved.revision ?? 0 };
+}
+async function verifyPr(file, task, revision, expectedMergeCommit, dryRun, alreadyMerged, storedMergeCommit) {
+  const base = {
+    status: "error",
+    reason: null,
+    task: task.id,
+    kind: "pr",
+    head: null,
+    merge_commit: null,
+    verification: null,
+    test_status: "not-run",
+    state: task.state,
+    revision
+  };
+  let raw;
+  try {
+    const { stdout } = await execFileAsync("gh", ["pr", "view", task.pr, "--json", "state,mergeCommit,headRefOid"], {
+      encoding: "utf8",
+      timeout: 30000,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
+    });
+    raw = stdout;
+  } catch (error) {
+    return { ...base, status: "error", reason: `gh pr view failed: ${errorMessage3(error)}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ...base, status: "error", reason: "gh pr view returned invalid JSON." };
+  }
+  if (!isObject(parsed)) {
+    return { ...base, status: "error", reason: "gh pr view returned a non-object JSON payload." };
+  }
+  const data = parsed;
+  const head = isSha(data.headRefOid) ? data.headRefOid : null;
+  const mergeCommit = data.mergeCommit != null && isObject(data.mergeCommit) && isSha(data.mergeCommit.oid) ? data.mergeCommit.oid : null;
+  if (data.state !== "MERGED") {
+    return {
+      ...base,
+      status: "refused",
+      reason: `PR state is ${typeof data.state === "string" ? data.state : "unknown"}, not MERGED.`,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+  if (!mergeCommit) {
+    return {
+      ...base,
+      status: "refused",
+      reason: "GitHub PR mergeCommit.oid is missing or invalid.",
+      head,
+      verification: "github"
+    };
+  }
+  if (!head) {
+    return {
+      ...base,
+      status: "refused",
+      reason: "GitHub PR headRefOid is missing or invalid.",
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+  if (expectedMergeCommit && expectedMergeCommit !== mergeCommit) {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Expected merge commit ${expectedMergeCommit}, but GitHub reported ${mergeCommit}.`,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+  if (alreadyMerged) {
+    if (storedMergeCommit !== mergeCommit) {
+      return {
+        ...base,
+        status: "refused",
+        reason: `Task is already resolved as merged with ${storedMergeCommit ?? "missing merge_commit"}, which conflicts with GitHub merge commit ${mergeCommit}.`,
+        head,
+        merge_commit: mergeCommit,
+        verification: "github"
+      };
+    }
+    return {
+      ...base,
+      status: "already_verified",
+      reason: null,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+  if (dryRun) {
+    return {
+      ...base,
+      status: "dry_run",
+      reason: null,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+  try {
+    const saved = await resolveMergedTask(file, task, revision, { merge_commit: mergeCommit });
+    return {
+      ...base,
+      status: "verified",
+      reason: null,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github",
+      state: saved.state,
+      revision: saved.revision
+    };
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Failed to update factory state: ${errorMessage3(error)}`,
+      head,
+      merge_commit: mergeCommit,
+      verification: "github"
+    };
+  }
+}
+async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, alreadyMerged, storedMergeCommit) {
+  const base = {
+    status: "error",
+    reason: null,
+    task: task.id,
+    kind: "local",
+    head: null,
+    merge_commit: null,
+    verification: null,
+    test_status: "not-run",
+    state: task.state,
+    revision
+  };
+  let root;
+  try {
+    root = await realpath5(git5(process.cwd(), "rev-parse", "--show-toplevel"));
+  } catch (error) {
+    return { ...base, status: "error", reason: `Cannot find repository root: ${errorMessage3(error)}` };
+  }
+  const branch = defaultBranch(root);
+  if (!branch) {
+    return { ...base, status: "error", reason: "Could not determine local default branch." };
+  }
+  let localTip;
+  try {
+    localTip = git5(root, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`);
+  } catch (error) {
+    return { ...base, status: "error", reason: `Cannot resolve refs/heads/${branch}: ${errorMessage3(error)}` };
+  }
+  if (!isSha(localTip)) {
+    return { ...base, status: "error", reason: `Resolved refs/heads/${branch} is not a valid commit SHA.` };
+  }
+  let headSha;
+  if (task.head) {
+    if (!isSha(task.head)) {
+      return { ...base, status: "refused", reason: "Task head is not a valid 40-character commit SHA." };
+    }
+    headSha = task.head;
+  } else if (task.worktree?.path) {
+    let rootCommon;
+    let worktreeCommon;
+    try {
+      rootCommon = await gitCommonDir(root);
+      worktreeCommon = await gitCommonDir(task.worktree.path);
+    } catch (error) {
+      return {
+        ...base,
+        status: "refused",
+        reason: `Cannot inspect task worktree ${task.worktree.path}: ${errorMessage3(error)}`
+      };
+    }
+    if (worktreeCommon !== rootCommon) {
+      return {
+        ...base,
+        status: "refused",
+        reason: `Task worktree ${task.worktree.path} does not belong to repository ${root}.`
+      };
+    }
+    try {
+      const resolvedHead = git5(task.worktree.path, "rev-parse", "--verify", "HEAD^{commit}");
+      if (!isSha(resolvedHead)) {
+        return { ...base, status: "refused", reason: "Task worktree HEAD is not a valid commit SHA." };
+      }
+      headSha = resolvedHead;
+    } catch (error) {
+      return {
+        ...base,
+        status: "refused",
+        reason: `Cannot resolve task worktree HEAD: ${errorMessage3(error)}`
+      };
+    }
+  } else {
+    return { ...base, status: "refused", reason: "Local task has no head and no worktree path." };
+  }
+  try {
+    git5(root, "rev-parse", "--verify", `${headSha}^{commit}`);
+  } catch {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Commit ${headSha} does not exist in local repository.`,
+      head: headSha,
+      verification: "local-ancestry"
+    };
+  }
+  let ancestor;
+  try {
+    ancestor = isAncestor2(root, headSha, localTip);
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Git ancestry check failed: ${errorMessage3(error)}`,
+      head: headSha,
+      verification: "local-ancestry"
+    };
+  }
+  if (!ancestor) {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Commit ${headSha} is not an ancestor of refs/heads/${branch} (${localTip}).`,
+      head: headSha,
+      verification: "local-ancestry"
+    };
+  }
+  const mergeCommit = headSha;
+  if (expectedMergeCommit && expectedMergeCommit !== mergeCommit) {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Expected merge commit ${expectedMergeCommit}, but landed head is ${mergeCommit}.`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  if (alreadyMerged && storedMergeCommit !== mergeCommit) {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Task is already resolved as merged with ${storedMergeCommit ?? "missing merge_commit"}, which conflicts with landed head ${mergeCommit}.`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  if (currentBranch(root) !== branch) {
+    return {
+      ...base,
+      status: "refused",
+      reason: `Repository root must be checked out on ${branch} before running tests.`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  let dirtyBefore;
+  try {
+    dirtyBefore = git5(root, "status", "--porcelain");
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Cannot check repository status: ${errorMessage3(error)}`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  if (dirtyBefore !== "") {
+    return {
+      ...base,
+      status: "refused",
+      reason: "Repository root has uncommitted changes; clean it before verifying.",
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  let testRun;
+  try {
+    testRun = await runRootTests(root);
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Failed to run root tests: ${errorMessage3(error)}`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry"
+    };
+  }
+  const at = new Date().toISOString();
+  if (testRun.code !== 0 || testRun.signal !== null) {
+    const landTest = {
+      status: "failed",
+      tip: localTip,
+      exit_code: testRun.code,
+      signal: testRun.signal ?? null,
+      at
+    };
+    const failDetail = testRun.signal ? `signal ${testRun.signal}` : `exit code ${testRun.code}`;
+    let state = task.state;
+    let nextRevision = revision;
+    if (!dryRun && !alreadyMerged) {
+      try {
+        const updated = await update(file, {
+          ...taskUpdateBase(task, revision),
+          details: JSON.stringify({ land_test: landTest })
+        });
+        const saved = updated.tasks.find((item) => item.id === task.id);
+        state = saved.state;
+        nextRevision = saved.revision ?? 0;
+      } catch (error) {
+        return {
+          ...base,
+          status: "error",
+          reason: `Root tests failed (${failDetail}), and saving details.land_test failed: ${errorMessage3(error)}`,
+          head: headSha,
+          merge_commit: mergeCommit,
+          verification: "local-ancestry",
+          test_status: "failed"
+        };
+      }
+    }
+    return {
+      ...base,
+      status: "refused",
+      reason: `Root tests failed (${failDetail}) on ${branch} (${localTip}).`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "failed",
+      state,
+      revision: nextRevision
+    };
+  }
+  let tipAfter;
+  let dirtyAfter;
+  try {
+    tipAfter = git5(root, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`);
+    dirtyAfter = git5(root, "status", "--porcelain");
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Cannot recheck repository after tests: ${errorMessage3(error)}`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "inconclusive"
+    };
+  }
+  if (currentBranch(root) !== branch || tipAfter !== localTip || dirtyAfter !== "") {
+    return {
+      ...base,
+      status: "refused",
+      reason: "Repository branch, tip, or working tree changed during root tests.",
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "inconclusive"
+    };
+  }
+  if (alreadyMerged) {
+    return {
+      ...base,
+      status: "already_verified",
+      reason: null,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "passed"
+    };
+  }
+  if (dryRun) {
+    return {
+      ...base,
+      status: "dry_run",
+      reason: null,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "passed"
+    };
+  }
+  const landTest = {
+    status: "passed",
+    tip: localTip,
+    exit_code: 0,
+    signal: null,
+    at
+  };
+  try {
+    const saved = await resolveMergedTask(file, task, revision, {
+      merge_commit: mergeCommit,
+      land_test: landTest
+    });
+    return {
+      ...base,
+      status: "verified",
+      reason: null,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "passed",
+      state: saved.state,
+      revision: saved.revision
+    };
+  } catch (error) {
+    return {
+      ...base,
+      status: "error",
+      reason: `Failed to update factory state: ${errorMessage3(error)}`,
+      head: headSha,
+      merge_commit: mergeCommit,
+      verification: "local-ancestry",
+      test_status: "passed"
+    };
+  }
+}
+async function main11(argv) {
+  const [subcommand, ...rest] = argv;
+  if (subcommand === "-h" || subcommand === "--help") {
+    console.log(usage7);
+    process.exitCode = 0;
+    return;
+  }
+  if (subcommand !== "verify") {
+    console.error(`${subcommand ? `Unknown land subcommand "${subcommand}".` : "Missing land subcommand."}
+
+${usage7}`);
+    process.exitCode = 2;
+    return;
+  }
+  let fileArg;
+  let taskId;
+  let expectedMergeCommit;
+  let runTests = false;
+  let dryRun = false;
+  try {
+    const { values, positionals } = parseArgs11({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        task: { type: "string" },
+        "merge-commit": { type: "string" },
+        "run-tests": { type: "boolean" },
+        "dry-run": { type: "boolean" }
+      },
+      allowPositionals: true
+    });
+    if (values.help) {
+      console.log(usage7);
+      process.exitCode = 0;
+      return;
+    }
+    if (positionals.length !== 1 || !positionals[0]) {
+      throw new Error("Exactly one factory FILE is required.");
+    }
+    if (!values.task || !values.task.trim()) {
+      throw new Error("--task ID is required.");
+    }
+    if (values["merge-commit"] !== undefined && !isSha(values["merge-commit"])) {
+      throw new Error("--merge-commit must be a full 40-character lowercase commit SHA.");
+    }
+    fileArg = positionals[0];
+    taskId = values.task;
+    expectedMergeCommit = values["merge-commit"];
+    runTests = values["run-tests"] === true;
+    dryRun = values["dry-run"] === true;
+  } catch (error) {
+    console.error(`${errorMessage3(error)}
+Run with --help for usage.`);
+    process.exitCode = 2;
+    return;
+  }
+  const file = resolve10(fileArg);
+  let factory;
+  try {
+    const parsed = JSON.parse(await readFile8(file, "utf8"));
+    if (!isObject(parsed))
+      throw new Error("Factory file must contain a JSON object.");
+    validate(parsed);
+    factory = parsed;
+  } catch (error) {
+    process.exitCode = emitResult({
+      status: "error",
+      reason: `Cannot load factory file: ${errorMessage3(error)}`,
+      task: taskId,
+      kind: null,
+      head: null,
+      merge_commit: null,
+      verification: null,
+      test_status: "not-run",
+      state: null,
+      revision: null
+    });
+    return;
+  }
+  const task = factory.tasks.find((item) => item.id === taskId);
+  if (!task) {
+    process.exitCode = emitResult({
+      status: "refused",
+      reason: `Unknown task: ${taskId}`,
+      task: taskId,
+      kind: null,
+      head: null,
+      merge_commit: null,
+      verification: null,
+      test_status: "not-run",
+      state: null,
+      revision: null
+    });
+    return;
+  }
+  const revision = task.revision ?? 0;
+  const earlyRefusal = (reason, kind = null) => emitResult({
+    status: "refused",
+    reason,
+    task: task.id,
+    kind,
+    head: null,
+    merge_commit: null,
+    verification: null,
+    test_status: "not-run",
+    state: task.state,
+    revision
+  });
+  if (task.feedback && task.feedback.acknowledged_id !== task.feedback.id) {
+    process.exitCode = earlyRefusal("Task has pending dashboard feedback. Acknowledge it before verifying landing.");
+    return;
+  }
+  if (task.state === "resolved" && task.resolution?.outcome !== "merged") {
+    process.exitCode = earlyRefusal(`Task is already resolved with outcome ${task.resolution?.outcome ?? "unknown"}.`);
+    return;
+  }
+  const alreadyMerged = task.state === "resolved" && task.resolution?.outcome === "merged";
+  const storedMergeCommit = task.details != null && isObject(task.details) && isSha(task.details.merge_commit) ? task.details.merge_commit : null;
+  const hasPr = typeof task.pr === "string" && task.pr.trim() !== "";
+  if (hasPr) {
+    if (runTests) {
+      process.exitCode = earlyRefusal("--run-tests applies only to local tasks, not PR tasks.", "pr");
+      return;
+    }
+    process.exitCode = emitResult(await verifyPr(file, task, revision, expectedMergeCommit, dryRun, alreadyMerged, storedMergeCommit));
+    return;
+  }
+  if (task.issue === null) {
+    process.exitCode = emitResult(await verifyLocal(file, task, revision, expectedMergeCommit, dryRun, alreadyMerged, storedMergeCommit));
+    return;
+  }
+  process.exitCode = earlyRefusal("Task has no PR and is not a local task (issue must be null).");
+}
+var execFileAsync, shaPattern, usage7 = `Verify a task landing and resolve the task as merged.
+
+Usage: node factory.mjs land verify FILE --task ID [--merge-commit SHA] [--run-tests] [--dry-run]
+
+Options:
+  --task ID             Task ID to verify (required)
+  --merge-commit SHA    Expected full 40-character lowercase merge commit SHA
+  --run-tests           Run repository root tests for a local task (default for local; rejected for PRs)
+  --dry-run             Run verification probes without writing factory state or events
+  -h, --help            Show this help
+
+PR tasks verify on GitHub with gh pr view.
+Local tasks (issue === null and no PR) verify ancestry in the local default branch
+from the primary repository checkout and run node --test at the repository root.
+
+Exit: 0 verified, already_verified, or dry_run; 1 refused or error; 2 usage error.`, isSha = (value) => typeof value === "string" && shaPattern.test(value);
+var init_land = __esm(() => {
+  init_default_branch();
+  init_factory_data();
+  init_tasks();
+  execFileAsync = promisify4(execFile4);
+  shaPattern = /^[a-f0-9]{40}$/;
+});
+
 // plugins/factory/hooks/shell.ts
 function extractSubstitutions(text, subs) {
   for (let i = 0;i < text.length; i++) {
@@ -6917,11 +7591,11 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main11
+  main: () => main12
 });
 import { existsSync as existsSync5, realpathSync as realpathSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename7, dirname as dirname8, join as join13, resolve as resolve10, sep } from "node:path";
+import { basename as basename7, dirname as dirname8, join as join13, resolve as resolve11, sep } from "node:path";
 function unwrapInner(seg) {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -6962,10 +7636,10 @@ function writeRoots() {
     join13(process.env.COPILOT_HOME || join13(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
-  return roots.flatMap((r) => [resolve10(r), real3(resolve10(r))]);
+  return roots.flatMap((r) => [resolve11(r), real3(resolve11(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve10(process.env.TMPDIR || tmpdir2()) : resolve10(homedir6());
+  return name === "TMPDIR" ? resolve11(process.env.TMPDIR || tmpdir2()) : resolve11(homedir6());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
@@ -6986,7 +7660,7 @@ function denyEscape(raw, suggested) {
     reason: `${raw} leaves the working directory. Use the absolute path ${suggested} instead.`
   };
 }
-function escapeDecision(raw, cwd, curDir = resolve10(cwd)) {
+function escapeDecision(raw, cwd, curDir = resolve11(cwd)) {
   const parentMatch = raw.match(PARENT_SEG);
   if (!parentMatch || parentMatch.index === undefined)
     return null;
@@ -6995,14 +7669,14 @@ function escapeDecision(raw, cwd, curDir = resolve10(cwd)) {
     if (m.index !== undefined && m.index > parentMatch.index) {
       const base = varBase(m[1] || m[2]);
       const rest = raw.slice(m.index + m[0].length).replace(/^\/+/, "");
-      return denyEscape(raw, rest ? resolve10(base, rest) : base);
+      return denyEscape(raw, rest ? resolve11(base, rest) : base);
     }
   }
-  const root = resolve10(cwd);
+  const root = resolve11(cwd);
   const realRoot = real3(root);
   const expanded = expandLeadingVar(raw);
-  const fromCwd = resolve10(root, expanded);
-  const fromCur = resolve10(curDir, expanded);
+  const fromCwd = resolve11(root, expanded);
+  const fromCur = resolve11(curDir, expanded);
   if (isInsideRoot(fromCwd, root, realRoot) && isInsideRoot(fromCur, root, realRoot))
     return null;
   return denyEscape(raw, fromCur);
@@ -7040,7 +7714,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve10(homedir6());
+      state.curDir = resolve11(homedir6());
       return null;
     }
     if (target === "-")
@@ -7048,7 +7722,7 @@ function checkSegment(seg, cwd, state) {
     const hit = escapeDecision(target, cwd, state.curDir);
     if (hit)
       return hit;
-    state.curDir = resolve10(state.curDir, expandLeadingVar(target));
+    state.curDir = resolve11(state.curDir, expandLeadingVar(target));
     return null;
   }
   const isFactoryCli = (cmd === "node" || cmd === "bun") && words.find((w, idx) => idx > 0 && !w.startsWith("-"))?.endsWith("factory.mjs");
@@ -7110,7 +7784,7 @@ function checkSegment(seg, cwd, state) {
   }
   return null;
 }
-function bashEscape(script, cwd, startDir = resolve10(cwd)) {
+function bashEscape(script, cwd, startDir = resolve11(cwd)) {
   const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
@@ -7154,7 +7828,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve10(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
+  return rawTargets(tool, args).map((p) => resolve11(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
 }
 function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -7195,7 +7869,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   }
   return null;
 }
-function main11(_argv) {
+function main12(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -7295,7 +7969,7 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main12
+  main: () => main13
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
@@ -7413,7 +8087,7 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main12(_argv) {
+async function main13(_argv) {
   try {
     await run4();
   } catch {}
@@ -7430,7 +8104,7 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main13
+  main: () => main14
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
@@ -7533,7 +8207,7 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main13(_argv) {
+async function main14(_argv) {
   try {
     await run5();
   } catch {}
@@ -7553,10 +8227,10 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main14,
+  main: () => main15,
   parseGhPrCommand: () => parseGhPrCommand
 });
-import { execFileSync as execFileSync5 } from "node:child_process";
+import { execFileSync as execFileSync6 } from "node:child_process";
 import { readFileSync as readFileSync6 } from "node:fs";
 import { basename as basename9 } from "node:path";
 function parseSegment(segment) {
@@ -7691,7 +8365,7 @@ function viewPr(cwd, ref, repo) {
     args.push("--repo", repo);
   args.push("--json", "number,title,url");
   try {
-    const raw = execFileSync5("gh", args, {
+    const raw = execFileSync6("gh", args, {
       cwd,
       encoding: "utf8",
       timeout: 1e4,
@@ -7789,7 +8463,7 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main14(_argv) {
+async function main15(_argv) {
   try {
     await run6();
   } catch {}
@@ -7845,7 +8519,8 @@ var commands2 = {
   shot: () => Promise.resolve().then(() => (init_shot(), exports_shot)),
   archive: () => Promise.resolve().then(() => (init_archive(), exports_archive)),
   "session-metrics": () => Promise.resolve().then(() => (init_session_metrics(), exports_session_metrics)),
-  "pr-watch": () => Promise.resolve().then(() => (init_pr_watch(), exports_pr_watch))
+  "pr-watch": () => Promise.resolve().then(() => (init_pr_watch(), exports_pr_watch)),
+  land: () => Promise.resolve().then(() => (init_land(), exports_land))
 };
 var hooks = {
   guard: () => Promise.resolve().then(() => (init_guard(), exports_guard)),
@@ -7853,7 +8528,7 @@ var hooks = {
   stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
   "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
-var usage7 = `Run a factory command.
+var usage8 = `Run a factory command.
 
 Usage: node factory.mjs COMMAND [ARGS]
 
@@ -7870,15 +8545,17 @@ Commands:
   archive clean FILE        Delete old task artifacts
   session-metrics FILE      Count the events of the factory sessions
   pr-watch                  Watch a pull request
+  land verify FILE --task ID
+                            Verify a PR or local landing and resolve the task as merged
   hook guard|attention|stop|pr-title
                             Run a Copilot hook (the payload comes on stdin)
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main15(argv) {
+async function main16(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
-    (name === undefined ? console.error : console.log)(usage7);
+    (name === undefined ? console.error : console.log)(usage8);
     process.exitCode = name === undefined ? 2 : 0;
     return;
   }
@@ -7899,10 +8576,10 @@ async function main15(argv) {
   if (!load) {
     console.error(`Unknown command "${name}".
 
-${usage7}`);
+${usage8}`);
     process.exitCode = 2;
     return;
   }
   await (await load()).main(rest);
 }
-await main15(process.argv.slice(2));
+await main16(process.argv.slice(2));

@@ -15,6 +15,7 @@ const commands: Record<string, Command> = {
   archive: () => import("./archive.ts"),
   "session-metrics": () => import("./session-metrics.ts"),
   "pr-watch": () => import("./pr-watch.ts"),
+  land: () => import("./land.ts"),
 };
 
 const hooks: Record<string, Command> = {
@@ -41,6 +42,8 @@ Commands:
   archive clean FILE        Delete old task artifacts
   session-metrics FILE      Count the events of the factory sessions
   pr-watch                  Watch a pull request
+  land verify FILE --task ID
+                            Verify a PR or local landing and resolve the task as merged
   hook guard|attention|stop|pr-title
                             Run a Copilot hook (the payload comes on stdin)
 

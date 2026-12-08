@@ -340,8 +340,9 @@ task state, worker status and IDs, worktree and branch, full head, and merge
 outcome. Record newly found work before you act on it. Repair every mismatch
 with `factory.mjs write`. Do not assume that a pane, branch, result, or merge is
 finished from an old record. For a task without an issue that is merged into
-the default branch, verify the ancestry and merge commit. Then resolve it as
-`merged` with the full SHA in `details.merge_commit`. Keep unknown work intact
+the default branch, run `factory.mjs land verify` from the primary repository
+checkout to verify ancestry, run root tests, store `details.merge_commit`, and
+resolve it as `merged`. Keep unknown work intact
 and blocked until you can identify its task. A refused write stops the sweep
 until you reread the file and resolve the drift.
 
@@ -841,8 +842,8 @@ ID.
 | Review has findings for the current head | `implementation`, with `--reviewed-head` |
 | Review finds no defects on the current head | stay in `review`; implementation runs Lever's landing checks |
 | New head pushed in `review` | stay in `review`; clear `merge` (the helper does it) |
-| PR merged on GitHub | `resolved` (`merged`) |
-| Task without an issue merged locally into the default branch | `resolved` (`merged`), with the merge commit SHA in `details.merge_commit` |
+| PR merged on GitHub | run `factory.mjs land verify` to confirm and resolve as `merged` |
+| Task without an issue merged locally into the default branch | run `factory.mjs land verify` from the primary checkout to verify ancestry, run root tests, store `details.merge_commit`, and resolve as `merged` |
 | PR closed without a merge | `blocked`; keep the panes |
 | Worker blocked on a user decision or outside action | `blocked` with its reason. Put `class` and `owner` in the `--blocker` JSON. For a user decision you MUST pass the choices in the `--blocker` JSON as `options`. Mark one choice `recommended`. Add a `state` when a choice implies one. The dashboard shows them in the Unblock popup. Never write "(recommended)" in a label; set the `recommended` flag. The blocker text stays neutral. The Unblock popup shows the `reason` alone. Write it self-contained: what is necessary, why, and what each option does. Never refer to chat, a result file, or "above". |
 | Worker blocked on a worker-fixable cause | stay in the state; send a follow-up now |
@@ -1731,16 +1732,17 @@ commit into its file before another action.
 On a `pr.merged` event, the factory never trusts the event alone. It does these
 steps in order, in the same turn:
 
-1. Verify on GitHub: `gh pr view URL --json state,mergeCommit`. The state must
-   be `MERGED`, and `mergeCommit.oid` must equal `data.merge_commit`. If not,
-   ignore the event, record the mismatch, and re-arm. `factory.mjs reconcile` stays
-   the backstop.
+1. Run `node factory.mjs land verify "$FILE" --task ID --merge-commit DATA_MERGE_COMMIT`.
+   It verifies on GitHub (`gh pr view`) that `state` is `MERGED` and
+   `mergeCommit.oid` equals `data.merge_commit`, then resolves the task as
+   `merged` with `details.merge_commit`. If it refuses or errors, ignore the
+   event, record the mismatch, and re-arm. `factory.mjs reconcile` stays the
+   backstop.
 2. Mirror the final result of the worker (`merged: true`) with `factory.mjs write`.
-3. Write `resolved` with outcome `merged` and `details.merge_commit`.
-4. Close the worker and review panes (see "Release panes").
-5. Plan and remove an eligible worktree with `factory.mjs worktree delete NAME`, under the
+3. Close the worker and review panes (see "Release panes").
+4. Plan and remove an eligible worktree with `factory.mjs worktree delete NAME`, under the
    rules in "Release panes".
-6. Re-arm the waiter.
+5. Re-arm the waiter.
 
 A missed or lost `pr.merged` costs only time. On the next wake, the reconcile
 sweep finds the merged PR, the complete result, and the merged worktree.
@@ -1765,14 +1767,17 @@ For a task without an issue or PR, the implementation worker rebases its branch
 onto the default branch. Then it lands the branch with a local `git merge --ff-only` into
 the default branch, after the same `may_merge` check on the exact `head`. There
 is no GitHub verification. If `--ff-only` refuses because the default branch
-moved, the worker rebases again. The factory never creates a merge commit. Verify
-the landing with `git merge-base --is-ancestor HEAD_SHA DEFAULT_BRANCH`. Store the
-landed head SHA in `details.merge_commit`, then resolve the task as `merged`.
+moved, the worker rebases again. The factory never creates a merge commit.
 
 After every local `git merge --ff-only` landing, the coordinator runs
-`node --test` at the repository root and records the result with `factory.mjs write`.
-If the default branch is red, never run `git reset` on it: a reset drops other
-landed commits. Send the worker a follow-up, or create a fix or revert task.
+`node factory.mjs land verify "$FILE" --task ID` from the primary repository
+checkout. It checks that the landed head is an ancestor of the local default
+branch, confirms the checkout is clean on that branch, runs `node --test` at
+the repository root with `GIT_CONFIG_GLOBAL=/dev/null`, and resolves the task
+as `merged` with `details.merge_commit` and `details.land_test`. If tests fail,
+it records `details.land_test` and keeps the task open without resetting.
+Never run `git reset` on the default branch: a reset drops other landed
+commits. Send the worker a follow-up, or create a fix or revert task.
 
 **Landing queue:** overlapping tasks land one at a time. After each landing,
 send the "main moved, rebase" follow-up only to the task that lands next, not to

@@ -26,6 +26,7 @@ const commands: [string[], number, RegExp][] = [
   [["archive"], 2, /Usage: node factory\.mjs archive clean/],
   [["session-metrics", "--help"], 0, /Measure Copilot sessions/],
   [["pr-watch", "--help"], 0, /Usage: node factory\.mjs pr-watch/],
+  [["land", "--help"], 0, /Verify a task landing/],
 ];
 
 for (const [args, status, text] of commands) {
