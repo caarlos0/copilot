@@ -2999,26 +2999,30 @@
         status.hidden = true;
         status.setAttribute("role", "status");
         const buttons = [];
-        const addAction = (label, action, onClick) => {
+        const addAction = (label, action, title, onClick) => {
           const button = element("button", label, "stop-action");
           button.type = "button";
+          button.title = title;
           button.dataset.action = action;
           button.addEventListener("click", onClick);
           buttons.push(button);
           return button;
         };
-        if (task) addAction("Open task", "open-task", () => openTask(stop.task));
+        if (task) addAction("Open", "open-task", "Open the task linked to this stop.", () => openTask(stop.task));
         if (stop.class === "user-decision") {
-          if (task?.state === "blocked") addAction("Unblock task", "unblock-task", () => openMove(task));
-          else if (stop.cause_task) addAction("Open cause task", "open-cause", () => openTask(stop.cause_task));
+          if (task?.state === "blocked") {
+            addAction("Unblock", "unblock-task", "Open the Unblock dialog for this task.", () => openMove(task));
+          } else if (stop.cause_task) {
+            addAction("Open cause", "open-cause", "Open the task tracking the cause of this stop.", () => openTask(stop.cause_task));
+          }
         } else {
           if (stop.cause === "blocked" && task?.state === "blocked") {
-            addAction("Unblock task", "unblock-task", () => openMove(task));
+            addAction("Unblock", "unblock-task", "Open the Unblock dialog for this task.", () => openMove(task));
           }
           if (stop.cause_task) {
-            addAction("Open cause task", "open-cause", () => openTask(stop.cause_task));
+            addAction("Open cause", "open-cause", "Open the task tracking the cause of this stop.", () => openTask(stop.cause_task));
           } else {
-            addAction("Create cause task", "create-cause", () => runRowAction({
+            addAction("Create cause", "create-cause", "Create a task to track the cause of this stop.", () => runRowAction({
               endpoint: "/api/stops/cause-task",
               body: { stop_id: stop.stop_id },
               box, buttons, status,
@@ -3027,7 +3031,7 @@
             }));
           }
         }
-        addAction("Dismiss", "dismiss", () => runRowAction({
+        addAction("Dismiss", "dismiss", "Hide this stop without changing its task.", () => runRowAction({
           endpoint: "/api/stops/dismiss",
           body: { stop_id: stop.stop_id },
           box, buttons, status,
@@ -3087,6 +3091,7 @@
 
         const dismissAll = element("button", "Dismiss all", "stop-action");
         dismissAll.type = "button";
+        dismissAll.title = "Hide all stops in this group without changing their tasks.";
         dismissAll.dataset.action = "dismiss-group";
         const status = element("p", null, "muted");
         status.hidden = true;

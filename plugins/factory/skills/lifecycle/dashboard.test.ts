@@ -2957,18 +2957,42 @@ test("the stops link counts open stops, renders cards without None, links text, 
   );
   assert.doesNotMatch(second.textContent, /\bNone\b/, "Empty fields are hidden, never None.");
   const action = (card: Json, name: string) => card.querySelectorAll(".stop-action").find((button: Json) => button.dataset.action === name);
+  const actionMeta = (card: Json) => card.querySelectorAll(".stop-action").map((button: Json) => [button.textContent, button.title]);
   assert.deepEqual(
-    second.querySelectorAll(".stop-action").map((button: Json) => button.textContent),
-    ["Create cause task", "Dismiss"],
+    actionMeta(first),
+    [
+      ["Open", "Open the task linked to this stop."],
+      ["Open cause", "Open the task tracking the cause of this stop."],
+      ["Dismiss", "Hide this stop without changing its task."],
+    ],
   );
   assert.deepEqual(
-    third.querySelectorAll(".stop-action").map((button: Json) => button.textContent),
-    ["Open task", "Unblock task", "Dismiss"],
-    "A user-decision stop links to Unblock task instead of Create cause task.",
+    actionMeta(second),
+    [
+      ["Create cause", "Create a task to track the cause of this stop."],
+      ["Dismiss", "Hide this stop without changing its task."],
+    ],
+  );
+  assert.deepEqual(
+    actionMeta(third),
+    [
+      ["Open", "Open the task linked to this stop."],
+      ["Unblock", "Open the Unblock dialog for this task."],
+      ["Dismiss", "Hide this stop without changing its task."],
+    ],
+    "A user-decision stop links to Unblock instead of Create cause.",
+  );
+  assert.equal(
+    action(quietGroup.querySelector(".stop-group-head"), "dismiss-group").title,
+    "Hide all stops in this group without changing their tasks.",
+  );
+  assert.equal(
+    action(blockedGroup.querySelector(".stop-group-head"), "dismiss-group").title,
+    "Hide all stops in this group without changing their tasks.",
   );
 
   await action(third, "unblock-task").fire("click");
-  assert.equal(ui.get("move-dialog").open, true, "Unblock task opens the Unblock popup.");
+  assert.equal(ui.get("move-dialog").open, true, "Unblock opens the Unblock popup.");
   ui.get("move-dialog").open = false;
 
   const create = action(second, "create-cause");
@@ -2988,7 +3012,7 @@ test("the stops link counts open stops, renders cards without None, links text, 
   assert.match(first.textContent, /Dismissed\./);
 
   await action(first, "open-cause").fire("click");
-  assert.equal(ui.run("location.hash"), "#implementation", "Open cause task opens that task.");
+  assert.equal(ui.run("location.hash"), "#implementation", "Open cause opens that task.");
 
   // Blocked stops split into separate groups by blocker class, and Dismiss all dismisses each stop in its group.
   show([
@@ -3006,6 +3030,15 @@ test("the stops link counts open stops, renders cards without None, links text, 
     "blocked:approval",
     "blocked:none",
   ]);
+  assert.deepEqual(
+    actionMeta(groups[2].querySelector(".stop-group-list").children[0]),
+    [
+      ["Open", "Open the task linked to this stop."],
+      ["Unblock", "Open the Unblock dialog for this task."],
+      ["Create cause", "Create a task to track the cause of this stop."],
+      ["Dismiss", "Hide this stop without changing its task."],
+    ],
+  );
   assert.match(groups[3].querySelector(".stop-group-head").textContent, /blockedNo class1Dismiss all/);
 
   posts.length = 0;
