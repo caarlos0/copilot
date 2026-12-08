@@ -12,6 +12,11 @@ pull request that you did not check in this run.
 Use the `gh-cli` skill for queries, required-check watching, and failure logs.
 In a batch, process other ready pull requests instead of waiting on one.
 
+Use the bundled `dependencies.ts` for collection and approved batch execution.
+Run it with Node.js 24.2 or newer. Resolve its path from this skill's directory,
+not the repository being reviewed. It needs `gh` with an authenticated account.
+Scripts collect evidence and execute decisions; the model owns the risk review.
+
 The checks are the same for every dependency bot. Only the discovery query and
 the place that holds the update metadata change. See "Which bots".
 
@@ -35,7 +40,8 @@ CREATE TABLE IF NOT EXISTS dependabot_prs (
   url TEXT PRIMARY KEY,
   repo TEXT, number INTEGER, title TEXT,
   bot TEXT,       -- dependabot | renovate | pre-commit-ci | ...
-  state TEXT,     -- pending | merged | skipped | blocked | failed
+  head TEXT,      -- reviewed head SHA from the saved snapshot
+  state TEXT,     -- pending | queued | merged | skipped | blocked | failed
   reason TEXT,
   checked_at TEXT
 );
@@ -61,9 +67,7 @@ the author login, where the update metadata lives, and the branch prefix.
 **Renovate has no commit metadata block.** Its versions live in a markdown
 table in the pull request body, next to a `<!--renovate-debug:...-->` comment:
 
-```bash
-gh pr view NUMBER -R REPO --json body -q .body
-```
+Read `body` in the saved PR snapshot; do not fetch it again.
 
 That table is generated at the same time as the diff, but it is still a
 summary. The rule below does not change: **read the diff.**
@@ -79,76 +83,45 @@ Two Renovate-only things to watch:
 
 ## Collect
 
-`gh search prs` takes only one `--author`, and a second flag silently replaces
-the first. Use the search API instead, where a repeated `author:` qualifier
-means OR.
-
-**Run one query for each owner.** `org:` covers an organization and `user:`
-covers a personal account; they are not interchangeable, and a separate query
-keeps the 100-item page limit and any error for each owner separate. These are
-the discovery commands for this skill. Run them as-is:
+Run one collection command. `SCRIPT` is the absolute path to this skill's
+`dependencies.ts`; `RUN` is a new, non-existing directory under `$TMPDIR`.
+Keep the directory until the run ends.
 
 ```bash
-BOTS='is:pr is:open draft:false author:app/dependabot author:app/renovate author:app/pre-commit-ci'
-
-gh api -X GET search/issues -f per_page=100 \
-  -f q="org:goreleaser $BOTS" \
-  --jq '.items[] | "\(.user.login)\t\(.html_url)\t\(.title)"'
-
-gh api -X GET search/issues -f per_page=100 \
-  -f q="user:caarlos0 $BOTS" \
-  --jq '.items[] | "\(.user.login)\t\(.html_url)\t\(.title)"'
+node "$SCRIPT" list --output "$RUN"
 ```
 
-Collect both into `urls.txt` for the parallel fetch below:
+The script searches each default owner, paginates, deduplicates URLs, and saves
+the full PR JSON (including body and commits) and diff. It refuses incomplete
+searches and checks that the head and base stayed unchanged during collection.
+An existing output directory is an error, so collection cannot overwrite a
+reviewed revision. A failed collection can leave partial artifacts; do not
+execute that batch. Use a new directory for the next collection.
 
-```bash
-for owner in org:goreleaser user:caarlos0; do
-  gh api -X GET search/issues -f per_page=100 \
-    -f q="$owner $BOTS" --jq '.items[].html_url'
-done > urls.txt
-```
+Stdout is JSONL, one object per PR: `url`, `head`, `title`, `author`,
+`mergeable`, `mergeState`, `files`, `changes`, `checks`, `snapshot`, and `patch`.
+`changes` holds exact removed/added lines grouped by non-lockfile path. These
+lines show old/new versions (or action SHAs) without sending lockfiles, commit
+bodies, or PR descriptions to the model. The saved diff includes lockfiles.
+`checks` is a discovery summary, not proof of required-check success.
 
-Each query returns at most 100 items for each page. Compare the line count
-with `total_count` and paginate with `-f page=2` when it is larger.
+Review the compact changes first. Group identical dependency/version pairs
+across PRs and research each upstream transition once. Keep project-specific
+impact, CI, changed-file, and lockfile checks per PR. Read the saved full diff
+for each PR before a merge decision, including new install scripts and changes
+that the summary cannot explain. Deleted files and unsupported/binary formats
+can have no `changes` entry; the `files` list and saved diff remain authoritative.
 
-Keep the `q` value on one line. A newline inside it makes the search API reject
-the whole query with `422 Validation Failed`.
-
-Add a self-hosted bot with a plain `author:renovate-bot` (no `app/` prefix,
-because it is a normal account).
-
-**Do not trust `is_bot`.** In `gh search prs` output, `dependabot[bot]` reports
-`is_bot: false`. Match on the login instead.
-
-Insert the results into the ledger, recording which bot opened each one.
-
-Use single quotes for every SQL string. SQLite rejects a double-quoted literal
-that does not name a column, and the whole insert fails.
-
-Fetch the facts for all of them in parallel, then triage from one table
-instead of one round trip per pull request. Write the worker to a file: on
-macOS, `xargs -I` combined with `-n 1` and a long inline `sh -c` fails with
-`command line cannot be assembled, too long`.
-
-```bash
-cat > fetch.sh <<'EOF'
-#!/bin/sh
-gh pr view "$1" --json number,url,author,isDraft,mergeable,mergeStateStatus,\
-files,commits,statusCheckRollup > "out/$(echo "$1" | tr '/:' '__').json" 2>&1
-EOF
-chmod +x fetch.sh
-xargs -P 8 -I{} ./fetch.sh {} < urls.txt
-```
+Add only user-named owners with repeated `--owner org:NAME` or
+`--owner user:NAME`. Add a known self-hosted bot with `--bot renovate-bot`.
+Do not widen either list without a reason. Insert each result and its head SHA
+into the ledger. Match bots by login, not `is_bot`.
 
 ## Check each pull request
 
-Get the facts in one call:
-
-```bash
-gh pr view URL --json number,author,isDraft,mergeable,mergeStateStatus,\
-reviewDecision,files,commits,statusCheckRollup
-```
+Use the saved snapshot and diff instead of fetching the same facts again.
+The merge command refreshes readiness before each mutation. A changed head or
+base requires a new collection and review; never replace the saved SHA by hand.
 
 The commit body holds the metadata in the `updated-dependencies:` block:
 `dependency-name`, `dependency-version`, `dependency-type`, and `update-type`.
@@ -158,14 +131,10 @@ information in the pull request body instead (see "Which bots").
 **The metadata can disagree with the diff. The diff wins.** The bot rebases and
 the summary goes stale. One pull request declared
 `dependency-version: 5.24.0` and `update-type: version-update:semver-minor`
-while `gh pr diff` showed `5.22.0` to `6.0.0`. Another declared
+while the diff showed `5.22.0` to `6.0.0`. Another declared
 `dependency-version: 10.0.1` while the workflow comment still read `# v6.6.1`
 and the real old pin was `v8.2.0`: three different answers, and only the diff
-was right. Read the diff before you call a bump minor:
-
-```bash
-gh pr diff NUMBER -R REPO -- package.json go.mod
-```
+was right. Read the saved diff before you call a bump minor.
 
 For a pinned action, the comment after the SHA is decoration and can be stale.
 Resolve the SHA itself:
@@ -401,31 +370,40 @@ Merge only a pull request that passed every check above. A red check is
 acceptable only when it is not required and you showed that the bump did not
 cause it.
 
-Use the method that the repository permits:
+Use `autonomy-dial` before execution. Put only URLs that passed this run's
+review and authority check in the command. Do not pipe discovery into merge.
 
 ```bash
-gh repo view REPO --json squashMergeAllowed,mergeCommitAllowed
-gh pr merge NUMBER -R REPO --squash --delete-branch
+node "$SCRIPT" merge --snapshot "$RUN" --dry-run URL URL
+node "$SCRIPT" merge --snapshot "$RUN" URL URL
 ```
 
-Prefer squash. Use `--merge` when squash is not permitted. Never rebase.
+The script validates every URL against its saved snapshot before any mutation.
+For each PR it refreshes the head/base, draft/conflict state, archive status,
+actual base-branch rules and required checks. Unreadable rules block execution.
+Required-workflow rules need manual readiness verification and block the script.
+It posts an approval bound to the reviewed SHA, then uses squash (or merge if
+squash is disabled) with `--match-head-commit`. For a required merge queue it
+checks the configured method and uses `enqueuePullRequest` with `expectedHeadOid`.
+It rechecks the head/base after approval. It never uses admin bypass,
+rebase, branch deletion, or unrequested auto-merge.
 
-`--delete-branch` fails with `Cannot use -d or --delete-branch when merge queue
-enabled`. Drop the flag for those repositories.
+Dry-run performs the same readiness checks without approval or merge. It does
+not replace the model's risk checks. The head guard does not lock the base
+branch; GitHub still enforces current branch rules at merge time. A sibling
+merge can change the base and require a fresh review for remaining PRs.
 
-`--auto` is only useful when the repository has `allow_auto_merge`. Otherwise
-it merges at once:
+Stdout is JSONL with `url`, `state`, and, on success, `head`. States are
+`planned` (dry-run only), `merged`, `queued`, or `failed`. Mutation results also
+include `approved`; failure results include `error`. Approval followed by merge
+failure is a partial operation, not success. The command continues other URLs
+and exits 1 if any fail; exit 2 means invalid command syntax. Exit 0 can mean
+queued, so inspect each state. Do not retry an uncertain mutation without
+checking GitHub first. Diagnostics go to stderr.
 
-```bash
-gh api repos/REPO --jq .allow_auto_merge
-```
-
-**`gh pr merge` prints nothing when it succeeds, and it can fail silently in a
-loop. Always verify:**
-
-```bash
-gh pr view NUMBER -R REPO --json state,mergedAt
-```
+Record `queued` separately from `merged`, and do not resubmit it. When a run
+owns monitoring, use `gh wait --merge URL` and confirm the final state before
+reporting it as merged. Otherwise report queued as unfinished work.
 
 `Base branch was modified` means the bot replaced the pull request while you
 worked. Dependabot closes the old one with "Looks like these dependencies are
@@ -437,8 +415,8 @@ new pull request from the start:
 gh pr list -R REPO --author app/dependabot --state open --json number,title
 ```
 
-Update the ledger after every merge. A failed merge is `state='failed'` with
-the error text as the reason.
+Update the ledger from each result. A failed merge is `state='failed'` with
+the error text as the reason, including whether approval already succeeded.
 
 **Watch what your own merges did.** A merged bump can break the default branch
 even when the pull request was green, because a workflow may not run on pull
@@ -459,6 +437,7 @@ One line for each pull request, grouped by result:
 
 - **Merged**: repository, dependency, and version change. Mark the ones that
   close an advisory, and name the GHSA.
+- **Queued**: reviewed head awaiting merge; do not count it as merged.
 - **Blocked**: the single reason, and the evidence for it.
 - **Skipped**: an archived repository, or a superseded pull request.
 - **Failed**: the error.
