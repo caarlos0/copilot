@@ -67,7 +67,7 @@ const SKIP_VALUE_FLAGS: Record<string, Set<string>> = {
   zsh: new Set(["-c"]),
 };
 
-const FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message"]);
+const FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message", "--purpose", "--name"]);
 const TWO_ARG_SKIP_FLAGS: Record<string, Set<string>> = {
   jq: new Set(["--arg", "--argjson"]),
 };

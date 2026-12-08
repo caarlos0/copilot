@@ -293,7 +293,7 @@ test("skips when the worker name is already in sync or the session belongs to a 
   assert.deepEqual(await readEvents(), []);
 });
 
-test("updates name when dashboard feedback is acknowledged and still emits when pending", async (t) => {
+test("updates name when dashboard feedback is acknowledged and skips emit when persistence fails", async (t) => {
   const feedbackHistory = [
     { state: "implementation", at: "2026-05-01T12:00:00.000Z", source: "dashboard", feedback_id: "fb-1", note: "Keep it small" },
   ];
@@ -318,12 +318,12 @@ test("updates name when dashboard feedback is acknowledged and still emits when 
       output: "https://github.com/owner/repo/pull/60\n<exited with exit code 0>",
     }),
   );
-  assert.equal(out.status, 0, out.stderr);
-  // Factory file write is skipped because feedback is pending, but the event still fires.
+  assert.equal(out.status, 0);
+  assert.equal(out.stdout, "");
+  assert.match(out.stderr, /pr-title: failed to persist worker name:/);
+  // Factory file write failed because feedback is pending, so worker.renamed is not emitted.
   assert.equal((await readFactory()).tasks[0].workers.implementation.name, "#42: Fix login redirect (implement)");
-  const renamed = (await readEvents()).filter((e: any) => e.type === "worker.renamed");
-  assert.equal(renamed.length, 1);
-  assert.equal(renamed[0].data.name, "#60: Pending feedback title (implement)");
+  assert.deepEqual(await readEvents(), []);
 });
 
 test("hooks.json bash wrapper runs the hook for a worker gh pr command and skips other sessions", async (t) => {

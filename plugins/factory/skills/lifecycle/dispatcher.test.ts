@@ -17,15 +17,22 @@ async function directory(t: TestContext) {
 // Each command answers with its own module's text, so a wrong route fails here.
 const commands: [string[], number, RegExp][] = [
   [["write", "--help"], 0, /Create or update a factory\.json/],
+  [["brief", "--help"], 0, /Generate a worker brief/],
+  [["owner", "--help"], 0, /Manage the owner lock/],
   [["broker", "--help"], 0, /Factory event broker/],
+  [["result", "--help"], 0, /Validate, publish, or apply a worker result/],
   [["reconcile"], 1, /Usage: node factory\.mjs reconcile/],
   [["serve", "--help"], 0, /Serve the factory dashboard/],
   [["worktree", "--help"], 0, /Usage:/],
+  [["worker", "--help"], 0, /Manage factory workers/],
+  [["worker", "launch", "--help"], 0, /Launch a factory worker in Rex/],
+  [["worker", "rename", "--help"], 0, /Usage: node factory\.mjs worker rename/],
   [["worker-name"], 1, /unknown role/],
   [["shot", "--help"], 0, /Screenshot the factory dashboard/],
   [["archive"], 2, /Usage: node factory\.mjs archive clean/],
   [["session-metrics", "--help"], 0, /Measure Copilot sessions/],
   [["pr-watch", "--help"], 0, /Usage: node factory\.mjs pr-watch/],
+  [["land", "--help"], 0, /Verify a task landing/],
 ];
 
 for (const [args, status, text] of commands) {
@@ -48,6 +55,15 @@ test("an unknown hook exits 2", () => {
   const { status, stderr } = run(["hook", "nope"]);
   assert.equal(status, 2);
   assert.match(stderr, /Unknown hook "nope"/);
+});
+
+test("unknown or missing worker subcommand exits 2", () => {
+  const none = run(["worker"]);
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /Manage factory workers/);
+  const unknown = run(["worker", "nope"]);
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /Unknown worker command "nope"/);
 });
 
 test("no command exits 2 and --help exits 0, both with the command list", () => {

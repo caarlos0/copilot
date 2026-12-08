@@ -59,15 +59,16 @@ result or event.
 `write_agent` tools for factory work. Every worker, including backlog,
 discovery, and improve workers, is a Copilot session in a Rex tab (or a vertical
 split pane in the task's tab for later workers of the same task) with a brief, a
-result file, and `factory.mjs broker emit`. Generate worker briefs and private
-instructions with `factory.mjs brief`, and launch workers with
-`factory.mjs worker launch`. When you review a PR authored by the factory (a
-task with an existing implementation worker), `factory.mjs worker launch` opens
-the review worker in the same tab as the implementation worker as a vertical
-split (`--split=right`), never in a separate tab. External PRs given for review
-(no implementation worker yet) open in their own tab. Implementation and review
-panes stay open until the task is merged and `resolved`, or until the user tells
-the factory to close them.
+result file, and `factory.mjs result publish` (legacy `factory.mjs broker emit`
+remains compatible). Generate worker briefs and private instructions with
+`factory.mjs brief`, launch workers with `factory.mjs worker launch`, and apply
+task results with `factory.mjs result apply`. When you review a PR authored by
+the factory (a task with an existing implementation worker), `factory.mjs worker
+launch` opens the review worker in the same tab as the implementation worker as
+a vertical split (`--split=right`), never in a separate tab. External PRs given
+for review (no implementation worker yet) open in their own tab. Implementation
+and review panes stay open until the task is merged and `resolved`, or until the
+user tells the factory to close them.
 
 All waiting (both the factory waiter and worker waits) happens in a background
 task (async bash, `mode: "async"`). Never wait in a sync shell call, never in

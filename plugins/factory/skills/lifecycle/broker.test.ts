@@ -761,3 +761,91 @@ test("wait writes a short-lived exit marker on clean exit, clears it on new clai
   assert.equal(await closed, 143);
   assert.equal(await recentWaiterExit(f.factory), false);
 });
+
+test("--coordinator excludes all five preset sources plus explicit exclusions, advances cursor, and keeps dashboard/worker wakes", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.factory, JSON.stringify({ status: "paused", tasks: [], rules: [] }));
+
+  const emitRaw = (type: string, source: string, data: unknown, task?: string) => {
+    const args = ["emit", f.factory, type, "--source", source, "--data", JSON.stringify(data)];
+    if (task) args.push("--task", task);
+    const out = f.run(...args);
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+
+  // Seed all five preset excluded sources + one custom excluded source.
+  emitRaw("task.moved", "coordinator", { to: "review" }, "t1");
+  emitRaw("attention.requested", "attention", { session: "s1", kind: "permission", text: "ok?" });
+  emitRaw("attention.resolved", "reconcile", { session: "s1" });
+  emitRaw("improve.proposed", "improve", {
+    rule: "self-improve", change: "limit", title: "Cap", evidence: "x", recommended: "accept", proposal_id: "p1", result: "r.json",
+  });
+  emitRaw("stop.recorded", "stops", { stop_id: "st1", cause: "blocked", class: "user-decision" });
+  emitRaw("task.updated", "custom", { revision: 1 }, "t1");
+
+  // Timeout with only excluded records still advances cursor to end of log.
+  const quiet = await (await f.wait("--coordinator", "--since", "0", "--exclude-source", "custom", "--timeout", "0.2"))();
+  assert.equal(quiet.timeout, true);
+  assert.deepEqual(quiet.events, []);
+  assert.equal(quiet.cursor, String((await stat(f.log)).size));
+
+  // Dashboard and worker events still wake in order after excluded events.
+  const dash = emitRaw("improve.decided", "dashboard", { proposal_id: "p1", decision: "accepted" });
+  emitRaw("attention.resolved", "reconcile", { session: "s2" });
+  const worker = f.emit("worker.result", { source: "worker" });
+  const woken = await (await f.wait("--coordinator", "--since", quiet.cursor, "--exclude-source", "custom", "--timeout", "5"))();
+  assert.deepEqual(woken.events.map(({ id, type, source }) => [id, type, source]), [
+    [dash.id, "improve.decided", "dashboard"],
+    [worker.id, "worker.result", "worker"],
+  ]);
+  assert.equal(woken.cursor, String((await stat(f.log)).size));
+});
+
+test("--coordinator enables due events, --no-due suppresses rule.due and reconcile.due regardless of order, and flags are wait-only", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.factory, JSON.stringify({
+    status: "active",
+    tasks: [],
+    rules: [{ id: "backlog", enabled: true, kind: "backlog", every: "1h", last_run_at: "2020-01-01T00:00:00Z" }],
+  }));
+
+  // Wait-only enforcement.
+  for (const args of [
+    ["cursor", f.factory, "--coordinator"],
+    ["cursor", f.factory, "--no-due"],
+    ["armed", f.factory, "--coordinator"],
+    ["emit", f.factory, "task.moved", "--task", "t1", "--data", '{"to":"review"}', "--coordinator"],
+    ["emit", f.factory, "task.moved", "--task", "t1", "--data", '{"to":"review"}', "--no-due"],
+  ]) {
+    assert.equal(f.run(...args).status, 2, args.join(" "));
+  }
+
+  // --coordinator wakes for rule.due.
+  const dueOut = await (await f.wait("--coordinator", "--timeout", "5"))();
+  assert.deepEqual(dueOut.events.map(({ type, source, data }) => [type, source, data]), [
+    ["rule.due", "broker", { rules: ["backlog"] }],
+  ]);
+
+  // --no-due suppresses rule.due regardless of flag order, including with explicit --due.
+  for (const flags of [
+    ["--coordinator", "--no-due", "--timeout", "0.2"],
+    ["--no-due", "--coordinator", "--timeout", "0.2"],
+    ["--coordinator", "--due", "--no-due", "--timeout", "0.2"],
+    ["--due", "--no-due", "--timeout", "0.2"],
+  ]) {
+    const out = await (await f.wait(...flags))();
+    assert.equal(out.timeout, true, flags.join(" "));
+    assert.deepEqual(out.events, [], flags.join(" "));
+  }
+
+  // Deterministic reconcile.due coverage under coordinator exclusions: enabled when due=true, suppressed when due=false.
+  const { coordinatorExcludeSources, waitForEvents } = await import("./broker.ts");
+  await writeAtomic(f.factory, JSON.stringify({ status: "active", tasks: [], rules: [] }));
+  const recOut = await waitForEvents(f.factory, { exclude: [...coordinatorExcludeSources], due: true, reconcile: 100, timeout: 5 });
+  assert.deepEqual(recOut.events.map(({ type, source }) => [type, source]), [["reconcile.due", "broker"]]);
+
+  const noDueRec = await waitForEvents(f.factory, { exclude: [...coordinatorExcludeSources], due: false, reconcile: 50, timeout: 0.25 });
+  assert.equal(noDueRec.timeout, true);
+  assert.deepEqual(noDueRec.events, []);
+});

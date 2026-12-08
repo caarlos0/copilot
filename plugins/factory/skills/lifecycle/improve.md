@@ -146,8 +146,9 @@ If you use `session_store_sql`, obey these rules:
    no change. If the cause is outside the factory (for example a CI outage), say
    so and propose nothing. Put the other causes of steps 4 and 5 in `findings`, with
    the grant that you considered.
-7. **Write the result** (below), atomically. Write a temporary file in the same
-   directory, then rename it. End with the result path.
+7. **Publish the result** (below). Write a draft JSON file in `$TMPDIR` and run
+   `node factory.mjs result publish FACTORY_FILE --rule RULE_ID --role improve --input "$TMPDIR/<draft>.json"`.
+   End with the result path.
 
 ## Change kinds
 

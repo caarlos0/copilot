@@ -14,7 +14,7 @@ const runStatuses = ["active", "paused", "blocked", "finished"] as const;
 export const outcomes = ["merged", "already-fixed", "duplicate", "invalid", "cancelled", "completed"] as const;
 export const operatorOutcomes = outcomes.filter((outcome) => outcome !== "merged");
 const mergeSources = ["lever", "comment", "factory-session"] as const;
-const workerRoles = ["investigation", "implementation", "review"] as const;
+export const workerRoles = ["investigation", "implementation", "review"] as const;
 const workerModes = ["one-shot", "continuous"] as const;
 const workerStatuses = ["running", "idle", "closed", "unknown"] as const;
 const ruleKinds = ["search", "backlog", "improve"] as const;
@@ -339,7 +339,7 @@ export function deriveTaskFromText(raw: string) {
   };
 }
 
-function fullSHA(value: unknown, field: string) {
+export function fullSHA(value: unknown, field: string) {
   if (value != null && !/^[a-f0-9]{40}$/.test(value as string)) {
     throw new Error(`${field} must be a full 40-character lowercase commit SHA or null.`);
   }

@@ -183,16 +183,15 @@ filename-safe key. Do not add dates, run IDs, or session IDs to the name.
 [factory.example.json](factory.example.json) shows the shape. Use it as a
 shape only, not as real data.
 
-Allow one factory agent for each project. Claim it with an atomic `mkdir` of
-`<project>-factory.lock` in the state directory. Before your first turn ends,
-write `owner.json` inside it with `copilot_session` (your session ID, from
-`$COPILOT_AGENT_SESSION_ID`), `rex_session`, `pane`, `claimed_at` and
-`purpose`. The stop hook and coordinator guard rules activate only for the session
-recorded there; the guard's relative-path escape rule also runs for factory workers. A lock without `copilot_session` leaves the coordinator hooks off, and
-`factory.mjs reconcile` reports `hooks-inactive`. If the lock exists, verify its owner
-and send new work to that factory. Do not start a second writer. Reclaim a lock
-only after you verify that the owner stopped. If you are not sure, stop and
-report the blocker. Release only your own lock when the factory stops.
+Allow one factory agent for each project. Claim the lock before your first turn ends with:
+
+```sh
+node factory.mjs owner claim "$FILE" --purpose "Run the factory for owner/repo"
+```
+
+The command creates `<project>-factory.lock` (mode 0700) beside `$FILE` and writes `owner.json` (mode 0600) with `copilot_session` (from `--session` or `$COPILOT_AGENT_SESSION_ID`), `rex_session` (from `--rex-session` or `$REX_SESSION`), `pane` (from `--pane` or `$REX_BLOCK`), `claimed_at`, and `purpose`. Running `owner claim` again for the same session refreshes `claimed_at` and preserves omitted metadata. Check lock and hook status with `node factory.mjs owner status "$FILE"`, which prints `{"claimed":bool,"owner":record|null,"hooks_active":bool}`. `hooks_active` reports whether coordinator gating applies to this caller for `$FILE` (via `COPILOT_AGENT_SESSION_ID` and `FACTORY_COORDINATOR=0|1`); it does not verify hook installation or owner liveness. The stop hook and coordinator guard rules activate only for the session recorded in the lock; the guard's relative-path escape rule also runs for factory workers. A lock without `copilot_session` leaves the coordinator hooks off, and `factory.mjs reconcile` reports `hooks-inactive`.
+
+`owner claim` and `owner release` fail closed on foreign, incomplete, malformed, or stale locks and never auto-takeover. If a lock exists, verify its owner and send new work to that factory. Do not start a second writer. Recover a stale lock manually only after you verify that the owner stopped. If a crashed `owner` command leaves `<lock>.op.lock`, verify that no `factory.mjs owner` command is running before removing it. If you are not sure, stop and report the blocker. Release your own lock when the factory stops with `node factory.mjs owner release "$FILE"`. Do not mix manual lock edits with active `owner` commands.
 
 All writes use `factory.mjs write`, including operator changes through the dashboard.
 Resolve it beside this loaded skill and run it with Node. Never
@@ -341,8 +340,9 @@ task state, worker status and IDs, worktree and branch, full head, and merge
 outcome. Record newly found work before you act on it. Repair every mismatch
 with `factory.mjs write`. Do not assume that a pane, branch, result, or merge is
 finished from an old record. For a task without an issue that is merged into
-the default branch, verify the ancestry and merge commit. Then resolve it as
-`merged` with the full SHA in `details.merge_commit`. Keep unknown work intact
+the default branch, run `factory.mjs land verify` from the primary repository
+checkout to verify ancestry, run root tests, store `details.merge_commit`, and
+resolve it as `merged`. Keep unknown work intact
 and blocked until you can identify its task. A refused write stops the sweep
 until you reread the file and resolve the drift.
 
@@ -368,9 +368,9 @@ leave work undone. Treat each finding as unfinished work:
   appears.
 - `hooks-inactive`: the owner lock exists but the stop and guard hooks would not
   run for your session (the lock records no `copilot_session`, records another
-  session, or `FACTORY_COORDINATOR=0` is set). If you own the factory, rewrite
-  `owner.json` in the lock with your session ID (`$COPILOT_AGENT_SESSION_ID`).
-  Otherwise, report it.
+  session, or `FACTORY_COORDINATOR=0` is set). If you own this lock, run
+  `node factory.mjs owner claim FILE` to refresh your session ID. Never
+  overwrite another coordinator's lock. Otherwise, report it.
 - `unprocessed-result`: a `complete` result is newer than its task. Mirror and
   verify it now, then advance the task.
 - `branch-ahead`: the branch of an open task without an issue (it lands by local
@@ -658,8 +658,8 @@ is a search rule. It follows the same start, request, and queue-drain rules.
 2. An enabled `search` or `backlog` rule runs on start, on a user request, and
    in each queue-drain sweep when capacity is free. A rule with `every` also
    runs when due. This happens only while the factory is `active` and running.
-   `factory.mjs broker wait --due` returns a `rule.due` event (see "Receive worker
-   events"). A paused, blocked, or finished
+   `factory.mjs broker wait --coordinator` (which includes `--due`) returns a `rule.due` event (see "Receive worker
+   events"). Pass `--no-due` when no backlog slot is free. A paused, blocked, or finished
    factory runs no scheduled rule. A rule never runs when the factory is
    not running.
 3. For each due rule, first stamp it: `--rule ID --ran`. Do it before you
@@ -842,8 +842,8 @@ ID.
 | Review has findings for the current head | `implementation`, with `--reviewed-head` |
 | Review finds no defects on the current head | stay in `review`; implementation runs Lever's landing checks |
 | New head pushed in `review` | stay in `review`; clear `merge` (the helper does it) |
-| PR merged on GitHub | `resolved` (`merged`) |
-| Task without an issue merged locally into the default branch | `resolved` (`merged`), with the merge commit SHA in `details.merge_commit` |
+| PR merged on GitHub | run `factory.mjs land verify` to confirm and resolve as `merged` |
+| Task without an issue merged locally into the default branch | run `factory.mjs land verify` from the primary checkout to verify ancestry, run root tests, store `details.merge_commit`, and resolve as `merged` |
 | PR closed without a merge | `blocked`; keep the panes |
 | Worker blocked on a user decision or outside action | `blocked` with its reason. Put `class` and `owner` in the `--blocker` JSON. For a user decision you MUST pass the choices in the `--blocker` JSON as `options`. Mark one choice `recommended`. Add a `state` when a choice implies one. The dashboard shows them in the Unblock popup. Never write "(recommended)" in a label; set the `recommended` flag. The blocker text stays neutral. The Unblock popup shows the `reason` alone. Write it self-contained: what is necessary, why, and what each option does. Never refer to chat, a result file, or "above". |
 | Worker blocked on a worker-fixable cause | stay in the state; send a follow-up now |
@@ -1040,8 +1040,21 @@ worker still uses.
 
 The result file is evidence. The event is the notification. It wakes the
 factory within milliseconds. A file change alone wakes the factory on every
-write, including the factory's own writes. A worker emits after the atomic
-write, so the factory never reads a result that is not there yet:
+write, including the factory's own writes. Prefer `factory.mjs result publish`
+to validate a draft JSON file, atomically replace the recorded result file in
+the state directory, and emit `worker.result` (plus `worker.blocked` on a
+blocker or `pr.merged` on a PR landing) in one command:
+
+```sh
+node factory.mjs result publish /abs/state/owner.repo-factory.json --task issue-42 \
+  --role implementation --input "$TMPDIR/issue-42-implementation-result.json"
+node factory.mjs result publish /abs/state/owner.repo-factory.json --rule nightly-backlog \
+  --role backlog --input "$TMPDIR/nightly-backlog-result.json"
+```
+
+Pass `--dry-run` to validate and run read-only Git checks without writing files
+or emitting events. Legacy `factory.mjs broker emit` commands stay compatible
+for existing briefs and unrelated event types:
 
 ```sh
 node factory.mjs broker emit /abs/state/owner.repo-factory.json worker.result --task issue-42 \
@@ -1093,8 +1106,12 @@ A result file is cumulative and replaced atomically at each milestone:
 {
   "task": "issue-42", "role": "implementation", "updated_at": "ISO 8601 with timezone",
   "outcome": "working|waiting|complete|blocked", "feedback_id": "current ID or null",
-  "verdict": "implement|already-fixed|duplicate|invalid|blocked",
+  "verdict": "implement|already-fixed|duplicate|invalid|null",
+  "review_disposition": "findings|clean|noop|skipped|failed|null",
+  "resolution_hint": "already-fixed|completed|null",
+  "worker_fixable": false,
   "summary": "...", "pr": "URL or null", "head": "full SHA or null",
+  "merge_commit": "full SHA or null",
   "review": { "id": null, "url": null, "event": null, "commit": null },
   "merge_authorization": null, "merged": false, "blocker": null,
   "evidence": { "reproduction": "", "checks": "", "pushed": false, "gaps": "" }
@@ -1107,9 +1124,15 @@ workers (`backlog`, `improve`) keep these top-level keys alongside their rule
 fields (`issues` and `candidates` for `backlog`; `format`, `window`, `previous`,
 `change`, and `findings` for `improve`).
 
-`verdict` is for investigation. `review` is for a published review. Keep it
+`verdict` is for investigation. `review_disposition` is the explicit review
+outcome (`findings`, `clean`, `noop`, `skipped`, `failed`); `skipped` and
+`failed` mirror summary without marking the head reviewed. `resolution_hint`
+(`already-fixed` or `completed`) marks an explicit no-work implementation
+resolution. Set `worker_fixable: true` on a blocker that a worker can fix so
+`result apply` keeps the task in its current state. `merge_commit` is required
+on a `merged: true` PR landing. `review` is for a published review. Keep it
 null if no review was posted. A clean `cross-model-review` result can be
-`NOOP`. Record its head and evidence. Do not invent a GitHub approval.
+`noop`. Record its head and evidence. Do not invent a GitHub approval.
 `merge_authorization` reports a head-specific Lever landing decision, not a
 new grant. Require actual check results, full SHAs, the push state, and the
 gaps (unrun or failed checks and denied operations). Never accept "done"
@@ -1503,12 +1526,17 @@ pass its output as one quoted argument: `--name "$NAME"`.
 - Rename on PR open or title edit: start with the issue number and title.
   When a worker runs `gh pr create` or `gh pr edit` with `-t`/`--title`, the
   `postToolUse` hook (`factory.mjs hook pr-title`) computes the new name with
-  `worker-name`, writes `workers.<role>.name`, and emits `worker.renamed`.
-  Workers never run `rex` commands, so on `worker.renamed` (or when you see a
-  new PR directly), rename the Rex tab with
-  `rex window rename -s "$REX_SESSION" "$WINDOW_ID" "$NEW_NAME"`, and send
-  `/rename <new name>` to the idle worker pane with `rex send` (after verifying
-  pane identity). On any later relaunch, pass the new `--name "$NEW_NAME"`.
+  `worker-name`, writes `workers.<role>.name`, and emits `worker.renamed` only
+  after persistence succeeds. Workers never run `rex` commands or
+  `factory.mjs worker rename`. On `worker.renamed` (or when you see a new PR
+  directly), run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`.
+  It reads the current persisted name and verified `rex_session`, `window`, and
+  `pane` IDs from the factory file, renames the Rex tab first, and submits
+  `/rename <name>` only when the pane's foreground Copilot process matches
+  `worker.session` and is idle with no pending attention. One task tab can hold
+  several roles, so the latest handled role updates the tab label while only
+  its own pane receives `/rename`. On any later relaunch, pass the new
+  `--name "$NEW_NAME"`.
 
 ```sh
 NAME=$(node /abs/path/to/factory.mjs worker-name --role review --ref '#57' --summary 'Add retry to pr-watch')
@@ -1533,8 +1561,8 @@ implementation worker. The command starts the interactive session and runs the
 prompt at once.
 Do not use a fixed sleep. Do not wait for the input prompt. Do not use
 `rex send` for the first message.
-Use `rex send` only for follow-ups (including `/rename` when a PR opens) to an
-idle worker that you created. Run the launch command in the foreground of the
+Use `rex send` only for follow-ups to an idle worker that you created (use
+`factory.mjs worker rename` for `/rename` when a PR opens or changes title). Run the launch command in the foreground of the
 new pane. A backgrounded launch once lost the brief. Never type into a pane that
 you did not create, or whose recorded identity no longer matches. Pane IDs can
 be reused, so verify the identity first. If a launch fails, inspect the new panes
@@ -1580,10 +1608,10 @@ Do not poll. Find `factory.mjs` beside this loaded skill. Run one
 attached async command:
 
 ```sh
-node factory.mjs broker wait /abs/state/owner.repo-factory.json --since CURSOR \
-  --exclude-source coordinator --exclude-source attention --exclude-source improve \
-  --exclude-source stops --due
+node factory.mjs broker wait /abs/state/owner.repo-factory.json --coordinator --since CURSOR
 ```
+
+Add `--no-due` when no backlog slot is free so scheduled `rule.due` and `reconcile.due` events stay suppressed.
 
 It exits with `{"events":[...],"cursor":"N"}` when one event exists after
 the cursor. Each event has `id`, `at`, `type`, `task`, `source`, and `data`:
@@ -1614,18 +1642,25 @@ Rules:
    A wait with no `--since` starts at the end of the log. After a restart or a
    lost cursor, take a new `cursor` first, arm, then reconcile. Then no event
    falls between them.
-2. `--exclude-source coordinator` skips events from your own `factory.mjs write`
-   writes (the default source), so they never wake you. Skipped events still
-   advance the cursor. Dashboard events have source `dashboard` and always
-   wake you, even when every worker is blocked. `--exclude-source attention`
-   skips `attention.requested` and `attention.resolved`. Hooks emit them with
-   source `attention` for the dashboard. A session that waits for the user
-   is not work for you, so these events never wake you. `--exclude-source improve`
-   skips your own `improve.proposed` events, so a proposal never wakes you. The
-   user's `improve.decided` has source `dashboard` and always wakes you.
-   `--exclude-source stops` skips `stop.recorded` and `stop.dismissed`. `factory.mjs reconcile` and
-   `broker emit` write `stop.recorded`, and the dashboard writes `stop.dismissed`, for the dashboard and for the next sweep. A stop
-   never wakes you on its own. You see open stops as `stop` findings in the sweep.
+2. `--coordinator` excludes five event sources (`coordinator`, `attention`,
+   `reconcile`, `improve`, and `stops`) and enables `--due`. Skipped events
+   still advance the cursor.
+   - `coordinator`: skips events from your own `factory.mjs write` calls.
+     Dashboard events have source `dashboard` and always wake you, even when
+     every worker is blocked.
+   - `attention`: skips `attention.requested` and `attention.resolved` emitted
+     by hooks for the dashboard.
+   - `reconcile`: skips stored events emitted by `factory.mjs reconcile` (such
+     as `attention.resolved`). This is separate from the synthetic
+     `reconcile.due` event, which has source `broker` and still wakes you every
+     5 minutes while the run is `active` unless `--no-due` is set.
+   - `improve`: skips your own `improve.proposed` events. The user's
+     `improve.decided` has source `dashboard` and always wakes you.
+   - `stops`: skips `stop.recorded` and `stop.dismissed`. You see open stops as
+     `stop` findings in the sweep.
+   Add `--no-due` to disable both `rule.due` and `reconcile.due` (for example
+   when no backlog slot is free). Repeatable `--exclude-source` flags can still
+   be added and are unioned with the preset.
 3. Every turn of a non-finished factory ends with exactly one armed `wait`
    (async bash, latest cursor). Never end a turn without one: not after a
    notification, a merge, a test run, a tool completion, or a user message. Arm
@@ -1647,12 +1682,23 @@ Rules:
    you. `wait` refuses to start with stdout sent to a file or `/dev/null`.
    The guard hook denies the other forms.
 4. Use the tool's completion notification to resume. Reconcile dashboard
-   direction first, then handle each event in order. For a `worker.result`,
-   read the result file named in `data.result`. Verify its feedback ID and
-   evidence, mirror it with `factory.mjs write`, then write the state change.
-   The event is a hint. The result file and Git are the evidence. For a
-   `worker.renamed`, rename the Rex tab (`rex window rename`) and send
-   `/rename <name>` to the idle pane after you verify pane identity. For a
+   direction first, then handle each event in order. For a task `worker.result`
+   (or an `unprocessed-result` reconcile finding), run
+   `node factory.mjs result apply FACTORY_FILE --task ID --role ROLE` (or add
+   `--dry-run` to preview). It reads the saved result file from disk, verifies
+   feedback, launch/replay fences, and live Git/GitHub evidence, mirrors
+   `summary`/`summary_at`, and applies the transition in one revision-fenced
+   write. Handle rule results (`backlog`, `improve`), feedback acknowledgment,
+   Rex panes, and landing authority separately (`result apply` is task-only and
+   never touches Rex or grants). The event is a hint. The result file and Git
+   are the evidence. For `worker.renamed` events, treat them as hints, coalesce
+   by task and role, and run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`
+   without `--name` so it uses the current persisted name and verified IDs from
+   the factory file, not event `pane` or `window`. If it returns `deferred`
+   (exit 0), retain only the latest deferred item per task and role and retry
+   it on the next existing worker or reconcile wake after checking that its
+   desired name and launch still match. Do not add a timer or retry
+   automatically after a `partial` result. For a
    `pr.merged`, follow "Merge" and "Release panes": verify, resolve, release,
    and re-arm at once.
 5. `--due` also returns `rule.due` when an enabled rule with `every` is due
@@ -1729,16 +1775,17 @@ commit into its file before another action.
 On a `pr.merged` event, the factory never trusts the event alone. It does these
 steps in order, in the same turn:
 
-1. Verify on GitHub: `gh pr view URL --json state,mergeCommit`. The state must
-   be `MERGED`, and `mergeCommit.oid` must equal `data.merge_commit`. If not,
-   ignore the event, record the mismatch, and re-arm. `factory.mjs reconcile` stays
-   the backstop.
+1. Run `node factory.mjs land verify "$FILE" --task ID --merge-commit DATA_MERGE_COMMIT`.
+   It verifies on GitHub (`gh pr view`) that `state` is `MERGED` and
+   `mergeCommit.oid` equals `data.merge_commit`, then resolves the task as
+   `merged` with `details.merge_commit`. If it refuses or errors, ignore the
+   event, record the mismatch, and re-arm. `factory.mjs reconcile` stays the
+   backstop.
 2. Mirror the final result of the worker (`merged: true`) with `factory.mjs write`.
-3. Write `resolved` with outcome `merged` and `details.merge_commit`.
-4. Close the worker and review panes (see "Release panes").
-5. Plan and remove an eligible worktree with `factory.mjs worktree delete NAME`, under the
+3. Close the worker and review panes (see "Release panes").
+4. Plan and remove an eligible worktree with `factory.mjs worktree delete NAME`, under the
    rules in "Release panes".
-6. Re-arm the waiter.
+5. Re-arm the waiter.
 
 A missed or lost `pr.merged` costs only time. On the next wake, the reconcile
 sweep finds the merged PR, the complete result, and the merged worktree.
@@ -1763,14 +1810,17 @@ For a task without an issue or PR, the implementation worker rebases its branch
 onto the default branch. Then it lands the branch with a local `git merge --ff-only` into
 the default branch, after the same `may_merge` check on the exact `head`. There
 is no GitHub verification. If `--ff-only` refuses because the default branch
-moved, the worker rebases again. The factory never creates a merge commit. Verify
-the landing with `git merge-base --is-ancestor HEAD_SHA DEFAULT_BRANCH`. Store the
-landed head SHA in `details.merge_commit`, then resolve the task as `merged`.
+moved, the worker rebases again. The factory never creates a merge commit.
 
 After every local `git merge --ff-only` landing, the coordinator runs
-`node --test` at the repository root and records the result with `factory.mjs write`.
-If the default branch is red, never run `git reset` on it: a reset drops other
-landed commits. Send the worker a follow-up, or create a fix or revert task.
+`node factory.mjs land verify "$FILE" --task ID` from the primary repository
+checkout. It checks that the landed head is an ancestor of the local default
+branch, confirms the checkout is clean on that branch, runs `node --test` at
+the repository root with `GIT_CONFIG_GLOBAL=/dev/null`, and resolves the task
+as `merged` with `details.merge_commit` and `details.land_test`. If tests fail,
+it records `details.land_test` and keeps the task open without resetting.
+Never run `git reset` on the default branch: a reset drops other landed
+commits. Send the worker a follow-up, or create a fix or revert task.
 
 **Landing queue:** overlapping tasks land one at a time. After each landing,
 send the "main moved, rebase" follow-up only to the task that lands next, not to

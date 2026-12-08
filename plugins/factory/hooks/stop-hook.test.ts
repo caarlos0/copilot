@@ -102,7 +102,8 @@ test("blocks once on a missing waiter, respects stop_hook_active, and deduplicat
 
   const out = f.run({ input: { stop_hook_active: false, sessionId: "s1" } });
   assert.equal(out.decision, "block");
-  assert.match(out.reason, /factory\.mjs broker wait .*owner\.repo-factory\.json --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due/);
+  assert.match(out.reason, /factory\.mjs broker wait .*owner\.repo-factory\.json --coordinator --since CURSOR/);
+  assert.match(out.reason, /factory\.mjs broker cursor .*owner\.repo-factory\.json/);
 
   // Consecutive turns with no waiter do not repeat the block for the same session.
   assert.equal(f.run({ input: { stop_hook_active: false, sessionId: "s1" } }), null);
