@@ -1505,12 +1505,17 @@ pass its output as one quoted argument: `--name "$NAME"`.
 - Rename on PR open or title edit: start with the issue number and title.
   When a worker runs `gh pr create` or `gh pr edit` with `-t`/`--title`, the
   `postToolUse` hook (`factory.mjs hook pr-title`) computes the new name with
-  `worker-name`, writes `workers.<role>.name`, and emits `worker.renamed`.
-  Workers never run `rex` commands, so on `worker.renamed` (or when you see a
-  new PR directly), rename the Rex tab with
-  `rex window rename -s "$REX_SESSION" "$WINDOW_ID" "$NEW_NAME"`, and send
-  `/rename <new name>` to the idle worker pane with `rex send` (after verifying
-  pane identity). On any later relaunch, pass the new `--name "$NEW_NAME"`.
+  `worker-name`, writes `workers.<role>.name`, and emits `worker.renamed` only
+  after persistence succeeds. Workers never run `rex` commands or
+  `factory.mjs worker rename`. On `worker.renamed` (or when you see a new PR
+  directly), run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`.
+  It reads the current persisted name and verified `rex_session`, `window`, and
+  `pane` IDs from the factory file, renames the Rex tab first, and submits
+  `/rename <name>` only when the pane's foreground Copilot process matches
+  `worker.session` and is idle with no pending attention. One task tab can hold
+  several roles, so the latest handled role updates the tab label while only
+  its own pane receives `/rename`. On any later relaunch, pass the new
+  `--name "$NEW_NAME"`.
 
 ```sh
 NAME=$(node /abs/path/to/factory.mjs worker-name --role review --ref '#57' --summary 'Add retry to pr-watch')
@@ -1535,8 +1540,8 @@ implementation worker. The command starts the interactive session and runs the
 prompt at once.
 Do not use a fixed sleep. Do not wait for the input prompt. Do not use
 `rex send` for the first message.
-Use `rex send` only for follow-ups (including `/rename` when a PR opens) to an
-idle worker that you created. Run the launch command in the foreground of the
+Use `rex send` only for follow-ups to an idle worker that you created (use
+`factory.mjs worker rename` for `/rename` when a PR opens or changes title). Run the launch command in the foreground of the
 new pane. A backgrounded launch once lost the brief. Never type into a pane that
 you did not create, or whose recorded identity no longer matches. Pane IDs can
 be reused, so verify the identity first. If a launch fails, inspect the new panes
@@ -1659,9 +1664,15 @@ Rules:
    direction first, then handle each event in order. For a `worker.result`,
    read the result file named in `data.result`. Verify its feedback ID and
    evidence, mirror it with `factory.mjs write`, then write the state change.
-   The event is a hint. The result file and Git are the evidence. For a
-   `worker.renamed`, rename the Rex tab (`rex window rename`) and send
-   `/rename <name>` to the idle pane after you verify pane identity. For a
+   The event is a hint. The result file and Git are the evidence. For
+   `worker.renamed` events, treat them as hints, coalesce by task and role, and
+   run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`
+   without `--name` so it uses the current persisted name and verified IDs from
+   the factory file, not event `pane` or `window`. If it returns `deferred`
+   (exit 0), retain only the latest deferred item per task and role and retry
+   it on the next existing worker or reconcile wake after checking that its
+   desired name and launch still match. Do not add a timer or retry
+   automatically after a `partial` result. For a
    `pr.merged`, follow "Merge" and "Release panes": verify, resolve, release,
    and re-arm at once.
 5. `--due` also returns `rule.due` when an enabled rule with `every` is due

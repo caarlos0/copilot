@@ -7801,6 +7801,574 @@ var init_land = __esm(() => {
   shaPattern = /^[a-f0-9]{40}$/;
 });
 
+// plugins/factory/skills/lifecycle/rename.ts
+var exports_rename = {};
+__export(exports_rename, {
+  TASK_ROLES: () => TASK_ROLES,
+  main: () => main13,
+  renameWorker: () => renameWorker,
+  resolveDesiredName: () => resolveDesiredName,
+  validateName: () => validateName
+});
+import { execFile as execFile5 } from "node:child_process";
+import { readFile as readFile10, stat as stat9 } from "node:fs/promises";
+import { join as join14 } from "node:path";
+import { parseArgs as parseArgs13, promisify as promisify5 } from "node:util";
+function validateName(value) {
+  if (!value.trim())
+    return "Name must not be blank.";
+  if (CONTROL_CHAR_RE.test(value))
+    return "Name must be a single line without control characters.";
+  if (Array.from(value).length > MAX_NAME_LENGTH)
+    return `Name must be at most ${MAX_NAME_LENGTH} characters.`;
+  return null;
+}
+function refFromGithubURL(url, project) {
+  const canonical = githubResourceURL(url);
+  const parts = new URL(canonical).pathname.split("/");
+  const owner = parts[1];
+  const repo = parts[2];
+  const number = parts[4];
+  const slug = `${owner}/${repo}`;
+  return slug.toLowerCase() === project.toLowerCase() ? `#${number}` : `${slug}#${number}`;
+}
+function resolveDesiredName(factory, task, worker, role, explicitName) {
+  if (explicitName !== undefined) {
+    const err = validateName(explicitName);
+    return err ? { ok: false, detail: err } : { ok: true, name: explicitName };
+  }
+  if (worker.name != null) {
+    const err = validateName(worker.name);
+    return err ? { ok: false, detail: `Stored worker name is invalid: ${err}` } : { ok: true, name: worker.name };
+  }
+  try {
+    const ref = task.pr ? refFromGithubURL(task.pr, factory.project) : task.issue ? refFromGithubURL(task.issue, factory.project) : task.id;
+    const derived = workerName({ role, ref, summary: task.title });
+    const err = validateName(derived);
+    return err ? { ok: false, detail: `Derived worker name is invalid: ${err}` } : { ok: true, name: derived };
+  } catch (error) {
+    return { ok: false, detail: `Cannot derive worker name: ${errorMessage4(error)}` };
+  }
+}
+async function defaultRex(args) {
+  const { stdout } = await execFileAsync2("rex", ["--autostart=false", ...args], {
+    encoding: "utf8",
+    timeout: REX_TIMEOUT_MS
+  });
+  return stdout;
+}
+async function defaultReadProcess(pid) {
+  if (!alive(pid))
+    return null;
+  try {
+    const { stdout } = await execFileAsync2("ps", ["-o", "lstart=,command=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: PS_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" }
+    });
+    const line = stdout.trim();
+    const match = line.match(LSTART_CMD_RE);
+    if (!match)
+      return null;
+    const startedAtMs = Date.parse(match[1]);
+    if (!Number.isFinite(startedAtMs))
+      return null;
+    return { command: match[2].trim(), startedAtMs };
+  } catch {
+    return null;
+  }
+}
+function extractProcessPayload(raw) {
+  const root = raw && typeof raw === "object" ? raw : null;
+  const info = root?.result && typeof root.result === "object" ? root.result : root?.process && typeof root.process === "object" ? root.process : root;
+  if (!info)
+    return { running: false, pid: null };
+  if (info.running === false || info.exited === true)
+    return { running: false, pid: null };
+  const fg = info.foreground && typeof info.foreground === "object" ? info.foreground : null;
+  const candidate = fg?.pid ?? info.foreground_pid ?? info.fg_pid ?? info.pid ?? info.process_id;
+  const pid = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0 ? candidate : null;
+  return { running: true, pid };
+}
+function extractWindowName(win) {
+  if (typeof win.name === "string")
+    return win.name;
+  if (typeof win.title === "string")
+    return win.title;
+  if (typeof win.label === "string")
+    return win.label;
+  return null;
+}
+function isNotFoundError(message) {
+  return /\bnot found\b|\bno such\b|\bunknown (?:block|pane|window|session)\b/i.test(message);
+}
+function makeResult(base, patch) {
+  return { ...base, ...patch };
+}
+async function renameWorker(options, deps = {}) {
+  const env = deps.env ?? process.env;
+  const stateDir = deps.sessionStateDir ?? sessionStateDirectory();
+  const runRex = deps.rex ?? defaultRex;
+  const readProcess = deps.readProcess ?? defaultReadProcess;
+  const checkWakeState = deps.sessionWakeState ?? sessionWakeState;
+  const checkAttention = deps.scanAttention ?? scanAttention;
+  const logError = deps.logError ?? ((msg) => console.error(msg));
+  const dryRun = Boolean(options.dryRun);
+  const base = {
+    task: options.task,
+    role: options.role,
+    name: options.name ?? null,
+    pane: null,
+    window: null
+  };
+  const fail = (status, reason, detail, tab_status = "skipped", session_status = "skipped", pending_reason = null) => {
+    logError(detail);
+    return {
+      result: makeResult(base, { status, reason, tab_status, session_status, pending_reason }),
+      exitCode: 1
+    };
+  };
+  if (env.FACTORY_TASK || env.FACTORY_ROLE) {
+    return fail("refused", "worker-denied", "Workers cannot run worker rename.");
+  }
+  let factory;
+  try {
+    const raw = JSON.parse(await readFile10(options.file, "utf8"));
+    validate(raw);
+    factory = raw;
+  } catch (error) {
+    return fail("error", "invalid-factory", `Cannot load factory file: ${errorMessage4(error)}`);
+  }
+  const owner = lockOwner2(lockPath(options.file));
+  const callerSession = env.COPILOT_AGENT_SESSION_ID;
+  if (callerSession) {
+    const callerUuid = sessionID(callerSession) ?? callerSession;
+    const ownerUuid = owner.session ? sessionID(owner.session) ?? owner.session : null;
+    if (callerUuid !== ownerUuid && findWorkerBySession(options.file, callerSession) !== null) {
+      return fail("refused", "worker-denied", "Worker sessions cannot run worker rename.");
+    }
+  }
+  const task = factory.tasks.find((item) => item.id === options.task);
+  if (!task)
+    return fail("refused", "task-not-found", `Task "${options.task}" does not exist.`);
+  const worker = task.workers && Object.hasOwn(task.workers, options.role) ? task.workers[options.role] : null;
+  if (!worker)
+    return fail("refused", "worker-not-found", `Task "${options.task}" has no ${options.role} worker.`);
+  base.pane = worker.pane ?? null;
+  base.window = worker.window ?? null;
+  if (worker.status !== "running") {
+    return fail("refused", "worker-not-running", `Worker ${options.task}/${options.role} has status "${worker.status}", not "running".`);
+  }
+  const resolvedName = resolveDesiredName(factory, task, worker, options.role, options.name);
+  if (!resolvedName.ok)
+    return fail("refused", "invalid-name", resolvedName.detail);
+  const desiredName = resolvedName.name;
+  base.name = desiredName;
+  const rexSession = factory.rex_session;
+  const windowId = worker.window;
+  const paneId = worker.pane;
+  const copilotSession = sessionID(worker.session);
+  if (!rexSession || !REX_SESSION_RE.test(rexSession)) {
+    return fail("refused", "missing-target-id", "Factory rex_session must be a full session:<id>.");
+  }
+  if (!windowId || !REX_WINDOW_RE.test(windowId)) {
+    return fail("refused", "missing-target-id", "Worker window must be a full window:<id> or win:<id>.");
+  }
+  if (!paneId || !REX_BLOCK_RE.test(paneId)) {
+    return fail("refused", "missing-target-id", "Worker pane must be a full block:<id>.");
+  }
+  if (!copilotSession) {
+    return fail("refused", "missing-target-id", "Worker session must be a valid Copilot session UUID.");
+  }
+  const ownerUuid = owner.session ? sessionID(owner.session) ?? owner.session : null;
+  const callerUuid = callerSession ? sessionID(callerSession) ?? callerSession : null;
+  if (owner.pane && paneId === owner.pane || ownerUuid && copilotSession === ownerUuid || env.REX_BLOCK && paneId === env.REX_BLOCK || callerUuid && copilotSession === callerUuid) {
+    return fail("refused", "coordinator-or-self", "Refusing to rename the coordinator or caller pane/session.");
+  }
+  for (const otherTask of factory.tasks) {
+    for (const [otherRole, otherWorker] of Object.entries(otherTask.workers ?? {})) {
+      if (otherTask.id === task.id && otherRole === options.role)
+        continue;
+      if (!otherWorker || otherWorker.status !== "running" && otherWorker.status !== "idle")
+        continue;
+      if (otherWorker.pane && otherWorker.pane === paneId) {
+        return fail("refused", "duplicate-pane-ownership", `Pane ${paneId} is also owned by ${otherTask.id}/${otherRole}.`);
+      }
+      if (otherTask.id !== task.id && otherWorker.window && otherWorker.window === windowId) {
+        return fail("refused", "foreign-window-ownership", `Window ${windowId} is also owned by task ${otherTask.id}/${otherRole}.`);
+      }
+    }
+  }
+  for (const rule of factory.rules ?? []) {
+    const ruleWorker = rule.worker;
+    if (!ruleWorker || ruleWorker.status !== "running" && ruleWorker.status !== "idle")
+      continue;
+    if (ruleWorker.pane && ruleWorker.pane === paneId) {
+      return fail("refused", "duplicate-pane-ownership", `Pane ${paneId} is also owned by rule ${rule.id}.`);
+    }
+    if (ruleWorker.window && ruleWorker.window === windowId) {
+      return fail("refused", "foreign-window-ownership", `Window ${windowId} is also owned by rule ${rule.id}.`);
+    }
+  }
+  const rexJSON = async (args) => {
+    const out = await runRex([...args, "--json"]);
+    return JSON.parse(out);
+  };
+  const verifyLiveTarget = async () => {
+    let sessionsPayload;
+    try {
+      sessionsPayload = await rexJSON(["ls"]);
+    } catch (error) {
+      return { ok: false, kind: "error", reason: "rex-error", detail: `rex ls failed: ${errorMessage4(error)}` };
+    }
+    const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
+    if (!sessions.some((item) => item?.session_id === rexSession)) {
+      return { ok: false, kind: "refused", reason: "rex-session-not-found", detail: `Rex session ${rexSession} was not found.` };
+    }
+    let windowsPayload;
+    try {
+      windowsPayload = await rexJSON(["window", "ls", "-s", rexSession]);
+    } catch (error) {
+      return { ok: false, kind: "error", reason: "rex-error", detail: `rex window ls failed: ${errorMessage4(error)}` };
+    }
+    const windows = Array.isArray(windowsPayload?.windows) ? windowsPayload.windows : [];
+    const matchedWindow = windows.find((item) => item?.window_id === windowId);
+    if (!matchedWindow) {
+      return { ok: false, kind: "refused", reason: "window-not-found", detail: `Rex window ${windowId} was not found in ${rexSession}.` };
+    }
+    let inspectPayload;
+    try {
+      inspectPayload = await rexJSON(["block", "inspect", "-s", rexSession, paneId]);
+    } catch (error) {
+      const msg = errorMessage4(error);
+      if (isNotFoundError(msg)) {
+        return { ok: false, kind: "refused", reason: "pane-not-found", detail: `Rex pane ${paneId} was not found: ${msg}` };
+      }
+      return { ok: false, kind: "error", reason: "rex-error", detail: `rex block inspect failed: ${msg}` };
+    }
+    const block = inspectPayload?.block && typeof inspectPayload.block === "object" ? inspectPayload.block : inspectPayload;
+    const inspectedWindow = block?.window_id;
+    const inspectedBlock = block?.block_id ?? block?.id;
+    const inspectedSession = block?.session_id;
+    if (inspectedWindow !== windowId || inspectedBlock !== undefined && inspectedBlock !== paneId || inspectedSession !== undefined && inspectedSession !== rexSession) {
+      return {
+        ok: false,
+        kind: "refused",
+        reason: "pane-window-mismatch",
+        detail: `Pane ${paneId} does not match window ${windowId} in ${rexSession}.`
+      };
+    }
+    let processPayload;
+    try {
+      processPayload = await rexJSON(["block", "call", "-s", rexSession, "-b", paneId, "process"]);
+    } catch (error) {
+      const msg = errorMessage4(error);
+      if (isNotFoundError(msg)) {
+        return { ok: false, kind: "refused", reason: "pane-not-found", detail: `Rex pane ${paneId} process call failed: ${msg}` };
+      }
+      return { ok: false, kind: "error", reason: "rex-error", detail: `rex block call process failed: ${msg}` };
+    }
+    const procState = extractProcessPayload(processPayload);
+    if (!procState.running) {
+      return { ok: false, kind: "refused", reason: "process-not-running", detail: `Foreground process in ${paneId} is not running.` };
+    }
+    if (procState.pid === null) {
+      return { ok: false, kind: "refused", reason: "process-unverified", detail: `Cannot determine foreground PID in ${paneId}.` };
+    }
+    const lockFile = join14(stateDir, copilotSession, `inuse.${procState.pid}.lock`);
+    let lockMtimeMs;
+    try {
+      lockMtimeMs = (await stat9(lockFile)).mtimeMs;
+    } catch {
+      return {
+        ok: false,
+        kind: "refused",
+        reason: "session-process-mismatch",
+        detail: `No live inuse.${procState.pid}.lock for session ${copilotSession}.`
+      };
+    }
+    const procInfo = await readProcess(procState.pid);
+    if (!procInfo || !Number.isFinite(procInfo.startedAtMs)) {
+      return {
+        ok: false,
+        kind: "refused",
+        reason: "process-unverified",
+        detail: `Cannot verify process identity and start time for PID ${procState.pid}.`
+      };
+    }
+    if (!COPILOT_CMD_RE.test(procInfo.command)) {
+      return {
+        ok: false,
+        kind: "refused",
+        reason: "process-not-copilot",
+        detail: `Foreground PID ${procState.pid} is not a Copilot process.`
+      };
+    }
+    if (procInfo.startedAtMs > lockMtimeMs + REUSED_PID_TOLERANCE_MS) {
+      return {
+        ok: false,
+        kind: "refused",
+        reason: "reused-pid",
+        detail: `Foreground PID ${procState.pid} started after inuse.${procState.pid}.lock was written.`
+      };
+    }
+    return { ok: true, currentWindowName: extractWindowName(matchedWindow), pid: procState.pid };
+  };
+  const checkSessionIdle = async () => {
+    const wake = await checkWakeState(copilotSession);
+    if (wake === "stale")
+      return { state: "stale" };
+    if (wake !== "idle")
+      return { state: "deferred", pendingReason: "worker-busy" };
+    try {
+      const scan = await checkAttention(options.file, { panes: null });
+      const matchesSession = (session) => session === copilotSession || session === worker.session;
+      const hasOpen = scan.open.some((item) => matchesSession(item.session));
+      const hasUnansweredExpired = scan.resolved.some(({ item, reason }) => reason !== "answered" && matchesSession(item.session));
+      if (hasOpen || hasUnansweredExpired) {
+        return { state: "deferred", pendingReason: "attention-pending" };
+      }
+      return { state: "idle" };
+    } catch {
+      return { state: "deferred", pendingReason: "attention-check-failed" };
+    }
+  };
+  const initialTarget = await verifyLiveTarget();
+  if (!initialTarget.ok)
+    return fail(initialTarget.kind, initialTarget.reason, initialTarget.detail);
+  let currentSessionName;
+  try {
+    const yaml = await readFile10(join14(stateDir, copilotSession, "workspace.yaml"), "utf8");
+    currentSessionName = yamlField(yaml, "name");
+  } catch {
+    currentSessionName = undefined;
+  }
+  const tabNeedsRename = initialTarget.currentWindowName !== desiredName;
+  const sessionNeedsRename = currentSessionName !== desiredName;
+  if (!tabNeedsRename && !sessionNeedsRename) {
+    return {
+      result: makeResult(base, {
+        status: dryRun ? "dry-run" : "unchanged",
+        reason: "already-named",
+        tab_status: "unchanged",
+        session_status: "unchanged",
+        pending_reason: null
+      }),
+      exitCode: 0
+    };
+  }
+  let tabStatus;
+  if (!tabNeedsRename) {
+    tabStatus = "unchanged";
+  } else if (dryRun) {
+    tabStatus = "would-rename";
+  } else {
+    try {
+      await runRex(["window", "rename", "-s", rexSession, windowId, desiredName]);
+      tabStatus = "renamed";
+    } catch (error) {
+      return fail("error", "tab-rename-failed", `rex window rename failed: ${errorMessage4(error)}`, "failed", "skipped");
+    }
+  }
+  if (!sessionNeedsRename) {
+    return {
+      result: makeResult(base, {
+        status: dryRun ? "dry-run" : tabStatus === "renamed" ? "applied" : "unchanged",
+        reason: dryRun ? "dry-run" : tabStatus === "renamed" ? "applied" : "already-named",
+        tab_status: tabStatus,
+        session_status: "unchanged",
+        pending_reason: null
+      }),
+      exitCode: 0
+    };
+  }
+  const firstIdle = await checkSessionIdle();
+  if (firstIdle.state === "stale") {
+    return fail(tabStatus === "renamed" ? "partial" : "refused", "session-stale", `Copilot session ${copilotSession} is stale.`, tabStatus, "skipped");
+  }
+  if (firstIdle.state === "deferred") {
+    return {
+      result: makeResult(base, {
+        status: dryRun ? "dry-run" : "deferred",
+        reason: dryRun ? "dry-run" : firstIdle.pendingReason,
+        tab_status: tabStatus,
+        session_status: "deferred",
+        pending_reason: firstIdle.pendingReason
+      }),
+      exitCode: 0
+    };
+  }
+  if (dryRun) {
+    return {
+      result: makeResult(base, {
+        status: "dry-run",
+        reason: "dry-run",
+        tab_status: tabStatus,
+        session_status: "would-submit",
+        pending_reason: null
+      }),
+      exitCode: 0
+    };
+  }
+  const beforeSendTarget = await verifyLiveTarget();
+  if (!beforeSendTarget.ok) {
+    return fail(tabStatus === "renamed" ? "partial" : beforeSendTarget.kind, "target-changed", `Target changed before input: ${beforeSendTarget.detail}`, tabStatus, "skipped");
+  }
+  const beforeSendIdle = await checkSessionIdle();
+  if (beforeSendIdle.state === "stale") {
+    return fail(tabStatus === "renamed" ? "partial" : "refused", "session-stale", `Copilot session ${copilotSession} became stale before input.`, tabStatus, "skipped");
+  }
+  if (beforeSendIdle.state === "deferred") {
+    return {
+      result: makeResult(base, {
+        status: "deferred",
+        reason: "state-changed",
+        tab_status: tabStatus,
+        session_status: "deferred",
+        pending_reason: beforeSendIdle.pendingReason
+      }),
+      exitCode: 0
+    };
+  }
+  try {
+    await runRex(["send", "-s", rexSession, "-b", paneId, `/rename ${desiredName}`]);
+  } catch (error) {
+    return fail(tabStatus === "renamed" ? "partial" : "error", "session-send-failed", `rex send failed: ${errorMessage4(error)}`, tabStatus, "failed");
+  }
+  const beforeEnterTarget = await verifyLiveTarget();
+  if (!beforeEnterTarget.ok) {
+    return fail("partial", "partial-input-write", `Target changed after text send; Return was not sent: ${beforeEnterTarget.detail}`, tabStatus, "partial", "target-changed");
+  }
+  const beforeEnterIdle = await checkSessionIdle();
+  if (beforeEnterIdle.state !== "idle") {
+    const pendingReason = beforeEnterIdle.state === "deferred" ? beforeEnterIdle.pendingReason : "session-stale";
+    return fail("partial", "partial-input-write", `Session state changed after text send (${pendingReason}); Return was not sent.`, tabStatus, "partial", pendingReason);
+  }
+  try {
+    await runRex(["send-key", "-s", rexSession, "-b", paneId, "enter"]);
+  } catch (error) {
+    return fail("partial", "partial-input-write", `rex send-key enter failed after text send: ${errorMessage4(error)}`, tabStatus, "partial");
+  }
+  return {
+    result: makeResult(base, {
+      status: "applied",
+      reason: "applied",
+      tab_status: tabStatus,
+      session_status: "submitted",
+      pending_reason: null
+    }),
+    exitCode: 0
+  };
+}
+async function main13(argv) {
+  let values;
+  let positionals;
+  try {
+    const parsed = parseArgs13({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        task: { type: "string" },
+        role: { type: "string" },
+        name: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false }
+      }
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch (error) {
+    console.error(`${error.message}
+
+${usage9}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (values.help) {
+    console.log(usage9);
+    process.exitCode = 0;
+    return;
+  }
+  if (positionals.length !== 1) {
+    console.error(`Expected exactly one FILE argument.
+
+${usage9}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (!values.task || !values.task.trim()) {
+    console.error(`--task ID is required.
+
+${usage9}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (!values.role || !TASK_ROLES.includes(values.role)) {
+    console.error(`--role must be one of: ${TASK_ROLES.join(", ")}.
+
+${usage9}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (values.name !== undefined) {
+    const err = validateName(values.name);
+    if (err) {
+      console.error(`Invalid --name: ${err}
+
+${usage9}`);
+      process.exitCode = 2;
+      return;
+    }
+  }
+  const { result, exitCode } = await renameWorker({
+    file: positionals[0],
+    task: values.task,
+    role: values.role,
+    name: values.name,
+    dryRun: Boolean(values["dry-run"])
+  });
+  console.log(JSON.stringify(result));
+  process.exitCode = exitCode;
+}
+var execFileAsync2, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage9 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+
+Rename a running worker's Rex tab and submit /rename to its idle Copilot pane.
+Coordinator-only; workers are denied. Never writes the factory file or broker log.
+
+  FILE           path to the factory.json file
+  --task ID      task ID in FILE
+  --role ROLE    investigation, implementation, or review
+  --name NAME    one-shot name override (max 100 Unicode characters, single line)
+  --dry-run      verify target and print planned action without Rex writes
+  -h, --help     print this help
+
+Exit codes:
+  0  applied, unchanged, dry-run, or deferred
+  1  refused target, operational error, or partial write
+  2  invalid usage`, errorMessage4 = (error) => {
+  const err = error;
+  const text = typeof err?.stderr === "string" && err.stderr.trim() ? err.stderr.trim() : String(err?.message ?? error);
+  return text.split(`
+`)[0];
+};
+var init_rename = __esm(() => {
+  init_attention();
+  init_factory_data();
+  init_gate();
+  init_sessions();
+  init_state_dir();
+  init_worker_name();
+  execFileAsync2 = promisify5(execFile5);
+  TASK_ROLES = ["investigation", "implementation", "review"];
+  REX_SESSION_RE = /^session:[\w-]+$/;
+  REX_WINDOW_RE = /^(?:window|win):[\w-]+$/;
+  REX_BLOCK_RE = /^block:[\w-]+$/;
+  CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
+  COPILOT_CMD_RE = /(?:^|\/|\s)copilot(?:\s|$)/i;
+  LSTART_CMD_RE = /^\s*([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
+});
+
 // plugins/factory/hooks/shell.ts
 function extractSubstitutions(text, subs) {
   for (let i = 0;i < text.length; i++) {
@@ -8047,11 +8615,11 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main13
+  main: () => main14
 });
 import { existsSync as existsSync5, realpathSync as realpathSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename7, dirname as dirname8, join as join14, resolve as resolve12, sep } from "node:path";
+import { basename as basename7, dirname as dirname8, join as join15, resolve as resolve12, sep } from "node:path";
 function unwrapInner(seg) {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -8082,14 +8650,14 @@ function real3(path) {
     tail.unshift(head.slice(dirname8(head).length + 1));
     head = dirname8(head);
   }
-  return join14(realpathSync2(head), ...tail);
+  return join15(realpathSync2(head), ...tail);
 }
 function writeRoots() {
   const home = homedir6();
   const roots = [
-    join14(home, ".local/state/copilot-coordinator"),
-    join14(home, ".local/state/copilot-factory"),
-    join14(process.env.COPILOT_HOME || join14(home, ".copilot"), "session-state"),
+    join15(home, ".local/state/copilot-coordinator"),
+    join15(home, ".local/state/copilot-factory"),
+    join15(process.env.COPILOT_HOME || join15(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
   return roots.flatMap((r) => [resolve12(r), real3(resolve12(r))]);
@@ -8325,7 +8893,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   }
   return null;
 }
-function main13(_argv) {
+function main14(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -8387,7 +8955,7 @@ var init_guard = __esm(() => {
     bash: new Set(["-c"]),
     zsh: new Set(["-c"])
   };
-  FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message", "--purpose"]);
+  FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message", "--purpose", "--name"]);
   TWO_ARG_SKIP_FLAGS = {
     jq: new Set(["--arg", "--argjson"])
   };
@@ -8425,12 +8993,12 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main14
+  main: () => main15
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join15 } from "node:path";
+import { join as join16 } from "node:path";
 function hasTimestamp(value) {
   return typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.length > 0;
 }
@@ -8543,14 +9111,14 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main14(_argv) {
+async function main15(_argv) {
   try {
     await run4();
   } catch {}
 }
-var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join15(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join16(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
-  return join15(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
+  return join16(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
@@ -8560,13 +9128,13 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main15
+  main: () => main16
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
 import { readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
 import { rm as rm4 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname9, extname as extname6, join as join16 } from "node:path";
+import { basename as basename8, dirname as dirname9, extname as extname6, join as join17 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 function block(reason) {
   process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, maxReason) })}
@@ -8649,10 +9217,10 @@ async function run5() {
   if (await waiterPid(resolved) === null) {
     if (await recentWaiterExit(resolved))
       return;
-    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join16(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
+    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join17(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
     return;
   }
-  const sweep = spawnSync3(process.execPath, [join16(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
+  const sweep = spawnSync3(process.execPath, [join17(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0)
     return;
   const { findings } = JSON.parse(sweep.stdout);
@@ -8663,12 +9231,12 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main15(_argv) {
+async function main16(_argv) {
   try {
     await run5();
   } catch {}
 }
-var import_write_file_atomic6, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join16(dirname9(file), `${basename8(file, extname6(file))}-stop-hook.hash`);
+var import_write_file_atomic6, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join17(dirname9(file), `${basename8(file, extname6(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
@@ -8683,7 +9251,7 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main16,
+  main: () => main17,
   parseGhPrCommand: () => parseGhPrCommand
 });
 import { execFileSync as execFileSync6 } from "node:child_process";
@@ -8847,7 +9415,7 @@ async function run6(env = process.env) {
   const taskId = env.FACTORY_TASK;
   const role = env.FACTORY_ROLE;
   const file = env.FACTORY_FILE;
-  if (!taskId || !role || !file || !TASK_ROLES.has(role))
+  if (!taskId || !role || !file || !TASK_ROLES2.has(role))
     return;
   const input = readHookInput();
   if (!input)
@@ -8902,7 +9470,10 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_tasks());
   try {
     await update(file, values, { source: "coordinator" });
-  } catch {}
+  } catch (error) {
+    console.error(`pr-title: failed to persist worker name: ${error.message}`);
+    return;
+  }
   const data = {
     role,
     name,
@@ -8919,16 +9490,16 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main16(_argv) {
+async function main17(_argv) {
   try {
     await run6();
   } catch {}
 }
-var TASK_ROLES, WRAPPERS, VALUE_FLAGS;
+var TASK_ROLES2, WRAPPERS, VALUE_FLAGS;
 var init_pr_title = __esm(() => {
   init_gate();
   init_worker_name();
-  TASK_ROLES = new Set(["investigation", "implementation", "review"]);
+  TASK_ROLES2 = new Set(["investigation", "implementation", "review"]);
   WRAPPERS = new Set(["env", "command", "exec", "time", "nohup"]);
   VALUE_FLAGS = new Set([
     "-b",
@@ -8979,13 +9550,16 @@ var commands2 = {
   "pr-watch": () => Promise.resolve().then(() => (init_pr_watch(), exports_pr_watch)),
   land: () => Promise.resolve().then(() => (init_land(), exports_land))
 };
+var workerCommands = {
+  rename: () => Promise.resolve().then(() => (init_rename(), exports_rename))
+};
 var hooks = {
   guard: () => Promise.resolve().then(() => (init_guard(), exports_guard)),
   attention: () => Promise.resolve().then(() => (init_attention2(), exports_attention)),
   stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
   "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
-var usage9 = `Run a factory command.
+var usage10 = `Run a factory command.
 
 Usage: node factory.mjs COMMAND [ARGS]
 
@@ -8999,6 +9573,8 @@ Commands:
   serve                     Serve the dashboard
   worktree create|delete|path
                             Manage the worktree of a task
+  worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+                            Rename a running worker tab and Copilot session
   worker-name               Print the name of a worker
   shot                      Screenshot the dashboard
   archive clean FILE        Delete old task artifacts
@@ -9011,11 +9587,37 @@ Commands:
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main17(argv) {
+var workerUsage = `Manage factory workers.
+
+Usage: node factory.mjs worker COMMAND [ARGS]
+
+Commands:
+  rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+                            Rename a running worker tab and Copilot session
+
+Every command takes --help.
+Exit: 2 for invalid usage.`;
+async function main18(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
-    (name === undefined ? console.error : console.log)(usage9);
+    (name === undefined ? console.error : console.log)(usage10);
     process.exitCode = name === undefined ? 2 : 0;
+    return;
+  }
+  if (name === "worker") {
+    const [sub, ...args] = rest;
+    if (sub === undefined || sub === "-h" || sub === "--help") {
+      (sub === undefined ? console.error : console.log)(workerUsage);
+      process.exitCode = sub === undefined ? 2 : 0;
+      return;
+    }
+    const load = Object.hasOwn(workerCommands, sub) ? workerCommands[sub] : undefined;
+    if (!load) {
+      console.error(`Unknown worker command "${sub}". Use ${Object.keys(workerCommands).join(", ")}.`);
+      process.exitCode = 2;
+      return;
+    }
+    await (await load()).main(args);
     return;
   }
   if (name === "hook") {
@@ -9035,10 +9637,10 @@ async function main17(argv) {
   if (!load) {
     console.error(`Unknown command "${name}".
 
-${usage9}`);
+${usage10}`);
     process.exitCode = 2;
     return;
   }
   await (await load()).main(rest);
 }
-await main17(process.argv.slice(2));
+await main18(process.argv.slice(2));

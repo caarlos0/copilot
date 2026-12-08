@@ -233,7 +233,10 @@ async function run(env = process.env) {
   const { update } = await import("../skills/lifecycle/tasks.ts");
   try {
     await update(file, values, { source: "coordinator" });
-  } catch {}
+  } catch (error) {
+    console.error(`pr-title: failed to persist worker name: ${(error as Error).message}`);
+    return;
+  }
 
   const data: Record<string, unknown> = {
     role,

@@ -22,6 +22,8 @@ const commands: [string[], number, RegExp][] = [
   [["reconcile"], 1, /Usage: node factory\.mjs reconcile/],
   [["serve", "--help"], 0, /Serve the factory dashboard/],
   [["worktree", "--help"], 0, /Usage:/],
+  [["worker", "--help"], 0, /Manage factory workers/],
+  [["worker", "rename", "--help"], 0, /Usage: node factory\.mjs worker rename/],
   [["worker-name"], 1, /unknown role/],
   [["shot", "--help"], 0, /Screenshot the factory dashboard/],
   [["archive"], 2, /Usage: node factory\.mjs archive clean/],
@@ -50,6 +52,15 @@ test("an unknown hook exits 2", () => {
   const { status, stderr } = run(["hook", "nope"]);
   assert.equal(status, 2);
   assert.match(stderr, /Unknown hook "nope"/);
+});
+
+test("unknown or missing worker subcommand exits 2", () => {
+  const none = run(["worker"]);
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /Manage factory workers/);
+  const unknown = run(["worker", "nope"]);
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /Unknown worker command "nope"/);
 });
 
 test("no command exits 2 and --help exits 0, both with the command list", () => {

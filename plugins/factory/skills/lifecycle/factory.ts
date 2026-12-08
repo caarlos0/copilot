@@ -19,6 +19,10 @@ const commands: Record<string, Command> = {
   land: () => import("./land.ts"),
 };
 
+const workerCommands: Record<string, Command> = {
+  rename: () => import("./rename.ts"),
+};
+
 const hooks: Record<string, Command> = {
   guard: () => import("../../hooks/guard.ts"),
   attention: () => import("../../hooks/attention.ts"),
@@ -40,6 +44,8 @@ Commands:
   serve                     Serve the dashboard
   worktree create|delete|path
                             Manage the worktree of a task
+  worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+                            Rename a running worker tab and Copilot session
   worker-name               Print the name of a worker
   shot                      Screenshot the dashboard
   archive clean FILE        Delete old task artifacts
@@ -53,11 +59,38 @@ Commands:
 Every command takes --help.
 Exit: 2 for invalid usage.`;
 
+const workerUsage = `Manage factory workers.
+
+Usage: node factory.mjs worker COMMAND [ARGS]
+
+Commands:
+  rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+                            Rename a running worker tab and Copilot session
+
+Every command takes --help.
+Exit: 2 for invalid usage.`;
+
 async function main(argv: string[]) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
     (name === undefined ? console.error : console.log)(usage);
     process.exitCode = name === undefined ? 2 : 0;
+    return;
+  }
+  if (name === "worker") {
+    const [sub, ...args] = rest;
+    if (sub === undefined || sub === "-h" || sub === "--help") {
+      (sub === undefined ? console.error : console.log)(workerUsage);
+      process.exitCode = sub === undefined ? 2 : 0;
+      return;
+    }
+    const load = Object.hasOwn(workerCommands, sub) ? workerCommands[sub] : undefined;
+    if (!load) {
+      console.error(`Unknown worker command "${sub}". Use ${Object.keys(workerCommands).join(", ")}.`);
+      process.exitCode = 2;
+      return;
+    }
+    await (await load()).main(args);
     return;
   }
   if (name === "hook") {
