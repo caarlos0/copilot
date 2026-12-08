@@ -1,6 +1,6 @@
 ---
 name: coordinator
-description: Shared worker lifecycle for coordinator agents. Preload through their skills frontmatter; do not invoke independently.
+description: Worker lifecycle for coordinator agents. Preload only.
 disable-model-invocation: true
 user-invocable: false
 ---

@@ -1,6 +1,6 @@
 ---
 name: python-performance
-description: Profile and optimize Python CPU, memory, I/O, concurrency, and numerical performance.
+description: Profile and optimize Python performance.
 ---
 
 # Python Performance

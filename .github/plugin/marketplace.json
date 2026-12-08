@@ -7,7 +7,7 @@
     {
       "name": "coding",
       "source": "./plugins/coding",
-      "version": "0.6.0"
+      "version": "0.6.1"
     },
     {
       "name": "security",
@@ -22,17 +22,17 @@
     {
       "name": "terminals",
       "source": "./plugins/terminals",
-      "version": "0.2.3"
+      "version": "0.2.4"
     },
     {
       "name": "coordination",
       "source": "./plugins/coordination",
-      "version": "0.7.2"
+      "version": "0.7.3"
     },
     {
       "name": "factory",
       "source": "./plugins/factory",
-      "version": "0.22.3"
+      "version": "0.22.4"
     },
     {
       "name": "home",
@@ -42,7 +42,7 @@
     {
       "name": "database",
       "source": "./plugins/database",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   ]
 }

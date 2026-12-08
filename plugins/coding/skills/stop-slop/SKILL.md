@@ -1,6 +1,6 @@
 ---
 name: stop-slop
-description: Write direct, specific text without predictable AI patterns, and shape chat replies so the reader can act on them at once. Use for every chat reply, and when writing, editing, or reviewing documentation, PR text, issues, posts, or other prose.
+description: Write direct prose without AI patterns. Use for chat replies, docs, PRs, and issues.
 ---
 
 # Stop Slop

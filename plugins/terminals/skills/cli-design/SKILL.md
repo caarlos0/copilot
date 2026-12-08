@@ -1,6 +1,6 @@
 ---
 name: cli-design
-description: Design and review command-line interfaces for usability, automation, safety, accessibility, and long-term compatibility. Use when adding or changing commands, flags, help, output, prompts, configuration, or exit behavior.
+description: Design and review CLI commands, flags, help, output, and exit codes.
 user_invocable: true
 ---
 

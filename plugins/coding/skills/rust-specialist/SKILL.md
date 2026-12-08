@@ -1,6 +1,6 @@
 ---
 name: rust-specialist
-description: Rust specialist for implementation, review, refactoring, safety, cross-platform behavior, async/process lifecycles, and measured performance. Use for Rust project work.
+description: Implement, review, and refactor Rust code.
 ---
 
 # Rust Specialist

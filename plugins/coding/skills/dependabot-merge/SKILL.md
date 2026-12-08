@@ -1,6 +1,6 @@
 ---
 name: dependabot-merge
-description: Review and merge open dependency pull requests from Dependabot, Renovate and similar bots across the goreleaser organization and the caarlos0 user. Use for dependency update triage, supply-chain checks on bumps, or bulk dependency merges.
+description: Review and merge Dependabot and Renovate PRs across goreleaser and caarlos0 repos.
 user_invocable: true
 ---
 

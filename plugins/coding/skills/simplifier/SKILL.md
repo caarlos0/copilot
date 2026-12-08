@@ -1,6 +1,6 @@
 ---
 name: simplifier
-description: Final simplification pass over recently changed code without changing behavior. Use after implementation or when explicitly asked to simplify, clean up, or refactor.
+description: Simplify recently changed code without changing behavior.
 ---
 
 # Simplifier

@@ -1,6 +1,6 @@
 ---
 name: change-impact-auditor
-description: Trace a behavioral change through consumers, defaults, docs, tests, errors, and UI. Use when changing configuration, policy, defaults, protocols, or shared data models.
+description: Trace a change to config, defaults, policy, protocols, or shared models through consumers, docs, tests, and UI.
 ---
 
 # Change Impact Auditor

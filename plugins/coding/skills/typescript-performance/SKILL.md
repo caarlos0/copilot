@@ -1,6 +1,6 @@
 ---
 name: typescript-performance
-description: Diagnose and optimize TypeScript checker, build, V8, Node, and browser performance.
+description: Optimize TypeScript build, checker, Node, and browser performance.
 ---
 
 # TypeScript Performance

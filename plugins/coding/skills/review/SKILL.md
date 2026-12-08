@@ -1,6 +1,6 @@
 ---
 name: review
-description: Review code, diffs, branches, commits, and pull requests for necessity, solution placement, alternatives, correctness, tests, simplicity, performance, and usability.
+description: Review code, diffs, commits, and PRs for correctness, scope, tests, and simplicity.
 user_invocable: true
 ---
 

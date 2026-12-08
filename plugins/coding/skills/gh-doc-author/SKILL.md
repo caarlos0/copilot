@@ -1,6 +1,6 @@
 ---
 name: gh-doc-author
-description: Author and revise clear GitHub internal documentation, including design docs, proposals, decision records, runbooks, status updates, and handoffs. Use when writing or editing internal docs for technical or enterprise audiences.
+description: Write GitHub internal docs, such as design docs, proposals, ADRs, runbooks, and status updates.
 user-invocable: true
 ---
 

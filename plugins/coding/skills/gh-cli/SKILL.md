@@ -1,6 +1,6 @@
 ---
 name: gh-cli
-description: Use GitHub CLI efficiently for pull requests, CI checks, workflow runs, logs, and merge status. Use when running gh, waiting for CI, commits, reviews or merges, diagnosing a failed check, or monitoring a pull request.
+description: Use gh for PRs, CI checks, workflow logs, reviews, and merges.
 user_invocable: true
 ---
 

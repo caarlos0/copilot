@@ -1,6 +1,6 @@
 ---
 name: go-doc
-description: Get documentation for any Go library using `go doc`. Use when asked about Go package documentation, API reference, function signatures, or how to use a specific Go library/package.
+description: Look up Go package docs and API signatures with `go doc`.
 ---
 
 # Go Documentation

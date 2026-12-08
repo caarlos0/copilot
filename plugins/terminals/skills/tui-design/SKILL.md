@@ -1,6 +1,6 @@
 ---
 name: tui-design
-description: Design terminal user interfaces and interactive CLIs that stay usable, accessible, and scriptable. Use when building or reviewing a TUI, a full-screen terminal app, or an interactive command-line tool.
+description: Design and review TUIs and interactive terminal apps.
 user_invocable: true
 ---
 
