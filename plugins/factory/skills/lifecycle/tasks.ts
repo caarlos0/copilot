@@ -280,7 +280,10 @@ async function announce(file: string, source: string, events: WriteEvent[]) {
   }
 }
 
-async function writeFactory(file: string, values: Values, operator: boolean, source: string, createOnly = false) {
+async function writeFactory(
+  file: string, values: Values, operator: boolean, source: string, createOnly = false,
+  precondition?: (current: Factory) => void,
+) {
   const original = await readOptional(file);
   const isNew = original === null;
   const now = new Date().toISOString();
@@ -304,6 +307,7 @@ async function writeFactory(file: string, values: Values, operator: boolean, sou
     : JSON.parse(original);
   if (!isObject(current)) throw new Error("Factory must be a JSON object.");
   if (!isNew) validate(current);
+  if (precondition) precondition(current);
 
   const rootPatch: Record<string, any> = { updated_at: values["updated-at"] ?? now };
   for (const [option, field] of [
@@ -739,10 +743,7 @@ async function takeLock(lockFile: string) {
   throw new ConflictError("Factory write is locked by another writer. Read the factory again before you try again.");
 }
 
-export async function update(
-  file: string, values: Values,
-  { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false }: { operator?: boolean; source?: string; createOnly?: boolean } = {},
-) {
+export async function withWriteLock<T>(file: string, fn: (resolvedFile: string) => Promise<T>): Promise<T> {
   try {
     file = await realpath(file);
   } catch (error) {
@@ -752,7 +753,7 @@ export async function update(
   const lockFile = `${file}.write.lock`;
   const lock = await takeLock(lockFile);
   try {
-    return await writeFactory(file, values, operator, source, createOnly);
+    return await fn(file);
   } finally {
     try {
       await lock.close();
@@ -760,6 +761,16 @@ export async function update(
       await rm(lockFile);
     }
   }
+}
+
+export async function update(
+  file: string, values: Values,
+  { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false, precondition }: {
+    operator?: boolean; source?: string; createOnly?: boolean; precondition?: (current: Factory) => void;
+  } = {},
+) {
+  return withWriteLock(file, (resolvedFile) =>
+    writeFactory(resolvedFile, values, operator, source, createOnly, precondition));
 }
 
 const taskOptions = [

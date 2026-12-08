@@ -16,7 +16,7 @@ import { causeTaskValues, detectStops, recordStop, scanStops, type QuietWorker }
 const usage = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]";
 
 type Finding = Record<string, unknown>;
-type Live = { sessionGone: boolean; windows: string[] };
+type Live = { sessionGone: boolean; windows: string[]; blocks: string[] | null };
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], {
   encoding: "utf8",
@@ -94,8 +94,18 @@ const rexJSON = (...args: string[]) => JSON.parse(execFileSync("rex", ["--autost
 // A gone session makes `rex window ls` fail, so ask for the session list first.
 function liveState(session: string): Live {
   const sessions: string[] = rexJSON("ls").sessions.map((s: { session_id: string }) => s.session_id);
-  if (!sessions.some((id) => sameId(id, session))) return { sessionGone: true, windows: [] };
-  return { sessionGone: false, windows: rexJSON("window", "ls", "-s", session).windows.map((w: { window_id: string }) => w.window_id) };
+  if (!sessions.some((id) => sameId(id, session))) return { sessionGone: true, windows: [], blocks: [] };
+  const windows: string[] = rexJSON("window", "ls", "-s", session).windows.map((w: { window_id: string }) => w.window_id);
+  let blocks: string[] | null = null;
+  try {
+    const data = rexJSON("block", "ls", "-s", session);
+    if (Array.isArray(data?.blocks)) {
+      blocks = data.blocks.map((b: { block_id: string }) => b.block_id);
+    }
+  } catch {
+    // Older stubs or servers without `block ls --json` fall back to window checks.
+  }
+  return { sessionGone: false, windows, blocks };
 }
 
 const quietAfter = intervalMs("10m");
@@ -141,11 +151,14 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
     return live;
   };
   const openWindows = () => rex()?.windows ?? [];
+  const openBlocks = () => rex()?.blocks ?? null;
   const missing: Finding[] = [];
   const checkMissing = (worker: Worker | null | undefined, finding: Finding) => {
     if (worker?.status !== "running" || !rex()) return;
     const window = worker.window;
-    if (!window || !openWindows().some((id) => sameId(id, window))) {
+    const blocks = openBlocks();
+    const paneAlive = !worker.pane || blocks === null || blocks.some((id) => sameId(id, worker.pane!));
+    if (!window || !openWindows().some((id) => sameId(id, window)) || !paneAlive) {
       missing.push({
         ...finding,
         window: worker.window ?? null,

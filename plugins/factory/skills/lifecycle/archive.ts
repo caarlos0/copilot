@@ -132,7 +132,8 @@ export async function clean(
   const roles = workerRoles.join("|");
   const files = new RegExp(`^(${roles})-(brief|result)([.-].*)?\\.(md|json)$`);
   const dirs = new RegExp(`^(${roles})-instructions$`);
-  const ruleFiles = /^(brief|result)([.-].*)?\.(md|json)$/;
+  const ruleFiles = /^(?:(backlog|improve)-)?(brief|result)([.-].*)?\.(md|json)$/;
+  const ruleDirs = /^(backlog|improve)-instructions$/;
   const prefixes = new Map(expired.map((task) => [`${project}-${task.id}-`, task.id]));
   const rulePrefixes = new Map(idle.map((rule) => [`${project}-${rule.id}-`, rule.id]));
   // Task artifacts go by the task's resolution date; the others by file age alone.
@@ -143,13 +144,14 @@ export async function clean(
       continue;
     }
     const pattern = entry.isFile() ? files : entry.isDirectory() ? dirs : null;
+    const rulePattern = entry.isFile() ? ruleFiles : entry.isDirectory() ? ruleDirs : null;
     for (let at = entry.name.indexOf("-"); at !== -1; at = entry.name.indexOf("-", at + 1)) {
       const prefix = entry.name.slice(0, at + 1);
       const rest = entry.name.slice(at + 1);
       const task = prefixes.get(prefix);
       const rule = rulePrefixes.get(prefix);
       if (task !== undefined && pattern?.test(rest)) artifacts.set(entry.name, { category: "task", task, age: 0 });
-      else if (rule !== undefined && entry.isFile() && ruleFiles.test(rest) && !artifacts.has(entry.name)) {
+      else if (rule !== undefined && rulePattern?.test(rest) && !artifacts.has(entry.name)) {
         artifacts.set(entry.name, { category: "rule", rule, age: olderThan });
       }
     }

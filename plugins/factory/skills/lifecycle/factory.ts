@@ -6,6 +6,7 @@ type Command = () => Promise<{ main: Main }>;
 
 const commands: Record<string, Command> = {
   write: () => import("./tasks.ts"),
+  brief: () => import("./brief.ts"),
   broker: () => import("./broker.ts"),
   reconcile: () => import("./reconcile.ts"),
   serve: () => import("./serve.ts"),
@@ -15,6 +16,10 @@ const commands: Record<string, Command> = {
   archive: () => import("./archive.ts"),
   "session-metrics": () => import("./session-metrics.ts"),
   "pr-watch": () => import("./pr-watch.ts"),
+};
+
+const workerCommands: Record<string, Command> = {
+  launch: () => import("./launch.ts"),
 };
 
 const hooks: Record<string, Command> = {
@@ -30,6 +35,9 @@ Usage: node factory.mjs COMMAND [ARGS]
 
 Commands:
   write FILE [OPTIONS]      Create or update a factory.json file (node factory.mjs write --help)
+  brief FILE [OPTIONS]      Generate a worker brief and private worker instructions
+  worker launch FILE [OPTIONS]
+                            Preflight, reserve, and launch a worker in Rex
   broker wait|emit|cursor|armed
                             Wait for events, emit them, read the cursor, check the waiter
   reconcile FILE            Sweep a factory file and print findings
@@ -47,11 +55,37 @@ Commands:
 Every command takes --help.
 Exit: 2 for invalid usage.`;
 
+const workerUsage = `Manage factory workers.
+
+Usage: node factory.mjs worker SUBCOMMAND [ARGS]
+
+Subcommands:
+  launch FILE [OPTIONS]     Preflight, reserve, and launch a worker in Rex
+
+Every subcommand takes --help.
+Exit: 2 for invalid usage.`;
+
 async function main(argv: string[]) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
     (name === undefined ? console.error : console.log)(usage);
     process.exitCode = name === undefined ? 2 : 0;
+    return;
+  }
+  if (name === "worker") {
+    const [sub, ...args] = rest;
+    if (sub === undefined || sub === "-h" || sub === "--help") {
+      (sub === undefined ? console.error : console.log)(workerUsage);
+      process.exitCode = sub === undefined ? 2 : 0;
+      return;
+    }
+    const load = Object.hasOwn(workerCommands, sub) ? workerCommands[sub] : undefined;
+    if (!load) {
+      console.error(`Unknown worker subcommand "${sub}".\n\n${workerUsage}`);
+      process.exitCode = 2;
+      return;
+    }
+    await (await load()).main(args);
     return;
   }
   if (name === "hook") {

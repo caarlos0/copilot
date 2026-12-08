@@ -87,7 +87,7 @@ function listWorktrees(cwd: string) {
   return entries;
 }
 
-function readTemplate() {
+export function readWorktreeTemplate() {
   const file = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"), "settings.json");
   let settings;
   try {
@@ -104,10 +104,39 @@ function readTemplate() {
   return value;
 }
 
+export function worktreeRoot(repoPath: string, template = readWorktreeTemplate()) {
+  const withRepo = template
+    .replaceAll("{repoPath}", repoPath)
+    .replace(/^~(?=\/|$)/, homedir());
+  const firstPlaceholder = withRepo.indexOf("{");
+  const prefix = firstPlaceholder === -1 ? withRepo : withRepo.slice(0, firstPlaceholder);
+  const trimmed = prefix.replace(/\/+$/, "") || "/";
+  return resolve(repoPath, trimmed);
+}
+
+export function primaryCheckout(cwd: string) {
+  const worktrees = listWorktrees(cwd);
+  if (!worktrees.length) throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
+  return real(worktrees[0].path);
+}
+
+export function resolveWorktree(cwd: string, targetPath: string) {
+  const worktrees = listWorktrees(cwd);
+  if (!worktrees.length) throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
+  const repoPath = real(worktrees[0].path);
+  const canonical = real(targetPath);
+  const match = worktrees.find((entry) => real(entry.path) === canonical) ?? null;
+  return {
+    repoPath,
+    worktree: match ? { path: real(match.path), branch: match.branch } : null,
+    worktrees: worktrees.map((entry) => ({ path: real(entry.path), branch: entry.branch })),
+  };
+}
+
 function context(cwd: string): Context {
   const worktrees = listWorktrees(cwd);
   const repoPath = worktrees[0].path;
-  return { cwd, worktrees, repoPath, template: readTemplate() };
+  return { cwd, worktrees, repoPath, template: readWorktreeTemplate() };
 }
 
 function templatePath({ repoPath, template }: Context, name: string) {

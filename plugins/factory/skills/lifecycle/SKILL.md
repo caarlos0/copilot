@@ -275,11 +275,12 @@ It is a dry run unless you pass `--run`. `--older-than` takes days or hours
 `<project>-<task>-<role>-instructions/`. Name the instructions directory of each
 worker that way, so that the command finds it. It never touches a file that an
 open task names, a task with pending dashboard feedback, or anything modified in
-the last 24 hours. Those show under `kept`. It also deletes, by file age alone
-(`--older-than`), the `<project>-<rule>-brief*.md` and
-`<project>-<rule>-result*.json` files of a rule whose worker is not running. It
-also deletes worker scratch files (`completion*`, `discovery*`, `queue-*`;
-`.json` and `.txt`). It skips a rule with a running worker. The dry run prints
+the last 24 hours. Those show under `kept`. It also deletes, by file age alone (`--older-than`), the
+`<project>-<rule>-<role>-brief*.md`, `<project>-<rule>-<role>-result*.json`,
+`<project>-<rule>-<role>-instructions/`, and legacy `<project>-<rule>-brief*.md`
+and `<project>-<rule>-result*.json` artifacts of a rule whose worker is not
+running. It also deletes worker scratch files (`completion*`, `discovery*`,
+`queue-*`; `.json` and `.txt`). It skips a rule with a running worker. The dry run prints
 `counts` for each category (`task`, `rule`, `worker`). It also reports each file
 over 100 MB that no factory file names and that is older than 24 hours as
 `stale-large`. That is a report only: ask the user before you delete one.
@@ -1215,31 +1216,27 @@ edits, commits, or pushes. Use a new worktree for every task:
 node /abs/path/to/factory.mjs worktree create fix-login
 ```
 
-Record the returned `.path`. Write the brief and worker instructions for that
-path. In the same shell call as the preflight and launch, set `WORKER_DIR`,
-`INSTRUCTIONS_DIR`, `FILE`, and `STATE_DIR` to their absolute paths:
+Record the returned `.path`. Generate the brief and private worker instructions,
+then launch the worker with `factory.mjs`:
 
 ```sh
-: "${WORKER_DIR:?set the worker cwd}" "${INSTRUCTIONS_DIR:?set the instructions directory}" "${FILE:?set the factory file}" "${STATE_DIR:?set the state directory}" &&
-NAME=$(node /abs/path/to/factory.mjs worker-name --role implementation --ref '#42' --summary 'Fix login redirect') &&
-SOURCE=$(realpath "$INSTRUCTIONS_DIR/worker.instructions.md") &&
-CUSTOM_INSTRUCTIONS="${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$INSTRUCTIONS_DIR" &&
-SOURCES=$(env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" copilot -C "$WORKER_DIR" --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" instruction list --json) &&
-printf '%s\n' "$SOURCES" | jq -e --arg source "$SOURCE" 'any(.[]; .sourcePath == $source and .defaultDisabled == false)' &&
-rex window new -c "$WORKER_DIR" -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK=fix-login FACTORY_ROLE=implementation FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
+node /abs/path/to/factory.mjs brief "$FILE" --task fix-login --role implementation --input /abs/path/to/brief-input.json
+node /abs/path/to/factory.mjs worker launch "$FILE" --task fix-login --role implementation
 ```
 
-If the task already has an open review worker pane (for example, an external PR
-given for review), open the implementation worker in that same tab as a vertical
-split (side-by-side, `--split=right`), not a new tab. Replace `rex window new ...`
-with
-`rex split -s "$REX_SESSION" -b "$REVIEW_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- ...`
-and record the returned `.block_ids[0]` pane with the shared window ID.
-
-`$STATE_DIR` is the factory state directory. Replace `$HOME/Developer/worktrees`
-with the worktree root from `worktreePathTemplate` when it differs. Add the
-deny flags from "Launch rules" before `-i`. Add `--model` and
-`--reasoning-effort` after `--agent` only as "Launch rules" says.
+`factory.mjs brief` validates the typed JSON input, derives the task ID, role,
+current `feedback_id`, and PR from the factory file, writes
+`<project>-<id>-<role>-instructions/worker.instructions.md` and
+`<project>-<id>-<role>-brief.md` atomically, and prints
+`{"status","reason","brief","result","instructions","feedback_id"}`.
+`factory.mjs worker launch` checks lifecycle and capacity, runs Copilot
+instruction discovery at the exact launch `cwd` and `env`, reserves the
+`unknown` worker record, launches in Rex (`rex split --split=right --focus=false`
+beside a live sibling pane in the same tab, or `rex window new --focus=false`
+for the first worker), records the returned pane and window IDs with `running`
+status, and prints
+`{"status","reason","task","rule","role","name","cwd","pane","window","brief","result","revision"}`.
+Both commands accept `--dry-run` to validate without mutating state or launching.
 
 `factory.mjs worktree` is a dependency-free helper. It prints JSON
 `{path, branch, created_by_run}`. Record the worktree with `factory.mjs write
@@ -1338,20 +1335,21 @@ read-only brief that explicitly invokes `cross-model-review`. Keep the model
 choice within the user's preferences and the resolved spend budget.
 
 When you review a PR authored by the factory (a task with an existing
-implementation worker), open the review pane in the same Rex tab (window) as
-the implementation worker as a vertical split (side-by-side, `--split=right`),
-never in a separate tab. Use `rex split` (not `rex window new`):
+implementation worker), `factory.mjs worker launch` opens the review pane in the
+same Rex tab (window) as the implementation worker as a vertical split
+(side-by-side, `--split=right`), never in a separate tab:
 
 ```sh
-rex split -s "$REX_SESSION" -b "$IMPL_PANE" --split=right --focus=false -c "$WORKER_DIR" --json -- env COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$CUSTOM_INSTRUCTIONS" FACTORY_TASK="$TASK" FACTORY_ROLE=review FACTORY_FILE="$FILE" copilot --agent coding:caarlos0 --name "$NAME" --yolo --sandbox --add-dir "$HOME/Developer/worktrees" --add-dir "$STATE_DIR" -i 'Read /abs/brief.md and do it.'
+node /abs/path/to/factory.mjs brief "$FILE" --task "$TASK" --role review --input /abs/path/to/review-input.json
+node /abs/path/to/factory.mjs worker launch "$FILE" --task "$TASK" --role review
 ```
 
-Record the new pane ID (`.block_ids[0]`) and the shared window ID of the
-implementation worker in the factory file. For an external PR given for review
-(no implementation worker yet), open the review worker in its own tab with
-`rex window new`, and split any later implementation worker into that tab as a
-vertical split (`--split=right`). The review worker also stays open until the
-task is merged and `resolved`, or until the user tells the factory to close it.
+For an external PR given for review (no live implementation worker pane),
+`factory.mjs worker launch` opens the review worker in its own background tab
+with `rex window new`, and splits any later implementation worker into that tab
+as a vertical split (`--split=right`). The review worker also stays open until
+the task is merged and `resolved`, or until the user tells the factory to close
+it.
 
 The worker must never check out, switch, reset, or clean a shared
 implementation worktree. It reads the exact remote PR head, not uncommitted

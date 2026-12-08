@@ -230,10 +230,44 @@ test("is quiet when everything is reconciled", async (t) => {
 test("reads Rex with --autostart=false", async (t) => {
   const log = join(tmpdir(), `reconcile-rex-args-${process.pid}`);
   t.after(() => rm(log, { force: true }));
-  const f = await fixture(t, `#!/bin/sh\necho "$@" >> "${log}"\ncase "$2" in ls) echo '{"sessions":[{"session_id":"session:work"}]}' ;; *) echo '{"windows":[]}' ;; esac\n`);
+  const f = await fixture(t, `#!/bin/sh\necho "$@" >> "${log}"\ncase "$2" in ls) echo '{"sessions":[{"session_id":"session:work"}]}' ;; window) echo '{"windows":[]}' ;; block) echo '{"blocks":[]}' ;; esac\n`);
   await f.run([task("done", "resolved", { workers: { implementation: { status: "closed", window } } })]);
   const calls = (await readFile(log, "utf8")).trim().split("\n");
-  assert.deepEqual(calls, ["--autostart=false ls --json", "--autostart=false window ls -s session:work --json"]);
+  assert.deepEqual(calls, [
+    "--autostart=false ls --json",
+    "--autostart=false window ls -s session:work --json",
+    "--autostart=false block ls -s session:work --json",
+  ]);
+});
+
+test("flags a closed pane in a shared split window as worker-missing while keeping live sibling", async (t) => {
+  const splitRex = `#!/bin/sh
+case "$2" in
+  ls) echo '{"sessions":[{"session_id":"session:work"}]}' ;;
+  window) echo '{"windows":[{"window_id":"${window}","title":"impl"}]}' ;;
+  block) echo '{"blocks":[{"block_id":"block:live-impl","window_id":"${window}"}]}' ;;
+esac
+`;
+  const f = await fixture(t, splitRex);
+  const { findings, errors } = await f.run([
+    task("shared", "review", {
+      workers: {
+        implementation: { status: "running", window, pane: "block:live-impl", brief: "i.md", result: "i.json" },
+        review: { status: "running", window, pane: "block:dead-review", brief: "r.md", result: "r.json" },
+      },
+    }),
+  ]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(findings, [{
+    kind: "worker-missing",
+    task: "shared",
+    role: "review",
+    worktree: null,
+    window,
+    pane: "block:dead-review",
+    brief: "r.md",
+    result: "r.json",
+  }]);
 });
 
 test("reports a Rex failure without failing the sweep", async (t) => {

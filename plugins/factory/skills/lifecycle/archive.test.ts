@@ -269,3 +269,35 @@ test("cleans attachments of old resolved tasks and keeps open and fresh ones", a
   f.clean("--run");
   assert.deepEqual((await readdir(attDir)).sort(), ["fresh-1.png", "old-2.jpg", "open-1.png"]);
 });
+
+test("cleans role-based rule artifacts and instructions dirs while keeping running rule", async (t) => {
+  const [idleRule, runningRule] = example.rules.map((r: { id: string }) => r.id);
+  const f = await fixture(t, [], [], [runningRule]);
+  await f.put(`owner.repo-${idleRule}-backlog-brief.md`, 20);
+  await f.put(`owner.repo-${idleRule}-backlog-result.json`, 20);
+  const oldInstDir = join(f.directory, `owner.repo-${idleRule}-backlog-instructions`);
+  await mkdir(oldInstDir);
+  await writeFile(join(oldInstDir, "worker.instructions.md"), "old");
+  await utimes(oldInstDir, daysAgo(20), daysAgo(20));
+
+  await f.put(`owner.repo-${runningRule}-improve-brief.md`, 20);
+  const runInstDir = join(f.directory, `owner.repo-${runningRule}-improve-instructions`);
+  await mkdir(runInstDir);
+  await writeFile(join(runInstDir, "worker.instructions.md"), "running");
+  await utimes(runInstDir, daysAgo(20), daysAgo(20));
+
+  const dry = f.clean();
+  assert.deepEqual(dry.delete.map(basename).sort(), [
+    `owner.repo-${idleRule}-backlog-brief.md`,
+    `owner.repo-${idleRule}-backlog-instructions`,
+    `owner.repo-${idleRule}-backlog-result.json`,
+  ]);
+  assert.deepEqual(dry.counts, { rule: 3 });
+
+  f.clean("--run");
+  assert.deepEqual((await f.names()).sort(), [
+    `owner.repo-${runningRule}-improve-brief.md`,
+    `owner.repo-${runningRule}-improve-instructions`,
+    "owner.repo-factory.json",
+  ].sort());
+});

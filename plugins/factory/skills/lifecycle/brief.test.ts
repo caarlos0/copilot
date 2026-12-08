@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import test from "node:test";
+import {
+  INVESTIGATION_HARD_LINE,
+  PATH_RULE,
+  REX_RULES,
+  artifactPaths,
+  renderBrief,
+  renderInstructions,
+  shellQuote,
+  standingCostLines,
+  validateBriefContent,
+  validateInstructionsContent,
+  type BriefRole,
+} from "./brief.ts";
+
+const FACTORY_MJS = join(import.meta.dirname, "factory.mjs");
+const EXAMPLE = JSON.parse(readFileSync(join(import.meta.dirname, "factory.example.json"), "utf8"));
+
+function runFactory(args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawnSync(process.execPath, [FACTORY_MJS, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ...env },
+  });
+}
+
+function makeFactory(overrides: Record<string, unknown> = {}) {
+  const baseTask = EXAMPLE.tasks.find((t: { state: string }) => t.state === "implementation") ?? EXAMPLE.tasks[0];
+  return {
+    ...EXAMPLE,
+    revision: 1,
+    project: "acme.proj",
+    status: "active",
+    rex_session: "session:work",
+    tasks: [
+      {
+        ...baseTask,
+        id: "fix-login",
+        title: "Fix login redirect",
+        state: "implementation",
+        issue: "https://github.com/acme/proj/issues/42",
+        pr: "https://github.com/acme/proj/pull/42",
+        feedback: { id: "fb-2", acknowledged_id: "fb-2", acknowledged_at: "2026-05-01T12:01:00Z" },
+        history: [
+          { state: "implementation", at: "2026-05-01T12:00:00Z", note: "Adjust redirect", source: "dashboard", feedback_id: "fb-2" },
+        ],
+        worktree: { path: "/tmp/wt/fix-login", created_by_run: true },
+        workers: {},
+      },
+    ],
+    rules: [
+      { ...EXAMPLE.rules[0], id: "scan", kind: "backlog", worker: null },
+      { ...EXAMPLE.rules[0], id: "improve", kind: "improve", worker: null },
+    ],
+    ...overrides,
+  };
+}
+
+test("shellQuote handles plain strings, spaces, and apostrophes", () => {
+  assert.equal(shellQuote("/abs/simple.json"), "'/abs/simple.json'");
+  assert.equal(shellQuote("/tmp/my dir/it's-file.json"), "'/tmp/my dir/it'\\''s-file.json'");
+});
+
+test("table-driven render and validation for all 5 roles", () => {
+  const cases: Array<{
+    role: BriefRole;
+    kind: "task" | "rule";
+    id: string;
+    checks: (brief: string, instructions: string) => void;
+  }> = [
+    {
+      role: "investigation",
+      kind: "task",
+      id: "fix-login",
+      checks: (brief, instructions) => {
+        assert.ok(brief.includes(INVESTIGATION_HARD_LINE));
+        assert.match(brief, /read-only/i);
+        assert.match(brief, /"task": "fix-login"/);
+        assert.match(brief, /"feedback_id": "fb-2"/);
+        assert.match(brief, /--task 'fix-login'/);
+        assert.match(brief, /"role":"investigation"/);
+        assert.ok(instructions.includes(PATH_RULE));
+        assert.ok(instructions.includes(REX_RULES));
+      },
+    },
+    {
+      role: "implementation",
+      kind: "task",
+      id: "fix-login",
+      checks: (brief) => {
+        assert.match(brief, /only writable root/i);
+        assert.match(brief, /primary checkout/i);
+        for (const line of standingCostLines(FACTORY_MJS)) assert.ok(brief.includes(line));
+        assert.match(brief, /"task": "fix-login"/);
+        assert.match(brief, /"pr": "https:\/\/github\.com\/acme\/proj\/pull\/42"/);
+        assert.match(brief, /--task 'fix-login'/);
+      },
+    },
+    {
+      role: "review",
+      kind: "task",
+      id: "fix-login",
+      checks: (brief) => {
+        assert.match(brief, /cross-model-review/);
+        assert.match(brief, /remote PR head/i);
+        assert.match(brief, /"verdict"/);
+        assert.match(brief, /pr-watch/);
+        assert.match(brief, /"role":"review"/);
+      },
+    },
+    {
+      role: "backlog",
+      kind: "rule",
+      id: "scan",
+      checks: (brief) => {
+        assert.match(brief, /"task": "scan"/);
+        assert.match(brief, /--task 'scan'/);
+        assert.match(brief, /"role":"backlog"/);
+        assert.match(brief, /Backlog rule details/);
+      },
+    },
+    {
+      role: "improve",
+      kind: "rule",
+      id: "improve",
+      checks: (brief) => {
+        assert.match(brief, /"task": "improve"/);
+        assert.match(brief, /--task 'improve'/);
+        assert.match(brief, /"role":"improve"/);
+        assert.match(brief, /Metrics file/);
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const factoryFile = "/tmp/state/acme.proj-factory.json";
+    const paths = artifactPaths(factoryFile, tc.id, tc.role);
+    const instructions = renderInstructions(paths.brief);
+    assert.doesNotThrow(() => validateInstructionsContent(instructions, { briefPath: paths.brief }));
+
+    const pr = tc.kind === "task" ? "https://github.com/acme/proj/pull/42" : null;
+    const feedbackId = tc.kind === "task" ? "fb-2" : null;
+    const brief = renderBrief({
+      factoryFile,
+      factoryScript: FACTORY_MJS,
+      project: "acme.proj",
+      id: tc.id,
+      kind: tc.kind,
+      role: tc.role,
+      title: `Title for ${tc.id}`,
+      issue: tc.kind === "task" ? "#42" : null,
+      pr,
+      feedbackId,
+      briefPath: paths.brief,
+      resultPath: paths.result,
+      resultName: paths.resultName,
+      input: {
+        request: "Verbatim request.",
+        goal: "Accomplish the bounded goal.",
+        scope: ["Only touch the target module"],
+        constraints: ["Keep tests green"],
+        acceptance: ["Tests pass"],
+        cwd: tc.kind === "task" ? "/tmp/wt/fix-login" : "/tmp/repo",
+        ...(tc.role === "review" ? { skills: ["cross-model-review"] } : {}),
+        ...(tc.role === "improve"
+          ? {
+              rule_data: {
+                window_start: "2026-05-01T00:00:00Z",
+                metrics_file: "/tmp/state/metrics.json",
+                registry_file: "/tmp/state/sessions.json",
+                improve_doc: "/tmp/repo/plugins/factory/improve.md",
+              },
+            }
+          : {}),
+      },
+    });
+    assert.doesNotThrow(() =>
+      validateBriefContent(brief, {
+        id: tc.id,
+        role: tc.role,
+        factoryFile,
+        resultPath: paths.result,
+        resultName: paths.resultName,
+        feedbackId,
+        pr,
+      }),
+    );
+    tc.checks(brief, instructions);
+  }
+});
+
+test("brief CLI handles dry-run, writes artifacts, quotes spaces/apostrophes, and enforces guards", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "factory brief it's "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const factoryFile = join(dir, "acme.proj-factory.json");
+  const inputFile = join(dir, "input.json");
+  await writeFile(factoryFile, JSON.stringify(makeFactory(), null, 2));
+  await writeFile(inputFile, JSON.stringify({
+    request: "Fix the login redirect bug.",
+    goal: "Fix the login redirect bug.",
+    scope: ["plugins/factory/skills/lifecycle/"],
+    constraints: ["No unrelated edits"],
+    acceptance: ["node --test passes"],
+    cwd: "/tmp/wt/fix-login",
+  }));
+
+  // 1. --task and --rule XOR
+  const both = runFactory(["brief", factoryFile, "--task", "fix-login", "--rule", "scan", "--role", "implementation", "--input", inputFile]);
+  assert.notEqual(both.status, 0);
+  const neither = runFactory(["brief", factoryFile, "--role", "implementation", "--input", inputFile]);
+  assert.notEqual(neither.status, 0);
+
+  // 2. Role/target mismatch
+  const mismatch = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "backlog", "--input", inputFile]);
+  assert.notEqual(mismatch.status, 0);
+
+  // 3. Stale feedback_id rejected
+  const staleInput = join(dir, "stale.json");
+  await writeFile(staleInput, JSON.stringify({
+    request: "Old feedback",
+    goal: "Old feedback",
+    scope: ["a"],
+    acceptance: ["b"],
+    cwd: "/tmp/wt/fix-login",
+    feedback_id: "fb-1",
+  }));
+  const staleRes = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "implementation", "--input", staleInput]);
+  assert.notEqual(staleRes.status, 0);
+  assert.match(staleRes.stdout + staleRes.stderr, /feedback_id/i);
+
+  // 4. Dry-run writes nothing
+  const dry = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "implementation", "--input", inputFile, "--dry-run"]);
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  const dryOut = JSON.parse(dry.stdout);
+  assert.equal(dryOut.status, "dry-run");
+  assert.equal(dryOut.feedback_id, "fb-2");
+  await assert.rejects(stat(dryOut.brief), { code: "ENOENT" });
+  await assert.rejects(stat(dryOut.instructions), { code: "ENOENT" });
+
+  // 5. Real run writes brief and instructions with properly shell-quoted paths
+  const real = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "implementation", "--input", inputFile]);
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  const realOut = JSON.parse(real.stdout);
+  assert.equal(realOut.status, "created");
+  const briefText = await readFile(realOut.brief, "utf8");
+  const instText = await readFile(realOut.instructions, "utf8");
+  assert.ok(briefText.includes(shellQuote(await realpath(factoryFile))));
+  assert.ok(briefText.includes(realOut.result));
+  assert.ok(instText.includes(realOut.brief));
+
+  // 6. Active worker artifact overwrite refused
+  const activeFactory = makeFactory();
+  (activeFactory.tasks[0].workers as Record<string, unknown>).implementation = {
+    status: "running",
+    pane: "block:1",
+    window: "window:1",
+    brief: basename(realOut.brief),
+    result: basename(realOut.result),
+  };
+  await writeFile(factoryFile, JSON.stringify(activeFactory, null, 2));
+  const overwrite = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "implementation", "--input", inputFile]);
+  assert.notEqual(overwrite.status, 0);
+  assert.match(overwrite.stdout + overwrite.stderr, /active/i);
+});
