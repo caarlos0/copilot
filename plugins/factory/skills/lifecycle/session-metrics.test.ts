@@ -158,3 +158,31 @@ test("usage errors exit 2 and a bad registry exits 1", async (t) => {
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stderr, /line 1 is not a session entry/);
 });
+
+test("measureFile handles malformed/undated lines, bare CR, multibyte no-LF tail, and file-order timestamps", async (t) => {
+  const { measureFile } = await import("./session-metrics.ts");
+  const directory = await mkdtemp(join(tmpdir(), "metrics-ref-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "events.jsonl");
+  const content = [
+    event(120, "session.start"),
+    "",
+    "{bad-json",
+    JSON.stringify({ type: "session.start", timestamp: "not-a-date" }),
+    "null",
+    event(60, "session.usage_record", { usage: { model: "m1", inputTokens: 10, outputTokens: 1 } }),
+    event(180, "session.usage_record", { usage: { model: "模型-🚀", inputTokens: 20, outputTokens: 2, copilotUsage: { totalNanoAiu: 1_000_000_000 } } }),
+  ];
+  await writeFile(file, `${content[0]}\r${content[1]}\r\n${content[2]}\n${content[3]}\n${content[4]}\n${content[5]}\n${content[6]}`);
+  const metrics = await measureFile(file);
+  assert.equal(metrics.events, 3);
+  assert.equal(metrics.skipped_lines, 1);
+  // File order: first encountered is +120s, last encountered is +180s (wall_minutes = 1, not 2).
+  assert.equal(metrics.started_at, new Date(start + 120_000).toISOString());
+  assert.equal(metrics.ended_at, new Date(start + 180_000).toISOString());
+  assert.equal(metrics.wall_minutes, 1);
+  assert.deepEqual(metrics.usage.models, ["m1", "模型-🚀"]);
+  assert.equal(metrics.usage.input_tokens, 30);
+  assert.equal(metrics.usage.output_tokens, 3);
+  assert.equal(metrics.usage.nano_aiu, 1_000_000_000);
+});
