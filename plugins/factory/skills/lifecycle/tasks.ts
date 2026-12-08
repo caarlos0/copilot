@@ -790,6 +790,21 @@ export async function withWriteLock<T>(file: string, fn: (resolvedFile: string) 
   }
 }
 
+export async function saveFactory(
+  canonicalFile: string,
+  original: string | null,
+  next: Factory,
+  { source = "coordinator", events = [] }: { source?: string; events?: WriteEvent[] } = {},
+): Promise<Factory> {
+  validate(next);
+  if (await readOptional(canonicalFile) !== original) {
+    throw new ConflictError("The factory changed during the update. Read it again and reconcile. Then try again.");
+  }
+  await writeFileAtomic(canonicalFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  if (events.length) await announce(canonicalFile, source, events);
+  return next;
+}
+
 export async function update(
   file: string, values: Values,
   { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false, precondition }: {

@@ -142,6 +142,14 @@ test("allows edits inside the state directories and $TMPDIR", () => {
   );
 });
 
+test("worker-no-release denies factory.mjs release for workers and allows coordinators", () => {
+  const workerEnv = { FACTORY_TASK: "task-a", FACTORY_ROLE: "implementation" };
+  const cmd = "node /p/factory.mjs release /f.json --task task-a";
+  denied(runWith(workerEnv, { toolName: "bash", toolArgs: { command: cmd }, cwd: worktree }), "worker-no-release");
+  denied(runWith({ FACTORY_ROLE: "review" }, { toolName: "bash", toolArgs: { command: `sh -c '${cmd}'` }, cwd: worktree }), "worker-no-release");
+  assert.equal(bash(cmd), null, "coordinator may run factory.mjs release");
+});
+
 test("allows unrelated tools and fails open on bad input", () => {
   assert.equal(run({ toolName: "view", toolArgs: { path: "/etc/hosts" }, cwd: home }), null);
   assert.equal(run({ toolName: "bash", toolArgs: {}, cwd: home }), null);

@@ -378,18 +378,18 @@ leave work undone. Treat each finding as unfinished work:
   PR land on GitHub and are never flagged. This is expected while an
   implementation or review worker still runs. Otherwise, verify the branch and
   land it or block it.
-- `open-window`: a resolved task still has an open Rex window. Release it as in
-  "Release panes".
+- `open-window`: a resolved task still has an open Rex pane. Release it with
+  `node factory.mjs release FILE --task ID` (see "Release panes").
 - `rule-worker-done`: the worker of a rule has a `complete` result newer than the
   `last_run_at` of the rule (or any `complete` result when the rule never ran),
-  and its Rex window is still open or its status is still `running`. Read the
-  result and process the candidates. Clear the record with
-  `--rule ID --rule-worker null`, and close the window (see "Find more work").
+  and its Rex pane is still open or its status is still `running`. Read the
+  result and process the candidates. Release the pane with
+  `node factory.mjs release FILE --rule ID` (see "Find more work").
 - `merged-worktree`: the worktree of a `merged` task is clean and its HEAD is in
   the default branch, or the task has a merged PR. If `created_by_run` is true,
-  remove the worktree with `factory.mjs worktree delete NAME` as in "Release panes". For
-  a task with a PR, the finding carries the exact `command`, which has
-  `--merged-pr URL`. Do not remove a reused worktree (`false`).
+  `node factory.mjs release FILE --task ID` removes the eligible worktree (or use
+  `factory.mjs worktree delete NAME` with `--merged-pr URL` when needed). Do not
+  remove a reused worktree (`false`).
 - `duplicate-task`: two or more tasks hold one piece of work. The issue or PR of
   one task is in the `issue`, `pr` or `links` of the other. Or GitHub says that
   an open PR task closes the issue of another task (`gh pr view --json
@@ -671,9 +671,9 @@ is a search rule. It follows the same start, request, and queue-drain rules.
    - **Backlog:** start one worker, unless the rule's `worker` is still
      `running` and alive. Verify its pane identity first. Record it with
      `--rule ID --rule-worker JSON`. In the same step in which you read its
-     result, close the worker's tab. Then clear the record with
-     `--rule ID --rule-worker null` (or `closed`). A tab that stays open after
-     you read the result shows as `rule-worker-done` in the sweep.
+     result, run `node factory.mjs release "$FILE" --rule ID` to close the idle
+     pane and mark the rule worker closed. A tab that stays open after you read
+     the result shows as `rule-worker-done` in the sweep.
 4. Accept links and tasks the user gives you at any time. Do not wait for
    other workers. The `ignored` list does not apply to a link that the user
    sends. If the link is in that list, remove the entry when you create or
@@ -1782,10 +1782,9 @@ steps in order, in the same turn:
    event, record the mismatch, and re-arm. `factory.mjs reconcile` stays the
    backstop.
 2. Mirror the final result of the worker (`merged: true`) with `factory.mjs write`.
-3. Close the worker and review panes (see "Release panes").
-4. Plan and remove an eligible worktree with `factory.mjs worktree delete NAME`, under the
-   rules in "Release panes".
-5. Re-arm the waiter.
+3. Run `node factory.mjs release "$FILE" --task ID` to close the eligible
+   worker and review panes and remove an eligible worktree (see "Release panes").
+4. Re-arm the waiter.
 
 A missed or lost `pr.merged` costs only time. On the next wake, the reconcile
 sweep finds the merged PR, the complete result, and the merged worktree.
@@ -1828,53 +1827,63 @@ every waiting worker. This replaces "one follow-up per move" for queued workers.
 
 ## Release panes
 
-Closing the worker panes of a task is part of the same step that records `resolved`.
-Do not end the turn after you write `resolved` until the release of each pane is
-written and the panes are closed, or the reason they stay is recorded. The
-`open-window` finding from `factory.mjs reconcile` flags any pane that remains.
+Use `node factory.mjs release FILE (--task ID | --rule ID) [--role ROLE] [--force-close] [--dry-run]`
+to release worker panes and eligible worktrees. Closing the worker panes of a
+task is part of the same step that records `resolved`. Do not end the turn after
+you write `resolved` until you run `factory.mjs release` and record or report
+any pane that stays open. The `open-window` finding from `factory.mjs reconcile`
+flags any pane that remains.
 
-- **Investigation:** Verify the saved result and make sure that the worker is
-  idle, with no running tool or watcher. Then close its pane.
-- **Implementation and review:** Keep both panes open until the task is merged
-  and `resolved`, or until the user tells the factory to close them. A worker
-  may be idle, but its pane stays open. An idle prompt, a `waiting` result, a
-  `worker-quiet` finding, a passed review, a created PR, passing CI, or enabled
-  auto-merge is not a release condition. Because implementation and review share
-  one Rex window, close the whole window once (`rex window close -s "$REX_SESSION" "$WINDOW_ID"`)
-  when GitHub confirms the merge (or local `--ff-only` lands) and the final
-  result is verified, or when the user asks to close it. A `pr.merged` event
+```sh
+node factory.mjs release "$FILE" --task issue-42
+node factory.mjs release "$FILE" --task issue-42 --role investigation
+node factory.mjs release "$FILE" --rule backlog-1
+node factory.mjs release "$FILE" --task issue-42 --dry-run
+```
+
+The command prints one JSON object (`status`, `reason`, `closed_panes`,
+`closed_windows`, `kept`, `stray_candidates`, `worktree`, `revision`). It exits
+0 for `released`, `noop`, `kept`, or `dry-run`; 1 for `partial` or `error`; and
+2 for invalid usage.
+
+- **Investigation and rules:** Release when the saved result is verified,
+  current, and `complete`, and the worker has positive idle evidence (no active
+  tool, prompt, or watcher).
+- **Implementation and review:** Keep both panes open until the task is
+  `resolved`, or until the user explicitly asks to close them (`--force-close`).
+  A worker may be idle, but its pane stays open. An idle prompt, a `waiting`
+  result, a `worker-quiet` finding, a passed review, a created PR, passing CI,
+  or enabled auto-merge is not a release condition. When all live blocks in the
+  shared Rex window belong to eligible panes of this task, `factory.mjs release`
+  closes the window once; otherwise it closes only the eligible blocks.
+- **Merged resolution:** Requires final merge evidence (`details.merge_commit`
+  or a verified merged result) and positive idle evidence. A `pr.merged` event
   starts this release at once, after the GitHub check in "Merge". Without the
   event, the reconcile sweep starts it.
 - **Resolved without a merge** (`already-fixed`, `duplicate`, `invalid`,
-  `cancelled`, `completed`): Verify that each pane is idle and that nothing is
-  unpushed. Then close the panes.
-- **Blocked:** Keep the panes. A PR closed without a merge is blocked, not
-  delivered. A watcher that stops on closure does not authorize cleanup.
-- Stop only a waiter that you own before you close an identity-verified idle pane.
-- **Stray windows:** Each time you release the panes of a task, list the windows
-  of the session with `rex window ls -s "$REX_SESSION" --json` and `rex block ls -s
-  "$REX_SESSION" --json`. A window is a stray only if all of these are true: no
-  factory file entry (any task, rule, or the factory) records its window or
-  pane; it is not your own window (`$REX_BLOCK`) or one you started, such as the
-  dashboard server; its ID is newer than the worker launch of the task (Rex IDs are
-  time-ordered); and `rex block inspect`/`capture` shows a command run from the
-  worktree of the worker or from the brief. Close each such window with `rex window
-  close` and say what you closed. If any check fails or is unclear, leave the
-  window and report its ID. Never close a window by label alone. The window of
-  another worker can also match. Leave it if the task owner is unclear.
-  Report each stray as a worker rule violation.
+  `cancelled`, `completed`): Requires positive idle evidence and a clean
+  worktree with no unpushed commits.
+- **Blocked and pending feedback:** Never release panes or worktrees while a
+  task is `blocked` or has pending dashboard feedback. `--force-close` never
+  bypasses blocked state, pending feedback, identity checks, idle checks, or
+  worktree policy. A PR closed without a merge is blocked, not delivered.
+- **Dry-run and partial recovery:** `--dry-run` plans without locking, closing
+  panes, deleting worktrees, or writing files. On `partial` failure (exit 1),
+  only verified closed panes are marked `closed`, failed panes stay open, and
+  worktree deletion is skipped. Fix the cause and run `factory.mjs release`
+  again to reconcile from live Rex state.
+- **Stray windows (report-only):** `factory.mjs release` lists unclaimed windows
+  newer than the worker launch that tie to the task worktree or brief and
+  returns them in `stray_candidates`. It never closes stray windows. Report each
+  stray candidate and its ID as a worker rule violation.
 
-Remove a worktree only as a separate action: one that this run created, with
-complete work and nothing uncommitted. Use `factory.mjs worktree delete NAME` (never
-`--force`). It never asks. It removes a clean worktree whose tip is in the
-default branch or in a remote branch. Otherwise it exits 2 with
-`removed: false` and a `reason`. Then leave the worktree alone. A squash-merged PR
-branch is in neither. For a task with a merged PR, add `--merged-pr URL_OR_NUMBER`.
-It checks with `gh api` that the PR is merged. It also checks that the PR head is the
-worktree tip or an ancestor of it, and that the tree is still clean (never `--force`).
-Never delete a reused worktree or one with pending work. The `merged-worktree`
-finding from `factory.mjs reconcile` flags the worktree of a merged task that is ready for
-this.
+`factory.mjs release` deletes a task worktree only when the task is `resolved`,
+`created_by_run` is `true`, no other task or active worker uses it, the tree is
+clean, and the tip is reachable (or matches a verified merged PR head without
+extra unreached local commits). It never uses `--force`. Reused worktrees
+(`created_by_run: false`) and refused worktrees stay intact with their
+provenance preserved. The `merged-worktree` finding from `factory.mjs reconcile`
+flags a merged task worktree that is ready for cleanup.
 
 ## Show the dashboard
 

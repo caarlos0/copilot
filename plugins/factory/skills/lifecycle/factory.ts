@@ -11,6 +11,7 @@ const commands: Record<string, Command> = {
   broker: () => import("./broker.ts"),
   result: () => import("./result.ts"),
   reconcile: () => import("./reconcile.ts"),
+  release: () => import("./release.ts"),
   serve: () => import("./serve.ts"),
   worktree: () => import("./worktree.ts"),
   "worker-name": () => import("./worker-name.ts"),
@@ -46,6 +47,8 @@ Commands:
                             Wait for events, emit them, read the cursor, check the waiter
   result publish|apply      Validate/publish a worker result or apply it to a task
   reconcile FILE            Sweep a factory file and print findings
+  release FILE (--task ID | --rule ID) [OPTIONS]
+                            Release eligible worker panes and worktrees
   serve                     Serve the dashboard
   worktree create|delete|path
                             Manage the worktree of a task

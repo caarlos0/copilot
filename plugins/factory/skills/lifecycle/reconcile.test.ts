@@ -270,6 +270,27 @@ esac
   }]);
 });
 
+test("open-window checks live worker pane when block ls is available", async (t) => {
+  const rexWithBlocks = `#!/bin/sh
+case "$2" in
+  ls) echo '{"sessions":[{"session_id":"session:work"}]}' ;;
+  window) echo '{"windows":[{"window_id":"${window}"}]}' ;;
+  block) echo '{"blocks":[{"block_id":"block:still-open","window_id":"${window}"}]}' ;;
+esac
+`;
+  const f = await fixture(t, rexWithBlocks);
+  const { findings } = await f.run([
+    task("pane-gone", "resolved", {
+      workers: { implementation: { status: "closed", window, pane: "block:already-closed" } },
+    }),
+    task("pane-live", "resolved", {
+      workers: { implementation: { status: "running", window, pane: "block:still-open" } },
+    }),
+  ]);
+  const openWindows = findings.filter((finding: any) => finding.kind === "open-window");
+  assert.deepEqual(openWindows.map((finding: any) => finding.task), ["pane-live"]);
+});
+
 test("reports a Rex failure without failing the sweep", async (t) => {
   const f = await fixture(t, "#!/bin/sh\necho no server >&2\nexit 1\n");
   const { findings, errors } = await f.run([

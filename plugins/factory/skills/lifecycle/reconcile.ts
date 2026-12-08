@@ -100,7 +100,9 @@ function liveState(session: string): Live {
   try {
     const data = rexJSON("block", "ls", "-s", session);
     if (Array.isArray(data?.blocks)) {
-      blocks = data.blocks.map((b: { block_id: string }) => b.block_id);
+      blocks = data.blocks
+        .map((b: { block_id?: string; id?: string }) => b.block_id ?? b.id)
+        .filter((id: unknown): id is string => typeof id === "string");
     }
   } catch {
     // Older stubs or servers without `block ls --json` fall back to window checks.
@@ -152,6 +154,16 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
   };
   const openWindows = () => rex()?.windows ?? [];
   const openBlocks = () => rex()?.blocks ?? null;
+  const workerLiveWindow = (worker: Worker | null | undefined) => {
+    if (!worker?.window) return undefined;
+    const window = openWindows().find((id) => sameId(id, worker.window!));
+    if (!window) return undefined;
+    const blocks = openBlocks();
+    if (blocks !== null && worker.pane) {
+      return blocks.some((id) => sameId(id, worker.pane!)) ? window : undefined;
+    }
+    return window;
+  };
   const missing: Finding[] = [];
   const checkMissing = (worker: Worker | null | undefined, finding: Finding) => {
     if (worker?.status !== "running" || !rex()) return;
@@ -265,7 +277,7 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
     for (const task of resolved) {
       const seen = new Set<string>();
       for (const [role, worker] of Object.entries(task.workers ?? {})) {
-        const window = openWindows().find((id) => worker?.window && sameId(id, worker.window));
+        const window = workerLiveWindow(worker);
         if (window && !seen.has(window)) {
           seen.add(window);
           findings.push({ kind: "open-window", task: task.id, role, window });
@@ -285,8 +297,7 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
       checkMissing(worker, { kind: "worker-missing", rule: rule.id, role: "rule", worktree: null });
       continue;
     }
-    const windowId = worker?.window;
-    const window = windowId ? openWindows().find((id) => sameId(id, windowId)) : undefined;
+    const window = workerLiveWindow(worker);
     if (window || worker?.status === "running") {
       findings.push({ kind: "rule-worker-done", rule: rule.id, window: window ?? null, result: worker?.result });
     }

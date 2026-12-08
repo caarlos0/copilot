@@ -2617,6 +2617,7 @@ __export(exports_tasks, {
   ConflictError: () => ConflictError,
   main: () => main3,
   previewTaskUpdate: () => previewTaskUpdate,
+  saveFactory: () => saveFactory,
   update: () => update,
   withWriteLock: () => withWriteLock
 });
@@ -3339,6 +3340,17 @@ async function withWriteLock(file, fn) {
       await rm3(lockFile);
     }
   }
+}
+async function saveFactory(canonicalFile, original, next, { source = "coordinator", events = [] } = {}) {
+  validate(next);
+  if (await readOptional(canonicalFile) !== original) {
+    throw new ConflictError("The factory changed during the update. Read it again and reconcile. Then try again.");
+  }
+  await import_write_file_atomic3.default(canonicalFile, `${JSON.stringify(next, null, 2)}
+`, { mode: 384 });
+  if (events.length)
+    await announce(canonicalFile, source, events);
+  return next;
 }
 async function update(file, values, { operator = false, source = operator ? "dashboard" : "coordinator", createOnly = false, precondition } = {}) {
   return withWriteLock(file, (resolvedFile) => writeFactory(resolvedFile, values, operator, source, createOnly, precondition));
@@ -6183,6 +6195,9 @@ async function scanAttention(file, { now = Date.now(), panes } = {}) {
   }
   return { open, resolved };
 }
+async function openAttention(file, options) {
+  return (await scanAttention(file, options)).open;
+}
 async function resolveAttention(file, { source, ...options }) {
   const scan = await scanAttention(file, options);
   const waiting = new Set(scan.open.map((item) => item.session));
@@ -6478,7 +6493,7 @@ function liveState(session) {
   try {
     const data = rexJSON("block", "ls", "-s", session);
     if (Array.isArray(data?.blocks)) {
-      blocks = data.blocks.map((b) => b.block_id);
+      blocks = data.blocks.map((b) => b.block_id ?? b.id).filter((id) => typeof id === "string");
     }
   } catch {}
   return { sessionGone: false, windows, blocks };
@@ -6522,6 +6537,18 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   };
   const openWindows = () => rex()?.windows ?? [];
   const openBlocks = () => rex()?.blocks ?? null;
+  const workerLiveWindow = (worker) => {
+    if (!worker?.window)
+      return;
+    const window = openWindows().find((id) => sameId(id, worker.window));
+    if (!window)
+      return;
+    const blocks = openBlocks();
+    if (blocks !== null && worker.pane) {
+      return blocks.some((id) => sameId(id, worker.pane)) ? window : undefined;
+    }
+    return window;
+  };
   const missing = [];
   const checkMissing = (worker, finding) => {
     if (worker?.status !== "running" || !rex())
@@ -6630,7 +6657,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
     for (const task of resolved) {
       const seen = new Set;
       for (const [role, worker] of Object.entries(task.workers ?? {})) {
-        const window = openWindows().find((id) => worker?.window && sameId(id, worker.window));
+        const window = workerLiveWindow(worker);
         if (window && !seen.has(window)) {
           seen.add(window);
           findings.push({ kind: "open-window", task: task.id, role, window });
@@ -6648,8 +6675,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
       checkMissing(worker, { kind: "worker-missing", rule: rule.id, role: "rule", worktree: null });
       continue;
     }
-    const windowId = worker?.window;
-    const window = windowId ? openWindows().find((id) => sameId(id, windowId)) : undefined;
+    const window = workerLiveWindow(worker);
     if (window || worker?.status === "running") {
       findings.push({ kind: "rule-worker-done", rule: rule.id, window: window ?? null, result: worker?.result });
     }
@@ -6771,18 +6797,1700 @@ var init_reconcile = __esm(() => {
   quietAfter = intervalMs("10m");
 });
 
+// plugins/factory/skills/lifecycle/worktree.ts
+var exports_worktree = {};
+__export(exports_worktree, {
+  executeRemoveByPath: () => executeRemoveByPath,
+  main: () => main8,
+  preflightRemoveByPath: () => preflightRemoveByPath,
+  primaryCheckout: () => primaryCheckout,
+  readWorktreeTemplate: () => readWorktreeTemplate,
+  resolveWorktree: () => resolveWorktree,
+  worktreeRoot: () => worktreeRoot
+});
+import { execFileSync as execFileSync5, spawn } from "node:child_process";
+import { existsSync as existsSync4, readFileSync as readFileSync3, realpathSync } from "node:fs";
+import { constants, homedir as homedir3 } from "node:os";
+import { basename as basename8, join as join11, resolve as resolve7 } from "node:path";
+import { parseArgs as parseArgs8 } from "node:util";
+function run2(cmd, args, cwd) {
+  try {
+    return execFileSync5(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch (error) {
+    const failure = error;
+    if (failure.code === "ENOENT")
+      throw new Fail("git-failed", `${cmd} is not installed.`);
+    const detail = String(failure.stderr ?? "").trim() || failure.message;
+    throw new Fail("git-failed", `${cmd} ${args.join(" ")} failed: ${detail}`);
+  }
+}
+function listWorktrees(cwd) {
+  const entries = [];
+  for (const block of git4(cwd, "worktree", "list", "--porcelain").split(`
+
+`)) {
+    const entry = { path: "", branch: null };
+    for (const line of block.split(`
+`)) {
+      if (line.startsWith("worktree "))
+        entry.path = line.slice(9);
+      else if (line.startsWith("branch refs/heads/"))
+        entry.branch = line.slice(18);
+    }
+    if (entry.path)
+      entries.push(entry);
+  }
+  return entries;
+}
+function readWorktreeTemplate() {
+  const file = join11(process.env.COPILOT_HOME || join11(homedir3(), ".copilot"), "settings.json");
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync3(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return DEFAULT_TEMPLATE;
+    throw new Fail("usage", `Cannot read ${file}: ${error.message}`);
+  }
+  const value = settings?.worktreePathTemplate;
+  if (value === undefined || value === null)
+    return DEFAULT_TEMPLATE;
+  if (typeof value !== "string" || value === "") {
+    throw new Fail("usage", `worktreePathTemplate in ${file} must be a non-empty string.`);
+  }
+  return value;
+}
+function worktreeRoot(repoPath, template = readWorktreeTemplate()) {
+  const withRepo = template.replaceAll("{repoPath}", repoPath).replace(/^~(?=\/|$)/, homedir3());
+  const firstPlaceholder = withRepo.indexOf("{");
+  const prefix = firstPlaceholder === -1 ? withRepo : withRepo.slice(0, firstPlaceholder);
+  const trimmed = prefix.replace(/\/+$/, "") || "/";
+  return resolve7(repoPath, trimmed);
+}
+function primaryCheckout(cwd) {
+  const worktrees = listWorktrees(cwd);
+  if (!worktrees.length)
+    throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
+  return real2(worktrees[0].path);
+}
+function resolveWorktree(cwd, targetPath) {
+  const worktrees = listWorktrees(cwd);
+  if (!worktrees.length)
+    throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
+  const repoPath = real2(worktrees[0].path);
+  const canonical = real2(targetPath);
+  const match = worktrees.find((entry) => real2(entry.path) === canonical) ?? null;
+  return {
+    repoPath,
+    worktree: match ? { path: real2(match.path), branch: match.branch } : null,
+    worktrees: worktrees.map((entry) => ({ path: real2(entry.path), branch: entry.branch }))
+  };
+}
+function context(cwd) {
+  const worktrees = listWorktrees(cwd);
+  const repoPath = worktrees[0].path;
+  return { cwd, worktrees, repoPath, template: readWorktreeTemplate() };
+}
+function templatePath({ repoPath, template }, name) {
+  const fields = { repoPath, repo: basename8(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
+  const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir3());
+  return resolve7(repoPath, expanded);
+}
+function validName(cwd, name) {
+  if (!name || name.startsWith("-") || !gitOk(cwd, "check-ref-format", "--branch", name) || /^@\{/.test(name)) {
+    throw new Fail("usage", `Invalid branch name: ${name ?? ""}`);
+  }
+}
+function find(ctx, name, path) {
+  return ctx.worktrees.find((w) => w.branch === name) ?? ctx.worktrees.find((w) => real2(w.path) === real2(path));
+}
+function repoSlug(cwd) {
+  const url = git4(cwd, "remote", "get-url", "origin");
+  return url.replace(/\.git$/, "").split(/[:/]/).slice(-2).join("/");
+}
+function create(ctx, name, { pr, base }) {
+  const path = templatePath(ctx, name);
+  const existing = find(ctx, name, path);
+  if (existing) {
+    if (existing.branch !== name) {
+      throw new Fail("refused", `${existing.path} is a worktree of ${existing.branch ?? "a detached HEAD"}, not ${name}.`);
+    }
+    return { path: existing.path, branch: name, created_by_run: false };
+  }
+  if (existsSync4(path))
+    throw new Fail("refused", `${path} exists and is not a worktree of ${name}.`);
+  if (pr) {
+    const info = JSON.parse(run2("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
+    if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
+      throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
+    }
+    git4(ctx.cwd, "worktree", "add", "--detach", path);
+    try {
+      run2("gh", ["pr", "checkout", pr, "--branch", name, "--force"], path);
+    } catch (error) {
+      git4(ctx.cwd, "worktree", "remove", "--force", path);
+      throw error;
+    }
+    return { path: real2(path), branch: name, created_by_run: true };
+  }
+  if (gitOk(ctx.cwd, "show-ref", "--verify", "--quiet", `refs/heads/${name}`)) {
+    git4(ctx.cwd, "worktree", "add", path, name);
+    return { path: real2(path), branch: name, created_by_run: true };
+  }
+  git4(ctx.cwd, "worktree", "add", "-b", name, path, base);
+  return { path: real2(path), branch: name, created_by_run: true, base };
+}
+function mergedPRInfo(ctx, path, tip, ref) {
+  const slug = repoSlug(ctx.cwd);
+  const match = /^(?:https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/)?(\d+)\/?$/.exec(ref);
+  if (!match || match[1] && match[1].toLowerCase() !== slug.toLowerCase()) {
+    throw new Fail("usage", `--merged-pr needs a PR number or a URL in ${slug}.`);
+  }
+  const pr = JSON.parse(run2("gh", ["api", `repos/${slug}/pulls/${match[2]}`], ctx.cwd));
+  const head = pr.head?.sha ?? "";
+  const merged = pr.merged === true;
+  const exact = merged && head !== "" && head === tip;
+  const ancestor = merged && head !== "" && (exact || gitOk(path, "merge-base", "--is-ancestor", head, tip));
+  return { merged, head, exact, ancestor };
+}
+function mergedPR(ctx, path, tip, ref) {
+  return mergedPRInfo(ctx, path, tip, ref).ancestor;
+}
+function preflightRemoveByPath(projectCwd, targetPath, {
+  defaultBranch: override,
+  mergedPr,
+  exactMergedPrTip = false,
+  callerCwd = process.cwd()
+} = {}) {
+  const canonicalTarget = real2(targetPath);
+  let ctx;
+  try {
+    const worktrees = listWorktrees(projectCwd);
+    const repoPath = worktrees[0].path;
+    ctx = { cwd: projectCwd, worktrees, repoPath, template: DEFAULT_TEMPLATE };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: "git-failed", reason: "git-failed", message: msg, path: targetPath, branch: null };
+  }
+  const wt = ctx.worktrees.find((w) => real2(w.path) === canonicalTarget);
+  if (!wt) {
+    const exists = existsSync4(targetPath);
+    return {
+      ok: false,
+      error: exists ? "refused" : "not-found",
+      reason: exists ? "not-registered-worktree" : "already-absent",
+      message: exists ? `${targetPath} is not a registered git worktree.` : `${targetPath} is already absent.`,
+      path: targetPath,
+      branch: null
+    };
+  }
+  const { path, branch } = wt;
+  if (real2(path) === real2(ctx.repoPath)) {
+    return { ok: false, error: "refused", reason: "main-checkout", message: "Cannot remove the main checkout.", path, branch };
+  }
+  if (real2(path) === real2(callerCwd)) {
+    return { ok: false, error: "refused", reason: "current-worktree", message: "Cannot remove the current worktree.", path, branch };
+  }
+  try {
+    const callerTop = git4(callerCwd, "rev-parse", "--show-toplevel");
+    if (real2(path) === real2(callerTop)) {
+      return { ok: false, error: "refused", reason: "current-worktree", message: "Cannot remove the current worktree.", path, branch };
+    }
+  } catch {}
+  try {
+    if (git4(path, "status", "--porcelain") !== "") {
+      return { ok: false, error: "refused", reason: "dirty", message: `${path} has uncommitted changes.`, path, branch };
+    }
+    const tip = git4(path, "rev-parse", "HEAD");
+    const target = defaultBranch(ctx.cwd, override);
+    const merged = target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target) || git4(path, "branch", "-r", "--contains", tip) !== "";
+    let prMerged = false;
+    if (mergedPr !== undefined) {
+      const info = mergedPRInfo(ctx, path, tip, mergedPr);
+      if (!info.ancestor) {
+        return {
+          ok: false,
+          error: "refused",
+          reason: "pr-not-merged",
+          message: `PR ${mergedPr} is not merged, or its head is not in ${branch ?? tip}.`,
+          path,
+          branch
+        };
+      }
+      if (exactMergedPrTip && !info.exact && !merged) {
+        return {
+          ok: false,
+          error: "refused",
+          reason: "commits-after-merged-pr",
+          message: `${branch ?? tip} has commits after merged PR ${mergedPr} head ${info.head} that are not reachable elsewhere.`,
+          path,
+          branch
+        };
+      }
+      prMerged = true;
+    }
+    if (!merged && !prMerged) {
+      return {
+        ok: false,
+        error: "refused",
+        reason: "unmerged",
+        message: `${branch ?? tip} is not in ${target ?? "the default branch"} and not in a remote branch.`,
+        path,
+        branch
+      };
+    }
+    return { ok: true, path, branch, tip, merged, prMerged, repoPath: ctx.repoPath };
+  } catch (error) {
+    if (error instanceof Fail) {
+      return { ok: false, error: error.error, reason: error.error, message: error.message, path, branch };
+    }
+    return { ok: false, error: "git-failed", reason: "git-failed", message: error.message, path, branch };
+  }
+}
+function executeRemoveByPath(plan) {
+  git4(plan.repoPath, "worktree", "remove", plan.path);
+  const branchDeleted = (plan.merged || plan.prMerged) && plan.branch !== null && gitOk(plan.repoPath, "branch", plan.prMerged && !plan.merged ? "-D" : "-d", plan.branch);
+  return { path: plan.path, branch: plan.branch, removed: true, branch_deleted: branchDeleted };
+}
+function remove(ctx, name, { force, defaultBranch: override, mergedPr }) {
+  const wt = find(ctx, name, templatePath(ctx, name));
+  if (!wt)
+    throw new Fail("not-found", `No worktree for ${name}.`);
+  const { path, branch } = wt;
+  const info = { path, branch };
+  if (real2(path) === real2(ctx.repoPath))
+    throw new Fail("refused", "Cannot remove the main checkout.", info);
+  if (real2(path) === real2(git4(ctx.cwd, "rev-parse", "--show-toplevel"))) {
+    throw new Fail("refused", "Cannot remove the current worktree.", info);
+  }
+  const tip = git4(path, "rev-parse", "HEAD");
+  const target = defaultBranch(ctx.cwd, override);
+  const merged = target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target) || git4(path, "branch", "-r", "--contains", tip) !== "";
+  let prMerged = false;
+  if (!force) {
+    if (git4(path, "status", "--porcelain") !== "") {
+      throw new Fail("refused", `${path} has uncommitted changes.`, { ...info, removed: false, reason: "dirty" });
+    }
+    if (mergedPr !== undefined) {
+      prMerged = mergedPR(ctx, path, tip, mergedPr);
+      if (!prMerged) {
+        throw new Fail("refused", `PR ${mergedPr} is not merged, or its head is not in ${branch ?? tip}.`, { ...info, removed: false, reason: "pr-not-merged" });
+      }
+    }
+    if (!merged && !prMerged) {
+      throw new Fail("refused", `${branch ?? tip} is not in ${target ?? "the default branch"} and not in a remote branch.`, { ...info, removed: false, reason: "unmerged" });
+    }
+  }
+  git4(ctx.cwd, "worktree", "remove", ...force ? ["--force"] : [], path);
+  const branchDeleted = (merged || prMerged) && branch !== null && gitOk(ctx.cwd, "branch", prMerged && !merged ? "-D" : "-d", branch);
+  return { ...info, removed: true, branch_deleted: branchDeleted };
+}
+function plan(argv) {
+  const dash = argv.indexOf("--");
+  const [args, command] = dash === -1 ? [argv, []] : [argv.slice(0, dash), argv.slice(dash + 1)];
+  let parsed;
+  try {
+    parsed = parseArgs8({
+      args,
+      allowPositionals: true,
+      options: {
+        pr: { type: "string" },
+        base: { type: "string", default: "HEAD" },
+        force: { type: "boolean", default: false },
+        "default-branch": { type: "string" },
+        "merged-pr": { type: "string" },
+        help: { type: "boolean", short: "h", default: false }
+      }
+    });
+  } catch (error) {
+    throw new Fail("usage", error.message);
+  }
+  const { values, positionals } = parsed;
+  if (values.help)
+    return { out: usage7 };
+  const [subcommand, name, ...rest] = positionals;
+  if (!["create", "delete", "path"].includes(subcommand) || rest.length > 0)
+    throw new Fail("usage", usage7);
+  if (values["merged-pr"] !== undefined && subcommand !== "delete")
+    throw new Fail("usage", "--merged-pr works only with delete.");
+  if (command.length > 0 && subcommand !== "create")
+    throw new Fail("usage", "-- CMD works only with create.");
+  if (values.pr !== undefined && !/^\d+$/.test(values.pr))
+    throw new Fail("usage", "--pr needs a PR number.");
+  const cwd = process.cwd();
+  const ctx = context(cwd);
+  validName(cwd, name);
+  if (subcommand === "path") {
+    const path = templatePath(ctx, name);
+    const existing = find(ctx, name, path);
+    return { result: { path: existing?.path ?? path, branch: name, exists: existing !== undefined } };
+  }
+  if (subcommand === "delete") {
+    return { result: remove(ctx, name, {
+      force: values.force,
+      defaultBranch: values["default-branch"],
+      mergedPr: values["merged-pr"]
+    }) };
+  }
+  const result = create(ctx, name, { pr: values.pr, base: values.base });
+  return { result, command };
+}
+function exitWith(error) {
+  const { message } = error;
+  const code = error instanceof Fail ? error.error : "git-failed";
+  process.stdout.write(`${JSON.stringify({ error: code, message, ...error.extra })}
+`);
+  if (code !== "usage" || !message.startsWith("Usage:"))
+    process.stderr.write(`${message}
+`);
+  process.exit(CODES[code]);
+}
+function main8(argv) {
+  let outcome;
+  try {
+    outcome = plan(argv);
+  } catch (error) {
+    exitWith(error);
+  }
+  if ("out" in outcome) {
+    process.stdout.write(`${outcome.out}
+`);
+  } else if (outcome.command?.length) {
+    process.stderr.write(`${JSON.stringify(outcome.result)}
+`);
+    const [cmd, ...args] = outcome.command;
+    const child = spawn(cmd, args, { cwd: outcome.result.path, stdio: "inherit" });
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+      process.on(signal, () => child.kill(signal));
+    child.on("error", (error) => {
+      process.stderr.write(`${cmd}: ${error.message}
+`);
+      process.exit(127);
+    });
+    child.on("exit", (code, signal) => process.exit(code ?? 128 + constants.signals[signal]));
+  } else {
+    process.stdout.write(`${JSON.stringify(outcome.result)}
+`);
+  }
+}
+var usage7 = `Usage:
+  node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
+  node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
+  node factory.mjs worktree path NAME
+
+Run the command in the project checkout. NAME is the branch name. The output is
+JSON on stdout. With "-- CMD", create prints its JSON to stderr, runs CMD in the
+worktree, and exits with the exit code of CMD.
+
+The path comes from "worktreePathTemplate" in $COPILOT_HOME/settings.json
+(default ~/.copilot). The fields are {repoPath}, {repo}, {branch}, and
+{branchSlug}. A leading "~" is the home directory. If the template is not set,
+the path is ~/Developer/worktrees/{repo}/{branch}.
+
+create makes a branch from local HEAD (or from --base REF). If a worktree
+already has the branch, create uses that worktree. delete removes a clean
+worktree whose tip is in the default branch or in a remote branch. --force
+skips both checks. A squash-merged branch is in neither. For that case, use
+--merged-pr. Then delete asks gh if the PR is merged and if its head is the
+worktree tip or an ancestor of it. If both are true, delete removes the clean
+worktree and deletes the branch. It never asks the user.
+Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`, DEFAULT_TEMPLATE = "~/Developer/worktrees/{repo}/{branch}", CODES, Fail, git4 = (cwd, ...args) => run2("git", args, cwd), gitOk = (cwd, ...args) => {
+  try {
+    execFileSync5("git", args, { cwd, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}, real2 = (path) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve7(path);
+  }
+};
+var init_worktree = __esm(() => {
+  init_default_branch();
+  CODES = { usage: 1, refused: 2, "not-found": 3, "git-failed": 4 };
+  Fail = class Fail extends Error {
+    error;
+    extra;
+    constructor(error, message, extra = {}) {
+      super(message);
+      this.error = error;
+      this.extra = extra;
+    }
+  };
+});
+
+// plugins/factory/skills/lifecycle/release.ts
+var exports_release = {};
+__export(exports_release, {
+  UsageError: () => UsageError4,
+  createRexClient: () => createRexClient,
+  main: () => main9,
+  parseReleaseArgs: () => parseReleaseArgs,
+  resolveUniqueId: () => resolveUniqueId,
+  rexIdTimestampMs: () => rexIdTimestampMs,
+  runRelease: () => runRelease2,
+  usage: () => usage8
+});
+import { execFile as execFile3, execFileSync as execFileSync6 } from "node:child_process";
+import { existsSync as existsSync5, realpathSync as realpathSync2 } from "node:fs";
+import { readFile as readFile10 } from "node:fs/promises";
+import { basename as basename9, dirname as dirname8, join as join12, resolve as resolve8 } from "node:path";
+import { parseArgs as parseArgs9, promisify as promisify3 } from "node:util";
+function parseReleaseArgs(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs9({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      tokens: true,
+      options: {
+        help: { type: "boolean", short: "h", default: false },
+        task: { type: "string" },
+        rule: { type: "string" },
+        role: { type: "string" },
+        "force-close": { type: "boolean", default: false },
+        "dry-run": { type: "boolean", default: false }
+      }
+    });
+  } catch (error) {
+    throw new UsageError4(error.message);
+  }
+  const seen = new Set;
+  for (const token of parsed.tokens ?? []) {
+    if (token.kind !== "option")
+      continue;
+    if (seen.has(token.name)) {
+      throw new UsageError4(`Option --${token.name} must not be repeated.`);
+    }
+    seen.add(token.name);
+  }
+  const values = parsed.values;
+  if (values.help)
+    return { help: true };
+  if (parsed.positionals.length !== 1 || !parsed.positionals[0].trim()) {
+    throw new UsageError4(`Expected exactly one FILE argument.
+
+${usage8}`);
+  }
+  const file = parsed.positionals[0];
+  const hasTask = values.task !== undefined;
+  const hasRule = values.rule !== undefined;
+  if (hasTask === hasRule) {
+    throw new UsageError4("Specify exactly one of --task ID or --rule ID.");
+  }
+  if (hasTask) {
+    const id = values.task.trim();
+    if (!id)
+      throw new UsageError4("--task ID must be non-empty.");
+    let roles = [...taskRoles2];
+    if (values.role !== undefined) {
+      const role = values.role.trim();
+      if (!taskRoles2.includes(role)) {
+        throw new UsageError4(`--role for --task must be one of: ${taskRoles2.join(", ")}.`);
+      }
+      roles = [role];
+    }
+    return {
+      help: false,
+      file,
+      selector: { kind: "task", id },
+      roles,
+      forceClose: values["force-close"],
+      dryRun: values["dry-run"]
+    };
+  }
+  const id = values.rule.trim();
+  if (!id)
+    throw new UsageError4("--rule ID must be non-empty.");
+  if (values.role !== undefined && values.role.trim() !== "rule") {
+    throw new UsageError4('--role for --rule must be "rule".');
+  }
+  return {
+    help: false,
+    file,
+    selector: { kind: "rule", id },
+    roles: ["rule"],
+    forceClose: values["force-close"],
+    dryRun: values["dry-run"]
+  };
+}
+function resolveUniqueId(stored, candidates) {
+  if (candidates.includes(stored))
+    return { status: "found", id: stored };
+  const storedPrefix = prefixOf(stored);
+  const storedBare = bareId(stored);
+  if (!storedBare)
+    return { status: "absent" };
+  const matches = candidates.filter((candidate) => {
+    if (storedPrefix && prefixOf(candidate) !== storedPrefix)
+      return false;
+    return bareId(candidate).endsWith(storedBare);
+  });
+  if (matches.length === 1)
+    return { status: "found", id: matches[0] };
+  if (matches.length > 1)
+    return { status: "ambiguous", matches: [...matches].sort() };
+  return { status: "absent" };
+}
+function rexIdTimestampMs(id) {
+  const bare = bareId(id).toLowerCase();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(bare))
+    return null;
+  const hex = bare.replaceAll("-", "").slice(0, 12);
+  const ms = Number.parseInt(hex, 16);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+async function runRex(args) {
+  const { stdout } = await execFileAsync("rex", ["--autostart=false", ...args], {
+    encoding: "utf8",
+    timeout: 1e4
+  });
+  return stdout;
+}
+async function runRexJSON(args) {
+  const stdout = await runRex([...args, "--json"]);
+  return JSON.parse(stdout);
+}
+function normalizeWindows(raw) {
+  const list = isObject(raw) && Array.isArray(raw.windows) ? raw.windows : null;
+  if (!list)
+    throw new Error("rex window ls returned invalid JSON (missing windows array).");
+  const seen = new Set;
+  const windows = [];
+  for (const item of list) {
+    if (!isObject(item))
+      throw new Error("rex window ls returned a non-object window entry.");
+    const rec = item;
+    const id = typeof rec.window_id === "string" ? rec.window_id : typeof rec.id === "string" ? rec.id : null;
+    if (!id)
+      throw new Error("rex window ls entry is missing window_id.");
+    if (seen.has(id))
+      throw new Error(`rex window ls returned duplicate window_id ${id}.`);
+    seen.add(id);
+    windows.push({
+      window_id: id,
+      label: typeof rec.label === "string" ? rec.label : typeof rec.name === "string" ? rec.name : typeof rec.title === "string" ? rec.title : null,
+      block_ids: Array.isArray(rec.block_ids) ? rec.block_ids.filter((b) => typeof b === "string") : undefined
+    });
+  }
+  return windows;
+}
+function normalizeBlocks(raw, windowIds) {
+  const list = isObject(raw) && Array.isArray(raw.blocks) ? raw.blocks : null;
+  if (!list)
+    throw new Error("rex block ls returned invalid JSON (missing blocks array).");
+  const seen = new Set;
+  const blocks = [];
+  for (const item of list) {
+    if (!isObject(item))
+      throw new Error("rex block ls returned a non-object block entry.");
+    const rec = item;
+    const blockId = typeof rec.block_id === "string" ? rec.block_id : typeof rec.id === "string" ? rec.id : null;
+    const windowId = typeof rec.window_id === "string" ? rec.window_id : typeof rec.window === "string" ? rec.window : null;
+    if (!blockId || !windowId)
+      throw new Error("rex block ls entry is missing block_id or window_id.");
+    if (seen.has(blockId))
+      throw new Error(`rex block ls returned duplicate block_id ${blockId}.`);
+    if (!windowIds.has(windowId))
+      throw new Error(`rex snapshot inconsistent: block ${blockId} references unknown window ${windowId}.`);
+    seen.add(blockId);
+    blocks.push({
+      block_id: blockId,
+      window_id: windowId,
+      cwd: typeof rec.cwd === "string" ? rec.cwd : null,
+      command: typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : null,
+      pid: typeof rec.pid === "number" ? rec.pid : null,
+      label: typeof rec.label === "string" ? rec.label : typeof rec.title === "string" ? rec.title : null,
+      busy: typeof rec.busy === "boolean" ? rec.busy : undefined,
+      watcher_armed: typeof rec.watcher_armed === "boolean" ? rec.watcher_armed : undefined
+    });
+  }
+  return blocks;
+}
+function assertConsistentSnapshot(snapshot) {
+  if (snapshot.sessionGone)
+    return;
+  const winIds = new Set;
+  for (const w of snapshot.windows) {
+    if (!w.window_id || winIds.has(w.window_id)) {
+      throw new SnapshotError("rex-inconsistent-snapshot", `Duplicate or missing window_id in Rex snapshot: ${w.window_id}`);
+    }
+    winIds.add(w.window_id);
+  }
+  const blkIds = new Set;
+  for (const b of snapshot.blocks) {
+    if (!b.block_id || blkIds.has(b.block_id)) {
+      throw new SnapshotError("rex-inconsistent-snapshot", `Duplicate or missing block_id in Rex snapshot: ${b.block_id}`);
+    }
+    if (!winIds.has(b.window_id)) {
+      throw new SnapshotError("rex-inconsistent-snapshot", `Block ${b.block_id} references unknown window ${b.window_id}.`);
+    }
+    blkIds.add(b.block_id);
+  }
+}
+function createRexClient() {
+  return {
+    async snapshot(storedSession) {
+      const ls = await runRexJSON(["ls"]);
+      const sessionIds = Array.isArray(ls?.sessions) ? ls.sessions.map((s) => s?.session_id).filter((id) => typeof id === "string") : (() => {
+        throw new Error("rex ls returned invalid JSON (missing sessions array).");
+      })();
+      const resolved = resolveUniqueId(storedSession, sessionIds);
+      if (resolved.status === "absent")
+        return { sessionGone: true, sessionId: null, windows: [], blocks: [] };
+      if (resolved.status === "ambiguous") {
+        throw new Error(`Ambiguous rex_session ${storedSession}: matched ${resolved.matches.join(", ")}.`);
+      }
+      const [winRaw, blockRaw] = await Promise.all([
+        runRexJSON(["window", "ls", "-s", resolved.id]),
+        runRexJSON(["block", "ls", "-s", resolved.id])
+      ]);
+      const windows = normalizeWindows(winRaw);
+      const windowIds = new Set(windows.map((w) => w.window_id));
+      const blocks = normalizeBlocks(blockRaw, windowIds);
+      return { sessionGone: false, sessionId: resolved.id, windows, blocks };
+    },
+    async inspectBlock(session, blockId) {
+      try {
+        const parsed = await runRexJSON(["block", "inspect", "-s", session, "-b", blockId]);
+        return isObject(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    },
+    async captureBlock(session, blockId) {
+      try {
+        return await runRex(["block", "capture", "-s", session, "-b", blockId]);
+      } catch {
+        return null;
+      }
+    },
+    async closeBlock(session, blockId) {
+      await runRex(["block", "close", "-s", session, "-b", blockId]);
+    },
+    async closeWindow(session, windowId) {
+      await runRex(["window", "close", "-s", session, windowId]);
+    }
+  };
+}
+function defaultResolveProjectCwd(worktreePath) {
+  try {
+    const out = execFileSync6("git", ["-C", worktreePath, "worktree", "list", "--porcelain"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    for (const line of out.split(`
+`)) {
+      if (line.startsWith("worktree "))
+        return line.slice(9).trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function defaultGitCheckCleanAndReachable(worktreePath) {
+  const git = (...args) => execFileSync6("git", ["-C", worktreePath, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"]
+  }).trim();
+  const gitOk = (...args) => {
+    try {
+      execFileSync6("git", ["-C", worktreePath, ...args], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    if (git("status", "--porcelain") !== "") {
+      return { ok: false, reason: "dirty-worktree", detail: `${worktreePath} has uncommitted changes.` };
+    }
+    const tip = git("rev-parse", "HEAD");
+    const target = defaultBranch(worktreePath);
+    const inDefault = target !== null && gitOk("merge-base", "--is-ancestor", tip, target);
+    const inRemote = git("branch", "-r", "--contains", tip) !== "";
+    if (!inDefault && !inRemote) {
+      return { ok: false, reason: "unpushed-work", detail: `HEAD ${tip} is not in ${target ?? "the default branch"} or any remote branch.` };
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: "worktree-check-failed", detail: error.message };
+  }
+}
+async function readAndVerifyTaskResult(canonicalFile, task, role, worker) {
+  const name = worker.result;
+  if (typeof name !== "string" || !name || name !== basename9(name) || name.startsWith(".")) {
+    return { ok: false, reason: "missing-result", detail: `Worker ${role} has no valid result filename.` };
+  }
+  let saved;
+  try {
+    saved = JSON.parse(await readFile10(join12(dirname8(canonicalFile), name), "utf8"));
+  } catch (error) {
+    return { ok: false, reason: "unreadable-result", detail: `Result file ${name} is not readable JSON: ${error.message}` };
+  }
+  if (!isObject(saved)) {
+    return { ok: false, reason: "invalid-result", detail: `Result file ${name} must be a JSON object.` };
+  }
+  const rec = saved;
+  if (rec.task !== task.id) {
+    return { ok: false, reason: "result-task-mismatch", detail: `Result ${name} task is ${JSON.stringify(rec.task)}, expected ${JSON.stringify(task.id)}.` };
+  }
+  if (rec.role !== role) {
+    return { ok: false, reason: "result-role-mismatch", detail: `Result ${name} role is ${JSON.stringify(rec.role)}, expected ${JSON.stringify(role)}.` };
+  }
+  if (rec.outcome !== "complete") {
+    return { ok: false, reason: "result-not-complete", detail: `Result ${name} outcome is ${JSON.stringify(rec.outcome)}, expected "complete".` };
+  }
+  const updatedAt = typeof rec.updated_at === "string" ? Date.parse(rec.updated_at) : Number.NaN;
+  if (!Number.isFinite(updatedAt)) {
+    return { ok: false, reason: "result-missing-timestamp", detail: `Result ${name} has no valid updated_at timestamp.` };
+  }
+  if (worker.launched_at) {
+    const launchedAt = Date.parse(worker.launched_at);
+    if (Number.isFinite(launchedAt) && updatedAt < launchedAt) {
+      return { ok: false, reason: "stale-result", detail: `Result ${name} updated_at (${rec.updated_at}) precedes launch (${worker.launched_at}).` };
+    }
+  }
+  const expectedFeedback = task.feedback?.id ?? null;
+  const actualFeedback = rec.feedback_id ?? null;
+  if (actualFeedback !== expectedFeedback) {
+    return {
+      ok: false,
+      reason: "result-feedback-mismatch",
+      detail: `Result ${name} feedback_id is ${JSON.stringify(actualFeedback)}, expected ${JSON.stringify(expectedFeedback)}.`
+    };
+  }
+  return { ok: true, data: rec };
+}
+async function readAndVerifyRuleResult(canonicalFile, rule, worker) {
+  const name = worker.result;
+  if (typeof name !== "string" || !name || name !== basename9(name) || name.startsWith(".")) {
+    return { ok: false, reason: "missing-result", detail: `Rule ${rule.id} worker has no valid result filename.` };
+  }
+  let saved;
+  try {
+    saved = JSON.parse(await readFile10(join12(dirname8(canonicalFile), name), "utf8"));
+  } catch (error) {
+    return { ok: false, reason: "unreadable-result", detail: `Result file ${name} is not readable JSON: ${error.message}` };
+  }
+  if (!isObject(saved)) {
+    return { ok: false, reason: "invalid-result", detail: `Result file ${name} must be a JSON object.` };
+  }
+  const rec = saved;
+  if (rec.outcome !== "complete") {
+    return { ok: false, reason: "result-not-complete", detail: `Result ${name} outcome is ${JSON.stringify(rec.outcome)}, expected "complete".` };
+  }
+  if (rec.rule !== undefined && rec.rule !== rule.id) {
+    return { ok: false, reason: "result-rule-mismatch", detail: `Result ${name} rule is ${JSON.stringify(rec.rule)}, expected ${JSON.stringify(rule.id)}.` };
+  }
+  const expectedRole = rule.kind === "improve" ? "improve" : rule.kind === "backlog" ? "backlog" : null;
+  if (typeof rec.role !== "string" || (expectedRole ? rec.role !== expectedRole : !ruleResultRoles.includes(rec.role))) {
+    return {
+      ok: false,
+      reason: "result-role-mismatch",
+      detail: `Result ${name} role is ${JSON.stringify(rec.role)}, expected ${expectedRole ?? ruleResultRoles.join(" or ")}.`
+    };
+  }
+  const updatedAt = typeof rec.updated_at === "string" ? Date.parse(rec.updated_at) : Number.NaN;
+  if (!Number.isFinite(updatedAt)) {
+    return { ok: false, reason: "result-missing-timestamp", detail: `Result ${name} has no valid updated_at timestamp.` };
+  }
+  if (worker.launched_at) {
+    const launchedAt = Date.parse(worker.launched_at);
+    if (Number.isFinite(launchedAt) && updatedAt < launchedAt) {
+      return { ok: false, reason: "stale-result", detail: `Result ${name} updated_at precedes launch (${worker.launched_at}).` };
+    }
+  }
+  if (rule.last_run_at) {
+    const lastRunAt = Date.parse(rule.last_run_at);
+    if (Number.isFinite(lastRunAt) && updatedAt <= lastRunAt) {
+      return { ok: false, reason: "stale-result", detail: `Result ${name} updated_at (${rec.updated_at}) is not newer than last_run_at (${rule.last_run_at}).` };
+    }
+  }
+  return { ok: true, data: rec };
+}
+async function verifyWorkerIdle(worker, block, attentionItems, wakeStateFn) {
+  if (block.watcher_armed === true || hasActiveWatcherCommand(block.command)) {
+    return { ok: false, reason: "watcher-active", detail: `Pane ${block.block_id} has an active watcher.` };
+  }
+  if (block.busy === true) {
+    return { ok: false, reason: "worker-busy", detail: `Pane ${block.block_id} reports active work.` };
+  }
+  const sid = sessionID(worker.session);
+  if (!sid) {
+    return { ok: false, reason: "missing-session", detail: `Worker has no valid Copilot session UUID to verify idle state.` };
+  }
+  if (attentionItems.some((item) => item.session === sid || item.pane !== null && item.pane === block.block_id)) {
+    return { ok: false, reason: "pending-attention", detail: `Worker session ${sid} has an open attention prompt.` };
+  }
+  const state = await wakeStateFn(sid);
+  if (state === "busy") {
+    return { ok: false, reason: "worker-busy", detail: `Worker session ${sid} is busy.` };
+  }
+  if (state === "stale") {
+    return { ok: false, reason: "session-stale", detail: `Worker session ${sid} has no live idle Copilot process.` };
+  }
+  return { ok: true };
+}
+function buildClaims(factory, snapshot) {
+  const windowIds = snapshot.windows.map((w) => w.window_id);
+  const blockIds = snapshot.blocks.map((b) => b.block_id);
+  const blockClaims = new Map;
+  const windowClaims = new Map;
+  const add = (map, id, owner) => {
+    const list = map.get(id) ?? [];
+    list.push(owner);
+    map.set(id, list);
+  };
+  const register = (worker, owner) => {
+    if (!worker)
+      return;
+    if (worker.pane) {
+      const r = resolveUniqueId(worker.pane, blockIds);
+      if (r.status === "found")
+        add(blockClaims, r.id, owner);
+    }
+    if (worker.window) {
+      const r = resolveUniqueId(worker.window, windowIds);
+      if (r.status === "found")
+        add(windowClaims, r.id, owner);
+    }
+  };
+  for (const task of factory.tasks ?? []) {
+    for (const [role, worker] of Object.entries(task.workers ?? {})) {
+      register(worker, { kind: "task", id: task.id, role });
+    }
+  }
+  for (const rule of factory.rules ?? []) {
+    register(rule.worker, { kind: "rule", id: rule.id, role: "rule" });
+  }
+  return { blockClaims, windowClaims };
+}
+async function detectStrayCandidates(snapshot, rex, claims, protectedWindows, minLaunchMs, worktreePath, briefs) {
+  if (snapshot.sessionGone || !snapshot.sessionId || minLaunchMs === null)
+    return [];
+  const canonicalWorktree = worktreePath ? real3(worktreePath) : null;
+  const exactBriefs = briefs.filter(Boolean);
+  if (!canonicalWorktree && exactBriefs.length === 0)
+    return [];
+  const blocksByWindow = new Map;
+  for (const block of snapshot.blocks) {
+    const list = blocksByWindow.get(block.window_id) ?? [];
+    list.push(block);
+    blocksByWindow.set(block.window_id, list);
+  }
+  const candidates = [];
+  for (const win of snapshot.windows) {
+    if (protectedWindows.has(win.window_id))
+      continue;
+    if (claims.windowClaims.has(win.window_id))
+      continue;
+    const blocks = blocksByWindow.get(win.window_id) ?? [];
+    if (blocks.some((b) => claims.blockClaims.has(b.block_id) || isFactoryOwnedCommand(b.command)))
+      continue;
+    const winTs = rexIdTimestampMs(win.window_id);
+    if (winTs === null || winTs <= minLaunchMs)
+      continue;
+    let evidence = null;
+    for (const block of blocks) {
+      const inspected = await rex.inspectBlock(snapshot.sessionId, block.block_id);
+      const captured = await rex.captureBlock(snapshot.sessionId, block.block_id);
+      const inspectedCwd = typeof inspected?.cwd === "string" ? inspected.cwd : block.cwd;
+      if (canonicalWorktree && inspectedCwd && real3(inspectedCwd) === canonicalWorktree) {
+        evidence = `block ${block.block_id} cwd matches task worktree ${canonicalWorktree}`;
+        break;
+      }
+      const textSources = [
+        typeof inspected?.command === "string" ? inspected.command : "",
+        block.command ?? "",
+        captured ?? ""
+      ].join(`
+`);
+      const matchedBrief = exactBriefs.find((b) => textSources.includes(b));
+      if (matchedBrief) {
+        evidence = `block ${block.block_id} references brief ${matchedBrief}`;
+        break;
+      }
+      if (canonicalWorktree && textSources.includes(canonicalWorktree)) {
+        evidence = `block ${block.block_id} references task worktree ${canonicalWorktree}`;
+        break;
+      }
+    }
+    if (evidence) {
+      candidates.push({
+        window: win.window_id,
+        panes: blocks.map((b) => b.block_id).sort(),
+        reason: "stray-window-candidate",
+        detail: evidence
+      });
+    }
+  }
+  return candidates.sort((a, b) => a.window.localeCompare(b.window));
+}
+function sortKept(kept) {
+  return [...kept].sort((a, b) => a.role.localeCompare(b.role) || (a.pane ?? "").localeCompare(b.pane ?? "") || (a.window ?? "").localeCompare(b.window ?? ""));
+}
+async function planRelease(canonicalFile, factory, parsed, snapshot, deps) {
+  const blockById = new Map(snapshot.blocks.map((b) => [b.block_id, b]));
+  const blocksByWindow = new Map;
+  for (const block of snapshot.blocks) {
+    const list = blocksByWindow.get(block.window_id) ?? [];
+    list.push(block);
+    blocksByWindow.set(block.window_id, list);
+  }
+  const blockIds = snapshot.blocks.map((b) => b.block_id);
+  const windowIds = snapshot.windows.map((w) => w.window_id);
+  const claims = buildClaims(factory, snapshot);
+  const protectedPanes = new Set;
+  const protectedWindows = new Set;
+  const markProtectedPane = (stored) => {
+    if (!stored)
+      return;
+    const r = resolveUniqueId(stored, blockIds);
+    if (r.status === "found") {
+      protectedPanes.add(r.id);
+      const blk = blockById.get(r.id);
+      if (blk)
+        protectedWindows.add(blk.window_id);
+    }
+  };
+  markProtectedPane(deps.env.REX_BLOCK);
+  markProtectedPane(lockOwner2(lockPath(canonicalFile)).pane);
+  for (const block of snapshot.blocks) {
+    if (isFactoryOwnedCommand(block.command)) {
+      protectedPanes.add(block.block_id);
+      protectedWindows.add(block.window_id);
+    }
+  }
+  let attentionItems = [];
+  if (!snapshot.sessionGone && blockIds.length > 0) {
+    try {
+      attentionItems = await deps.openAttention(canonicalFile, { panes: blockIds });
+    } catch {
+      attentionItems = [];
+    }
+  }
+  const eligibleLive = new Map;
+  const settleRoles = new Set;
+  const kept = [];
+  if (parsed.selector.kind === "task") {
+    const task = factory.tasks.find((t) => t.id === parsed.selector.id) ?? null;
+    if (!task)
+      throw new Error(`Unknown task: ${parsed.selector.id}`);
+    const pendingFeedback = Boolean(task.feedback && task.feedback.acknowledged_id !== task.feedback.id);
+    const taskBlocked = task.state === "blocked";
+    await readEventLog(canonicalFile, ['"worker.result"']).catch(() => []);
+    const briefs = [];
+    const launchTimes = [];
+    for (const role of parsed.roles) {
+      const worker = task.workers?.[role];
+      if (!worker)
+        continue;
+      if (worker.brief)
+        briefs.push(worker.brief);
+      if (worker.launched_at) {
+        const ts = Date.parse(worker.launched_at);
+        if (Number.isFinite(ts))
+          launchTimes.push(ts);
+      } else {
+        const idTs = (worker.window ? rexIdTimestampMs(worker.window) : null) ?? (worker.pane ? rexIdTimestampMs(worker.pane) : null);
+        if (idTs !== null)
+          launchTimes.push(idTs);
+      }
+      if (taskBlocked) {
+        kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: "task-blocked", detail: "Blocked tasks keep their panes." });
+        continue;
+      }
+      if (pendingFeedback) {
+        kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: "pending-feedback", detail: "Pending dashboard feedback must be reconciled first." });
+        continue;
+      }
+      const paneRes = worker.pane && !snapshot.sessionGone ? resolveUniqueId(worker.pane, blockIds) : { status: "absent" };
+      const winRes = worker.window && !snapshot.sessionGone ? resolveUniqueId(worker.window, windowIds) : { status: "absent" };
+      if (paneRes.status === "ambiguous") {
+        kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: "ambiguous-id", detail: `Pane ${worker.pane} matched multiple live blocks: ${paneRes.matches.join(", ")}.` });
+        continue;
+      }
+      if (winRes.status === "ambiguous") {
+        kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: "ambiguous-id", detail: `Window ${worker.window} matched multiple live windows: ${winRes.matches.join(", ")}.` });
+        continue;
+      }
+      if (paneRes.status === "absent" && (Boolean(worker.pane) || winRes.status === "absent")) {
+        if (worker.status === "closed" && worker.closed_at)
+          continue;
+        if (worker.status === "closed" || worker.status === "idle" || task.state === "resolved") {
+          settleRoles.add(role);
+        } else if (role === "investigation") {
+          const resCheck = await readAndVerifyTaskResult(canonicalFile, task, role, worker);
+          if (resCheck.ok)
+            settleRoles.add(role);
+          else
+            kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: resCheck.reason, detail: resCheck.detail });
+        } else {
+          kept.push({ role, pane: worker.pane ?? null, window: worker.window ?? null, reason: "worker-absent-unresolved", detail: "Worker pane is absent while task is not resolved." });
+        }
+        continue;
+      }
+      if (paneRes.status !== "found") {
+        kept.push({ role, pane: worker.pane ?? null, window: winRes.status === "found" ? winRes.id : worker.window ?? null, reason: "missing-pane-id", detail: "Window is live but worker has no live pane ID to verify safely." });
+        continue;
+      }
+      const block = blockById.get(paneRes.id);
+      if (winRes.status === "found" && block.window_id !== winRes.id) {
+        kept.push({ role, pane: block.block_id, window: winRes.id, reason: "window-mismatch", detail: `Pane ${block.block_id} belongs to ${block.window_id}, not ${winRes.id}.` });
+        continue;
+      }
+      if (protectedPanes.has(block.block_id)) {
+        kept.push({ role, pane: block.block_id, window: block.window_id, reason: "protected-pane", detail: "Pane is protected (current, coordinator, or factory-owned)." });
+        continue;
+      }
+      const thisOwner = { kind: "task", id: task.id, role };
+      const otherOwners = (claims.blockClaims.get(block.block_id) ?? []).filter((o) => !sameOwner(o, thisOwner));
+      if (otherOwners.length > 0) {
+        kept.push({ role, pane: block.block_id, window: block.window_id, reason: "shared-with-other-owner", detail: `Pane ${block.block_id} is also claimed by another owner.` });
+        continue;
+      }
+      if (role === "investigation") {
+        const resCheck = await readAndVerifyTaskResult(canonicalFile, task, role, worker);
+        if (!resCheck.ok) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: resCheck.reason, detail: resCheck.detail });
+          continue;
+        }
+        const idleCheck = await verifyWorkerIdle(worker, block, attentionItems, deps.wakeState);
+        if (!idleCheck.ok) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: idleCheck.reason, detail: idleCheck.detail });
+          continue;
+        }
+        eligibleLive.set(block.block_id, { role, windowId: block.window_id });
+        continue;
+      }
+      if (task.state !== "resolved") {
+        if (!parsed.forceClose) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: "task-not-resolved", detail: `Task ${task.id} is in state ${task.state}; pass --force-close only with explicit operator authorization.` });
+          continue;
+        }
+        const idleCheck = await verifyWorkerIdle(worker, block, attentionItems, deps.wakeState);
+        if (!idleCheck.ok) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: idleCheck.reason, detail: idleCheck.detail });
+          continue;
+        }
+        eligibleLive.set(block.block_id, { role, windowId: block.window_id });
+        continue;
+      }
+      if (task.resolution?.outcome === "merged") {
+        const hasMergeCommit = typeof task.details?.merge_commit === "string" && /^[0-9a-f]{40}$/i.test(task.details.merge_commit);
+        let resultMerged = false;
+        if (worker.result) {
+          const resCheck = await readAndVerifyTaskResult(canonicalFile, task, role, worker);
+          if (resCheck.ok && resCheck.data.merged === true)
+            resultMerged = true;
+        }
+        if (!hasMergeCommit && !resultMerged) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: "missing-merge-evidence", detail: "Merged resolution requires details.merge_commit or verified merged result." });
+          continue;
+        }
+        const idleCheck = await verifyWorkerIdle(worker, block, attentionItems, deps.wakeState);
+        if (!idleCheck.ok) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: idleCheck.reason, detail: idleCheck.detail });
+          continue;
+        }
+        eligibleLive.set(block.block_id, { role, windowId: block.window_id });
+      } else {
+        const idleCheck = await verifyWorkerIdle(worker, block, attentionItems, deps.wakeState);
+        if (!idleCheck.ok) {
+          kept.push({ role, pane: block.block_id, window: block.window_id, reason: idleCheck.reason, detail: idleCheck.detail });
+          continue;
+        }
+        if (task.worktree?.path && existsSync5(task.worktree.path)) {
+          const wtCheck = deps.gitCheckCleanAndReachable(task.worktree.path);
+          if (!wtCheck.ok) {
+            kept.push({ role, pane: block.block_id, window: block.window_id, reason: wtCheck.reason, detail: wtCheck.detail });
+            continue;
+          }
+        }
+        eligibleLive.set(block.block_id, { role, windowId: block.window_id });
+      }
+    }
+    const { windowCloses, blockCloses } = groupCloses(eligibleLive, blocksByWindow, protectedWindows);
+    let worktreePlan = null;
+    let worktreeDisposition = null;
+    if (task.worktree?.path) {
+      const wtPath = task.worktree.path;
+      const canonicalWt = real3(wtPath);
+      const otherUsers = factory.tasks.filter((t) => t.id !== task.id && t.worktree?.path && real3(t.worktree.path) === canonicalWt);
+      const remainingLiveWorkers = Object.entries(task.workers ?? {}).filter(([r, w]) => {
+        if (!w)
+          return false;
+        if (kept.some((k) => k.role === r))
+          return true;
+        if (parsed.roles.includes(r))
+          return false;
+        if (w.status === "running")
+          return true;
+        if (!snapshot.sessionGone && w.pane && resolveUniqueId(w.pane, blockIds).status === "found")
+          return true;
+        return false;
+      });
+      if (taskBlocked) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "task-blocked", detail: "Blocked task retains its worktree." };
+      } else if (pendingFeedback) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "pending-feedback", detail: "Pending feedback retains worktree." };
+      } else if (task.state !== "resolved") {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "task-not-resolved", detail: "Worktree deletion requires resolved task (force-close never deletes worktrees)." };
+      } else if (task.worktree.created_by_run !== true) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "not-created-by-run", detail: "Reused worktree (created_by_run: false) is never deleted." };
+      } else if (otherUsers.length > 0) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "shared-worktree", detail: `Worktree is also referenced by task ${otherUsers.map((t) => t.id).join(", ")}.` };
+      } else if (remainingLiveWorkers.length > 0) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "worker-still-active", detail: `Worktree still has active or kept worker(s): ${remainingLiveWorkers.map(([r]) => r).join(", ")}.` };
+      } else if (!existsSync5(wtPath)) {
+        worktreeDisposition = { path: wtPath, branch: null, removed: false, branch_deleted: false, reason: "already-absent", detail: "Worktree directory is already absent." };
+      } else {
+        const projectCwd = deps.resolveProjectCwd(wtPath) ?? deps.cwd;
+        const pre = deps.preflightWorktree(projectCwd, wtPath, {
+          mergedPr: task.resolution?.outcome === "merged" && task.pr ? task.pr : undefined,
+          exactMergedPrTip: true,
+          callerCwd: deps.cwd
+        });
+        if (pre.ok) {
+          worktreePlan = pre;
+          worktreeDisposition = {
+            path: pre.path,
+            branch: pre.branch,
+            removed: false,
+            branch_deleted: false,
+            reason: parsed.dryRun ? "would-delete" : "planned-delete"
+          };
+        } else {
+          worktreeDisposition = {
+            path: pre.path,
+            branch: pre.branch,
+            removed: false,
+            branch_deleted: false,
+            reason: pre.reason,
+            detail: pre.message
+          };
+        }
+      }
+    }
+    const minLaunchMs = launchTimes.length > 0 ? Math.min(...launchTimes) : null;
+    const strayCandidates = await detectStrayCandidates(snapshot, deps.rex, claims, protectedWindows, minLaunchMs, task.worktree?.path ?? null, briefs);
+    return {
+      task,
+      rule: null,
+      plan: {
+        eligibleLive,
+        windowCloses,
+        blockCloses,
+        settleRoles,
+        kept: sortKept(kept),
+        strayCandidates,
+        worktreePlan,
+        worktreeDisposition
+      }
+    };
+  }
+  const rule = (factory.rules ?? []).find((r) => r.id === parsed.selector.id) ?? null;
+  if (!rule)
+    throw new Error(`Unknown rule: ${parsed.selector.id}`);
+  const worker = rule.worker;
+  const briefs = [];
+  let minLaunchMs = null;
+  if (worker) {
+    if (worker.brief)
+      briefs.push(worker.brief);
+    if (worker.launched_at) {
+      const ts = Date.parse(worker.launched_at);
+      if (Number.isFinite(ts))
+        minLaunchMs = ts;
+    }
+    const paneRes = worker.pane && !snapshot.sessionGone ? resolveUniqueId(worker.pane, blockIds) : { status: "absent" };
+    const winRes = worker.window && !snapshot.sessionGone ? resolveUniqueId(worker.window, windowIds) : { status: "absent" };
+    if (paneRes.status === "ambiguous") {
+      kept.push({ role: "rule", pane: worker.pane ?? null, window: worker.window ?? null, reason: "ambiguous-id", detail: `Pane ${worker.pane} matched multiple live blocks.` });
+    } else if (winRes.status === "ambiguous") {
+      kept.push({ role: "rule", pane: worker.pane ?? null, window: worker.window ?? null, reason: "ambiguous-id", detail: `Window ${worker.window} matched multiple live windows.` });
+    } else if (paneRes.status === "absent" && (Boolean(worker.pane) || winRes.status === "absent")) {
+      if (!(worker.status === "closed" && worker.closed_at)) {
+        if (worker.status === "closed" || worker.status === "idle") {
+          settleRoles.add("rule");
+        } else {
+          const resCheck = await readAndVerifyRuleResult(canonicalFile, rule, worker);
+          if (resCheck.ok)
+            settleRoles.add("rule");
+          else
+            kept.push({ role: "rule", pane: worker.pane ?? null, window: worker.window ?? null, reason: resCheck.reason, detail: resCheck.detail });
+        }
+      }
+    } else if (paneRes.status !== "found") {
+      kept.push({ role: "rule", pane: worker.pane ?? null, window: winRes.status === "found" ? winRes.id : worker.window ?? null, reason: "missing-pane-id", detail: "Window is live but rule worker has no live pane ID." });
+    } else {
+      const block = blockById.get(paneRes.id);
+      const thisOwner = { kind: "rule", id: rule.id, role: "rule" };
+      const otherOwners = (claims.blockClaims.get(block.block_id) ?? []).filter((o) => !sameOwner(o, thisOwner));
+      if (winRes.status === "found" && block.window_id !== winRes.id) {
+        kept.push({ role: "rule", pane: block.block_id, window: winRes.id, reason: "window-mismatch", detail: `Pane ${block.block_id} belongs to ${block.window_id}, not ${winRes.id}.` });
+      } else if (protectedPanes.has(block.block_id)) {
+        kept.push({ role: "rule", pane: block.block_id, window: block.window_id, reason: "protected-pane", detail: "Pane is protected." });
+      } else if (otherOwners.length > 0) {
+        kept.push({ role: "rule", pane: block.block_id, window: block.window_id, reason: "shared-with-other-owner", detail: "Pane is claimed by another owner." });
+      } else {
+        const resCheck = await readAndVerifyRuleResult(canonicalFile, rule, worker);
+        if (!resCheck.ok) {
+          kept.push({ role: "rule", pane: block.block_id, window: block.window_id, reason: resCheck.reason, detail: resCheck.detail });
+        } else {
+          const idleCheck = await verifyWorkerIdle(worker, block, attentionItems, deps.wakeState);
+          if (!idleCheck.ok) {
+            kept.push({ role: "rule", pane: block.block_id, window: block.window_id, reason: idleCheck.reason, detail: idleCheck.detail });
+          } else {
+            eligibleLive.set(block.block_id, { role: "rule", windowId: block.window_id });
+          }
+        }
+      }
+    }
+  }
+  const { windowCloses, blockCloses } = groupCloses(eligibleLive, blocksByWindow, protectedWindows);
+  const strayCandidates = await detectStrayCandidates(snapshot, deps.rex, claims, protectedWindows, minLaunchMs, null, briefs);
+  return {
+    task: null,
+    rule,
+    plan: {
+      eligibleLive,
+      windowCloses,
+      blockCloses,
+      settleRoles,
+      kept: sortKept(kept),
+      strayCandidates,
+      worktreePlan: null,
+      worktreeDisposition: null
+    }
+  };
+}
+function groupCloses(eligibleLive, blocksByWindow, protectedWindows) {
+  const byWin = new Map;
+  for (const [blockId, info] of eligibleLive) {
+    const list = byWin.get(info.windowId) ?? [];
+    list.push({ blockId, role: info.role });
+    byWin.set(info.windowId, list);
+  }
+  const windowCloses = [];
+  const blockCloses = [];
+  for (const windowId of [...byWin.keys()].sort()) {
+    const selected = byWin.get(windowId).sort((a, b) => a.blockId.localeCompare(b.blockId));
+    const allInWindow = blocksByWindow.get(windowId) ?? [];
+    const allEligible = !protectedWindows.has(windowId) && allInWindow.length > 0 && allInWindow.every((b) => eligibleLive.has(b.block_id));
+    if (allEligible) {
+      windowCloses.push({ windowId, blockIds: selected.map((s) => s.blockId) });
+    } else {
+      for (const item of selected) {
+        blockCloses.push({ blockId: item.blockId, windowId, role: item.role });
+      }
+    }
+  }
+  blockCloses.sort((a, b) => a.blockId.localeCompare(b.blockId));
+  return { windowCloses, blockCloses };
+}
+function formatDryRunReason(plan) {
+  const parts = [];
+  if (plan.windowCloses.length > 0)
+    parts.push(`windows=${plan.windowCloses.map((w) => w.windowId).join(",")}`);
+  if (plan.blockCloses.length > 0)
+    parts.push(`panes=${plan.blockCloses.map((b) => b.blockId).join(",")}`);
+  if (plan.settleRoles.size > 0)
+    parts.push(`settle=${[...plan.settleRoles].sort().join(",")}`);
+  if (plan.worktreePlan)
+    parts.push(`worktree=${plan.worktreePlan.path}`);
+  if (parts.length > 0)
+    return `dry-run:would-release:${parts.join(";")}`;
+  if (plan.kept.length > 0)
+    return `dry-run:kept:${plan.kept.map((k) => `${k.role}:${k.reason}`).join(",")}`;
+  return "dry-run:noop";
+}
+async function runRelease2(parsed, rawDeps = {}) {
+  const deps = {
+    rex: rawDeps.rex ?? createRexClient(),
+    wakeState: rawDeps.wakeState ?? sessionWakeState,
+    openAttention: rawDeps.openAttention ?? ((file, opts) => openAttention(file, opts)),
+    env: rawDeps.env ?? process.env,
+    now: rawDeps.now ?? (() => new Date),
+    cwd: rawDeps.cwd ?? process.cwd(),
+    preflightWorktree: rawDeps.preflightWorktree ?? preflightRemoveByPath,
+    executeWorktree: rawDeps.executeWorktree ?? executeRemoveByPath,
+    gitCheckCleanAndReachable: rawDeps.gitCheckCleanAndReachable ?? defaultGitCheckCleanAndReachable,
+    resolveProjectCwd: rawDeps.resolveProjectCwd ?? defaultResolveProjectCwd
+  };
+  if (parsed.dryRun) {
+    try {
+      const canonicalFile = real3(parsed.file);
+      const text = await readFile10(canonicalFile, "utf8");
+      const factory = JSON.parse(text);
+      validate(factory);
+      const snapshot = factory.rex_session ? await deps.rex.snapshot(factory.rex_session) : { sessionGone: true, sessionId: null, windows: [], blocks: [] };
+      assertConsistentSnapshot(snapshot);
+      const { plan, task } = await planRelease(canonicalFile, factory, parsed, snapshot, deps);
+      return {
+        exitCode: 0,
+        output: {
+          status: "dry-run",
+          reason: formatDryRunReason(plan),
+          closed_panes: [],
+          closed_windows: [],
+          kept: plan.kept,
+          stray_candidates: plan.strayCandidates,
+          worktree: plan.worktreeDisposition,
+          revision: task ? task.revision ?? 0 : null
+        }
+      };
+    } catch (error) {
+      const msg = error.message;
+      const reason = error instanceof SnapshotError ? error.code : "operational-error";
+      return {
+        exitCode: 1,
+        stderr: msg,
+        output: {
+          status: "error",
+          reason,
+          closed_panes: [],
+          closed_windows: [],
+          kept: [],
+          stray_candidates: [],
+          worktree: null,
+          revision: null
+        }
+      };
+    }
+  }
+  try {
+    return await withWriteLock(parsed.file, async (canonicalFile) => {
+      const originalText = await readFile10(canonicalFile, "utf8");
+      const factory = JSON.parse(originalText);
+      validate(factory);
+      const snapshot = factory.rex_session ? await deps.rex.snapshot(factory.rex_session) : { sessionGone: true, sessionId: null, windows: [], blocks: [] };
+      assertConsistentSnapshot(snapshot);
+      const { plan, task, rule } = await planRelease(canonicalFile, factory, parsed, snapshot, deps);
+      const revisionBefore = task ? task.revision ?? 0 : null;
+      const hasEffects = plan.windowCloses.length > 0 || plan.blockCloses.length > 0 || plan.settleRoles.size > 0 || plan.worktreePlan !== null;
+      if (!hasEffects) {
+        const status = plan.kept.length > 0 ? "kept" : "noop";
+        const reason = plan.kept.length > 0 ? `kept:${plan.kept.map((k) => `${k.role}:${k.reason}`).join(",")}` : "nothing-to-release";
+        return {
+          exitCode: 0,
+          output: {
+            status,
+            reason,
+            closed_panes: [],
+            closed_windows: [],
+            kept: plan.kept,
+            stray_candidates: plan.strayCandidates,
+            worktree: plan.worktreeDisposition,
+            revision: revisionBefore
+          }
+        };
+      }
+      const nowIso = deps.now().toISOString();
+      let workingText = originalText;
+      let workingFactory = structuredClone(factory);
+      if (task) {
+        const targetTask = workingFactory.tasks.find((t) => t.id === task.id);
+        targetTask.details = {
+          ...targetTask.details ?? {},
+          release_plan: {
+            at: nowIso,
+            windows: plan.windowCloses.map((w) => w.windowId),
+            panes: [
+              ...plan.windowCloses.flatMap((w) => w.blockIds),
+              ...plan.blockCloses.map((b) => b.blockId)
+            ].sort(),
+            worktree: plan.worktreePlan?.path ?? null
+          }
+        };
+        await saveFactory(canonicalFile, workingText, workingFactory);
+        workingText = await readFile10(canonicalFile, "utf8");
+      }
+      const attemptedWindows = new Set;
+      const attemptedBlocks = new Set;
+      const blockToRole = new Map;
+      for (const [blockId, info] of plan.eligibleLive)
+        blockToRole.set(blockId, info.role);
+      const failures = [];
+      if (!snapshot.sessionGone && snapshot.sessionId && (plan.windowCloses.length > 0 || plan.blockCloses.length > 0)) {
+        const sessionId = snapshot.sessionId;
+        for (const wc of plan.windowCloses) {
+          try {
+            const fresh = await deps.rex.snapshot(sessionId);
+            const currentWinBlocks = fresh.blocks.filter((b) => b.window_id === wc.windowId).map((b) => b.block_id);
+            if (fresh.sessionGone || !fresh.windows.some((w) => w.window_id === wc.windowId)) {
+              attemptedWindows.add(wc.windowId);
+              for (const b of wc.blockIds)
+                attemptedBlocks.add(b);
+              continue;
+            }
+            const plannedSet = new Set(wc.blockIds);
+            const unchanged = currentWinBlocks.length > 0 && currentWinBlocks.every((id) => plannedSet.has(id));
+            if (unchanged) {
+              await deps.rex.closeWindow(sessionId, wc.windowId);
+              attemptedWindows.add(wc.windowId);
+              for (const b of wc.blockIds)
+                attemptedBlocks.add(b);
+            } else {
+              for (const blockId of wc.blockIds) {
+                if (!currentWinBlocks.includes(blockId)) {
+                  attemptedBlocks.add(blockId);
+                  continue;
+                }
+                try {
+                  await deps.rex.closeBlock(sessionId, blockId);
+                  attemptedBlocks.add(blockId);
+                } catch (error) {
+                  failures.push(`close block ${blockId}: ${error.message}`);
+                }
+              }
+            }
+          } catch (error) {
+            failures.push(`close window ${wc.windowId}: ${error.message}`);
+          }
+        }
+        for (const bc of plan.blockCloses) {
+          try {
+            const fresh = await deps.rex.snapshot(sessionId);
+            if (!fresh.sessionGone && fresh.blocks.some((b) => b.block_id === bc.blockId)) {
+              await deps.rex.closeBlock(sessionId, bc.blockId);
+            }
+            attemptedBlocks.add(bc.blockId);
+          } catch (error) {
+            failures.push(`close block ${bc.blockId}: ${error.message}`);
+          }
+        }
+      }
+      const confirmedPanes = new Set;
+      const confirmedWindows = new Set;
+      if (attemptedBlocks.size > 0 || attemptedWindows.size > 0) {
+        try {
+          const after = snapshot.sessionId ? await deps.rex.snapshot(snapshot.sessionId) : { sessionGone: true, sessionId: null, windows: [], blocks: [] };
+          const liveBlockIds = new Set(after.blocks.map((b) => b.block_id));
+          const liveWindowIds = new Set(after.windows.map((w) => w.window_id));
+          for (const b of attemptedBlocks) {
+            if (after.sessionGone || !liveBlockIds.has(b))
+              confirmedPanes.add(b);
+            else
+              failures.push(`pane ${b} still present after close`);
+          }
+          for (const w of attemptedWindows) {
+            if (after.sessionGone || !liveWindowIds.has(w))
+              confirmedWindows.add(w);
+            else
+              failures.push(`window ${w} still present after close`);
+          }
+        } catch (error) {
+          failures.push(`verify after close: ${error.message}`);
+        }
+      }
+      const confirmedRoles = new Set(plan.settleRoles);
+      for (const b of confirmedPanes) {
+        const role = blockToRole.get(b);
+        if (role)
+          confirmedRoles.add(role);
+      }
+      let worktreeOut = plan.worktreeDisposition;
+      if (plan.worktreePlan) {
+        if (failures.length > 0) {
+          worktreeOut = {
+            path: plan.worktreePlan.path,
+            branch: plan.worktreePlan.branch,
+            removed: false,
+            branch_deleted: false,
+            reason: "skipped-after-pane-failure",
+            detail: "Skipped worktree deletion because a pane close failed."
+          };
+        } else {
+          try {
+            const removed = deps.executeWorktree(plan.worktreePlan);
+            worktreeOut = {
+              path: removed.path,
+              branch: removed.branch,
+              removed: true,
+              branch_deleted: removed.branch_deleted,
+              reason: "deleted"
+            };
+          } catch (error) {
+            const msg = error.message;
+            failures.push(`delete worktree ${plan.worktreePlan.path}: ${msg}`);
+            worktreeOut = {
+              path: plan.worktreePlan.path,
+              branch: plan.worktreePlan.branch,
+              removed: false,
+              branch_deleted: false,
+              reason: "delete-failed",
+              detail: msg
+            };
+          }
+        }
+      }
+      const closedPanesSorted = [...confirmedPanes].sort();
+      const closedWindowsSorted = [...confirmedWindows].sort();
+      const status = failures.length > 0 ? "partial" : "released";
+      const reason = failures.length > 0 ? `partial:${failures.join("; ")}` : "released";
+      let finalRevision = revisionBefore;
+      if (task) {
+        const targetTask = workingFactory.tasks.find((t) => t.id === task.id);
+        for (const role of confirmedRoles) {
+          const w = targetTask.workers?.[role];
+          if (!w)
+            continue;
+          w.status = "closed";
+          if (!w.closed_at)
+            w.closed_at = nowIso;
+        }
+        const details = { ...targetTask.details ?? {} };
+        delete details.release_plan;
+        details.last_release = {
+          at: nowIso,
+          status,
+          closed_panes: closedPanesSorted,
+          closed_windows: closedWindowsSorted,
+          worktree_removed: worktreeOut?.removed ?? false
+        };
+        targetTask.details = details;
+        targetTask.updated_at = nowIso;
+        targetTask.revision = (targetTask.revision ?? 0) + 1;
+        finalRevision = targetTask.revision;
+        workingFactory.updated_at = nowIso;
+        await saveFactory(canonicalFile, workingText, workingFactory, {
+          source: "coordinator",
+          events: [{ type: "task.updated", task: targetTask.id, data: { revision: targetTask.revision } }]
+        });
+      } else if (rule && confirmedRoles.has("rule")) {
+        const targetRule = workingFactory.rules.find((r) => r.id === rule.id);
+        if (targetRule?.worker) {
+          targetRule.worker = {
+            ...targetRule.worker,
+            status: "closed",
+            closed_at: targetRule.worker.closed_at ?? nowIso
+          };
+          workingFactory.updated_at = nowIso;
+          await saveFactory(canonicalFile, workingText, workingFactory);
+        }
+      }
+      return {
+        exitCode: failures.length > 0 ? 1 : 0,
+        stderr: failures.length > 0 ? failures.join(`
+`) : undefined,
+        output: {
+          status,
+          reason,
+          closed_panes: closedPanesSorted,
+          closed_windows: closedWindowsSorted,
+          kept: plan.kept,
+          stray_candidates: plan.strayCandidates,
+          worktree: worktreeOut,
+          revision: finalRevision
+        }
+      };
+    });
+  } catch (error) {
+    const msg = error.message;
+    const reason = error instanceof SnapshotError ? error.code : "operational-error";
+    return {
+      exitCode: 1,
+      stderr: msg,
+      output: {
+        status: "error",
+        reason,
+        closed_panes: [],
+        closed_windows: [],
+        kept: [],
+        stray_candidates: [],
+        worktree: null,
+        revision: null
+      }
+    };
+  }
+}
+async function main9(argv) {
+  let parsed;
+  try {
+    parsed = parseReleaseArgs(argv);
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+    return;
+  }
+  if (parsed.help) {
+    console.log(usage8);
+    process.exitCode = 0;
+    return;
+  }
+  const { output, exitCode, stderr } = await runRelease2(parsed);
+  if (stderr)
+    console.error(stderr);
+  console.log(JSON.stringify(output, null, 2));
+  process.exitCode = exitCode;
+}
+var execFileAsync, taskRoles2, ruleResultRoles, usage8 = `Release eligible worker panes and worktrees for a task or rule.
+
+Usage: node factory.mjs release FILE (--task ID | --rule ID) [--role ROLE] [--force-close] [--dry-run]
+
+Options:
+  --task ID       Release workers of this task
+  --rule ID       Release the worker of this rule
+  --role ROLE     Limit to one role (task: investigation, implementation, review; rule: rule)
+  --force-close   Allow closing implementation or review panes before task resolution
+                  (never bypasses blocked state, pending feedback, identity, idle checks, or worktree policy)
+  --dry-run       Plan and print JSON without locking, closing panes, deleting worktrees, or writing files
+  -h, --help      Show this help
+
+Output: one JSON object on stdout with status, reason, closed_panes, closed_windows, kept,
+stray_candidates, worktree, and revision. Diagnostics go to stderr.
+Exit: 0 released/noop/kept/dry-run, 1 operational or partial failure, 2 invalid usage.`, UsageError4, bareId = (id) => id.replace(/^[a-z]+:/, ""), prefixOf = (id) => {
+  const idx = id.indexOf(":");
+  return idx > 0 ? id.slice(0, idx + 1) : "";
+}, real3 = (path) => {
+  try {
+    return realpathSync2(path);
+  } catch {
+    return resolve8(path);
+  }
+}, SnapshotError, isFactoryOwnedCommand = (command) => typeof command === "string" && /\bfactory\.mjs\s+(?:serve|broker\s+wait)\b/.test(command), hasActiveWatcherCommand = (command) => typeof command === "string" && /\b(?:factory\.mjs\s+(?:pr-watch|broker\s+wait)|pr-watch)\b/.test(command), sameOwner = (a, b) => a.kind === b.kind && a.id === b.id && a.role === b.role;
+var init_release = __esm(() => {
+  init_attention();
+  init_broker();
+  init_default_branch();
+  init_factory_data();
+  init_gate();
+  init_sessions();
+  init_tasks();
+  init_worktree();
+  execFileAsync = promisify3(execFile3);
+  taskRoles2 = ["investigation", "implementation", "review"];
+  ruleResultRoles = ["backlog", "improve"];
+  UsageError4 = class UsageError4 extends Error {
+  };
+  SnapshotError = class SnapshotError extends Error {
+    code;
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  };
+});
+
 // plugins/factory/skills/lifecycle/session-metrics.ts
 var exports_session_metrics = {};
 __export(exports_session_metrics, {
-  main: () => main8,
+  main: () => main10,
   measureFile: () => measureFile,
   report: () => report
 });
 import { createReadStream } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { join as join11, resolve as resolve7 } from "node:path";
+import { homedir as homedir4 } from "node:os";
+import { join as join13, resolve as resolve9 } from "node:path";
 import { createInterface } from "node:readline";
-import { parseArgs as parseArgs8 } from "node:util";
+import { parseArgs as parseArgs10 } from "node:util";
 async function measure(lines, from = null) {
   const tools = {};
   const calls = new Map;
@@ -6918,7 +8626,7 @@ async function report(entries, directory, activeSince = null) {
   const missing = [];
   for (const entry of entries) {
     try {
-      const metrics = await measureFile(join11(directory, entry.id, "events.jsonl"), from);
+      const metrics = await measureFile(join13(directory, entry.id, "events.jsonl"), from);
       if (from !== null && metrics.events === 0)
         continue;
       sessions.push({ id: entry.id, role: entry.role, task: entry.task, rule: entry.rule, ...metrics });
@@ -6934,18 +8642,18 @@ async function report(entries, directory, activeSince = null) {
   };
   return { ...window, totals: sum(sessions), missing, sessions };
 }
-async function main8(argv) {
+async function main10(argv) {
   let values;
   let positionals;
   try {
-    ({ values, positionals } = parseArgs8({
+    ({ values, positionals } = parseArgs10({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
         registry: { type: "string" },
         since: { type: "string" },
         "active-since": { type: "string" },
-        directory: { type: "string", default: join11(homedir3(), ".copilot", "session-state") }
+        directory: { type: "string", default: join13(homedir4(), ".copilot", "session-state") }
       },
       allowPositionals: true
     }));
@@ -6990,8 +8698,8 @@ Run with --help for usage.`);
     return;
   }
   try {
-    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve7(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
-    console.log(JSON.stringify(await report(entries, resolve7(values.directory), values["active-since"] ?? null), null, 2));
+    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve9(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
+    console.log(JSON.stringify(await report(entries, resolve9(values.directory), values["active-since"] ?? null), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
@@ -7011,7 +8719,7 @@ var init_session_metrics = __esm(() => {
 
 // plugins/factory/skills/lifecycle/usage.ts
 import { stat as stat7 } from "node:fs/promises";
-import { join as join12 } from "node:path";
+import { join as join14 } from "node:path";
 function remember(file, entry) {
   cache.delete(file);
   cache.set(file, entry);
@@ -7163,7 +8871,7 @@ async function factoryUsage(data, directory, options) {
 }
 var maxLogBytes, refreshMs = 30000, readers = 4, maxCached = 1024, usdPerCredit = 0.01, usdOf = (credits) => credits === null ? null : Math.round(credits * usdPerCredit * 1e4) / 1e4, cache, reading, sessionUsage = (session, directory) => {
   const id = sessionID(session);
-  return id === null ? null : readLog(join12(directory, id, "events.jsonl"));
+  return id === null ? null : readLog(join14(directory, id, "events.jsonl"));
 };
 var init_usage = __esm(() => {
   init_session_metrics();
@@ -7176,15 +8884,15 @@ var init_usage = __esm(() => {
 // plugins/factory/skills/lifecycle/serve.ts
 var exports_serve = {};
 __export(exports_serve, {
-  main: () => main9
+  main: () => main11
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { lstat as lstat3, mkdir as mkdir4, readFile as readFile10, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
-import { homedir as homedir4, networkInterfaces } from "node:os";
-import { dirname as dirname8, extname as extname7, join as join13, resolve as resolve8 } from "node:path";
+import { lstat as lstat3, mkdir as mkdir4, readFile as readFile11, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
+import { homedir as homedir5, networkInterfaces } from "node:os";
+import { dirname as dirname9, extname as extname7, join as join15, resolve as resolve10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { parseArgs as parseArgs9 } from "node:util";
+import { parseArgs as parseArgs11 } from "node:util";
 import { gzipSync } from "node:zlib";
 function matchesImageSignature(buffer, mime) {
   if (mime === "image/png") {
@@ -7209,7 +8917,7 @@ function lanAddresses() {
 }
 async function persistedToken(path) {
   try {
-    const saved = (await readFile10(path, "utf8")).trim();
+    const saved = (await readFile11(path, "utf8")).trim();
     if (tokenPattern.test(saved))
       return saved;
   } catch (error) {
@@ -7224,7 +8932,7 @@ async function persistedToken(path) {
 async function serve(argv) {
   let options;
   try {
-    options = parseArgs9({
+    options = parseArgs11({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
@@ -7274,7 +8982,7 @@ To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
-  const checked = options.directory ? [resolve8(options.directory)] : candidates(homedir4());
+  const checked = options.directory ? [resolve10(options.directory)] : candidates(homedir5());
   let directories = [];
   async function resolveDirectories() {
     const found = [];
@@ -7291,13 +8999,13 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
   await resolveDirectories();
   if (!directories.length)
     throw new Error(`No state directory exists. Checked: ${checked.join(", ")}`);
-  const assets = dirname8(fileURLToPath3(import.meta.url));
+  const assets = dirname9(fileURLToPath3(import.meta.url));
   async function localFile(value, folder = "") {
     if (!value || value.includes("\x00"))
       throw new HttpError(400, "A filename is required.");
     for (const { configured, directory } of directories) {
-      const candidate = resolve8(configured, folder, value);
-      if (dirname8(candidate) !== join13(directory, folder) && dirname8(candidate) !== join13(configured, folder)) {
+      const candidate = resolve10(configured, folder, value);
+      if (dirname9(candidate) !== join15(directory, folder) && dirname9(candidate) !== join15(configured, folder)) {
         throw new HttpError(403, "File must be directly inside the configured state directory.");
       }
       let target;
@@ -7308,7 +9016,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
           continue;
         throw error;
       }
-      if (dirname8(target) !== join13(directory, folder) || !(await stat8(target)).isFile()) {
+      if (dirname9(target) !== join15(directory, folder) || !(await stat8(target)).isFile()) {
         throw new HttpError(403, "File must be a regular file inside the state directory.");
       }
       return target;
@@ -7328,7 +9036,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const cached = parsed.get(target);
     if (cached?.tag === tag)
       return cached.data;
-    const data = JSON.parse(await readFile10(target, "utf8"));
+    const data = JSON.parse(await readFile11(target, "utf8"));
     try {
       validate(data);
     } catch (error) {
@@ -7508,7 +9216,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     send(response, 200, entry.gzip, type, { ...headers, "Content-Encoding": "gzip" });
   }
   async function sendAsset(request, response, name, type) {
-    const body = await readFile10(join13(assets, name));
+    const body = await readFile11(join15(assets, name));
     await sendBody(request, response, name, createHash2("sha1").update(body).digest("base64url"), () => body, type);
   }
   async function sendTagged(request, response, key, tag, body) {
@@ -7675,7 +9383,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const dir = attachmentsDirectory(target);
     await mkdir4(dir, { recursive: true, mode: 448 });
     const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
-    await import_write_file_atomic7.default(join13(dir, name), buffer, { mode: 384 });
+    await import_write_file_atomic7.default(join15(dir, name), buffer, { mode: 384 });
     return { name, type: mime, size: buffer.length };
   }
   async function deleteAttachment(request, file) {
@@ -7685,7 +9393,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
     const target = await localFile(file);
     await loadFactory(file);
-    const path = join13(attachmentsDirectory(target), body.name);
+    const path = join15(attachmentsDirectory(target), body.name);
     try {
       const info = await lstat3(path);
       if (!info.isFile())
@@ -7732,7 +9440,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     for (const name of pending) {
       let info;
       try {
-        info = await lstat3(join13(attDir, name));
+        info = await lstat3(join15(attDir, name));
       } catch (error) {
         if (errorCode3(error) === "ENOENT")
           throw new HttpError(400, "An uploaded image is no longer available. Upload it again.");
@@ -7744,8 +9452,8 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const renamed = [];
     try {
       for (let index = 0;index < pending.length; index += 1) {
-        const from = join13(attDir, pending[index]);
-        const to = join13(attDir, `${id}-${index + 1}${extname7(pending[index])}`);
+        const from = join15(attDir, pending[index]);
+        const to = join15(attDir, `${id}-${index + 1}${extname7(pending[index])}`);
         await rename(from, to);
         renamed.push([from, to]);
       }
@@ -7902,7 +9610,7 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     return write(file, values);
   }
   const requireToken = !isLoopback(options.host);
-  const token = requireToken ? options.token ?? await persistedToken(join13(directories[0].directory, "dashboard-token")) : undefined;
+  const token = requireToken ? options.token ?? await persistedToken(join15(directories[0].directory, "dashboard-token")) : undefined;
   function allowedHosts(port) {
     const hosts = new Set;
     const add = (addr) => {
@@ -8056,7 +9764,7 @@ p{margin:0;color:#f87171}
         if (!name || !referenced) {
           throw new HttpError(403, "Artifact is not referenced by the selected factory.");
         }
-        send(response, 200, await readFile10(await briefFile(name)), "text/plain; charset=utf-8");
+        send(response, 200, await readFile11(await briefFile(name)), "text/plain; charset=utf-8");
       } else {
         throw new HttpError(404, "Not found.");
       }
@@ -8091,7 +9799,7 @@ p{margin:0;color:#f87171}
   }));
   process.on("SIGTERM", () => server.close());
 }
-function main9(argv) {
+function main11(argv) {
   return serve(argv).catch((error) => {
     console.error(errorMessage2(error));
     process.exitCode = 1;
@@ -8130,334 +9838,13 @@ var init_serve = __esm(() => {
   };
 });
 
-// plugins/factory/skills/lifecycle/worktree.ts
-var exports_worktree = {};
-__export(exports_worktree, {
-  main: () => main10,
-  primaryCheckout: () => primaryCheckout,
-  readWorktreeTemplate: () => readWorktreeTemplate,
-  resolveWorktree: () => resolveWorktree,
-  worktreeRoot: () => worktreeRoot
-});
-import { execFileSync as execFileSync5, spawn } from "node:child_process";
-import { existsSync as existsSync4, readFileSync as readFileSync3, realpathSync } from "node:fs";
-import { constants, homedir as homedir5 } from "node:os";
-import { basename as basename8, join as join14, resolve as resolve9 } from "node:path";
-import { parseArgs as parseArgs10 } from "node:util";
-function run2(cmd, args, cwd) {
-  try {
-    return execFileSync5(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  } catch (error) {
-    const failure = error;
-    if (failure.code === "ENOENT")
-      throw new Fail("git-failed", `${cmd} is not installed.`);
-    const detail = String(failure.stderr ?? "").trim() || failure.message;
-    throw new Fail("git-failed", `${cmd} ${args.join(" ")} failed: ${detail}`);
-  }
-}
-function listWorktrees(cwd) {
-  const entries = [];
-  for (const block of git4(cwd, "worktree", "list", "--porcelain").split(`
-
-`)) {
-    const entry = { path: "", branch: null };
-    for (const line of block.split(`
-`)) {
-      if (line.startsWith("worktree "))
-        entry.path = line.slice(9);
-      else if (line.startsWith("branch refs/heads/"))
-        entry.branch = line.slice(18);
-    }
-    if (entry.path)
-      entries.push(entry);
-  }
-  return entries;
-}
-function readWorktreeTemplate() {
-  const file = join14(process.env.COPILOT_HOME || join14(homedir5(), ".copilot"), "settings.json");
-  let settings;
-  try {
-    settings = JSON.parse(readFileSync3(file, "utf8"));
-  } catch (error) {
-    if (error.code === "ENOENT")
-      return DEFAULT_TEMPLATE;
-    throw new Fail("usage", `Cannot read ${file}: ${error.message}`);
-  }
-  const value = settings?.worktreePathTemplate;
-  if (value === undefined || value === null)
-    return DEFAULT_TEMPLATE;
-  if (typeof value !== "string" || value === "") {
-    throw new Fail("usage", `worktreePathTemplate in ${file} must be a non-empty string.`);
-  }
-  return value;
-}
-function worktreeRoot(repoPath, template = readWorktreeTemplate()) {
-  const withRepo = template.replaceAll("{repoPath}", repoPath).replace(/^~(?=\/|$)/, homedir5());
-  const firstPlaceholder = withRepo.indexOf("{");
-  const prefix = firstPlaceholder === -1 ? withRepo : withRepo.slice(0, firstPlaceholder);
-  const trimmed = prefix.replace(/\/+$/, "") || "/";
-  return resolve9(repoPath, trimmed);
-}
-function primaryCheckout(cwd) {
-  const worktrees = listWorktrees(cwd);
-  if (!worktrees.length)
-    throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
-  return real2(worktrees[0].path);
-}
-function resolveWorktree(cwd, targetPath) {
-  const worktrees = listWorktrees(cwd);
-  if (!worktrees.length)
-    throw new Fail("git-failed", `No git worktrees found for ${cwd}.`);
-  const repoPath = real2(worktrees[0].path);
-  const canonical = real2(targetPath);
-  const match = worktrees.find((entry) => real2(entry.path) === canonical) ?? null;
-  return {
-    repoPath,
-    worktree: match ? { path: real2(match.path), branch: match.branch } : null,
-    worktrees: worktrees.map((entry) => ({ path: real2(entry.path), branch: entry.branch }))
-  };
-}
-function context(cwd) {
-  const worktrees = listWorktrees(cwd);
-  const repoPath = worktrees[0].path;
-  return { cwd, worktrees, repoPath, template: readWorktreeTemplate() };
-}
-function templatePath({ repoPath, template }, name) {
-  const fields = { repoPath, repo: basename8(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
-  const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir5());
-  return resolve9(repoPath, expanded);
-}
-function validName(cwd, name) {
-  if (!name || name.startsWith("-") || !gitOk(cwd, "check-ref-format", "--branch", name) || /^@\{/.test(name)) {
-    throw new Fail("usage", `Invalid branch name: ${name ?? ""}`);
-  }
-}
-function find(ctx, name, path) {
-  return ctx.worktrees.find((w) => w.branch === name) ?? ctx.worktrees.find((w) => real2(w.path) === real2(path));
-}
-function repoSlug(cwd) {
-  const url = git4(cwd, "remote", "get-url", "origin");
-  return url.replace(/\.git$/, "").split(/[:/]/).slice(-2).join("/");
-}
-function create(ctx, name, { pr, base }) {
-  const path = templatePath(ctx, name);
-  const existing = find(ctx, name, path);
-  if (existing) {
-    if (existing.branch !== name) {
-      throw new Fail("refused", `${existing.path} is a worktree of ${existing.branch ?? "a detached HEAD"}, not ${name}.`);
-    }
-    return { path: existing.path, branch: name, created_by_run: false };
-  }
-  if (existsSync4(path))
-    throw new Fail("refused", `${path} exists and is not a worktree of ${name}.`);
-  if (pr) {
-    const info = JSON.parse(run2("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
-    if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
-      throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
-    }
-    git4(ctx.cwd, "worktree", "add", "--detach", path);
-    try {
-      run2("gh", ["pr", "checkout", pr, "--branch", name, "--force"], path);
-    } catch (error) {
-      git4(ctx.cwd, "worktree", "remove", "--force", path);
-      throw error;
-    }
-    return { path: real2(path), branch: name, created_by_run: true };
-  }
-  if (gitOk(ctx.cwd, "show-ref", "--verify", "--quiet", `refs/heads/${name}`)) {
-    git4(ctx.cwd, "worktree", "add", path, name);
-    return { path: real2(path), branch: name, created_by_run: true };
-  }
-  git4(ctx.cwd, "worktree", "add", "-b", name, path, base);
-  return { path: real2(path), branch: name, created_by_run: true, base };
-}
-function mergedPR(ctx, path, tip, ref) {
-  const slug = repoSlug(ctx.cwd);
-  const match = /^(?:https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/)?(\d+)\/?$/.exec(ref);
-  if (!match || match[1] && match[1].toLowerCase() !== slug.toLowerCase()) {
-    throw new Fail("usage", `--merged-pr needs a PR number or a URL in ${slug}.`);
-  }
-  const pr = JSON.parse(run2("gh", ["api", `repos/${slug}/pulls/${match[2]}`], ctx.cwd));
-  const head = pr.head?.sha ?? "";
-  return pr.merged === true && head !== "" && (head === tip || gitOk(path, "merge-base", "--is-ancestor", head, tip));
-}
-function remove(ctx, name, { force, defaultBranch: override, mergedPr }) {
-  const wt = find(ctx, name, templatePath(ctx, name));
-  if (!wt)
-    throw new Fail("not-found", `No worktree for ${name}.`);
-  const { path, branch } = wt;
-  const info = { path, branch };
-  if (real2(path) === real2(ctx.repoPath))
-    throw new Fail("refused", "Cannot remove the main checkout.", info);
-  if (real2(path) === real2(git4(ctx.cwd, "rev-parse", "--show-toplevel"))) {
-    throw new Fail("refused", "Cannot remove the current worktree.", info);
-  }
-  const tip = git4(path, "rev-parse", "HEAD");
-  const target = defaultBranch(ctx.cwd, override);
-  const merged = target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target) || git4(path, "branch", "-r", "--contains", tip) !== "";
-  let prMerged = false;
-  if (!force) {
-    if (git4(path, "status", "--porcelain") !== "") {
-      throw new Fail("refused", `${path} has uncommitted changes.`, { ...info, removed: false, reason: "dirty" });
-    }
-    if (mergedPr !== undefined) {
-      prMerged = mergedPR(ctx, path, tip, mergedPr);
-      if (!prMerged) {
-        throw new Fail("refused", `PR ${mergedPr} is not merged, or its head is not in ${branch ?? tip}.`, { ...info, removed: false, reason: "pr-not-merged" });
-      }
-    }
-    if (!merged && !prMerged) {
-      throw new Fail("refused", `${branch ?? tip} is not in ${target ?? "the default branch"} and not in a remote branch.`, { ...info, removed: false, reason: "unmerged" });
-    }
-  }
-  git4(ctx.cwd, "worktree", "remove", ...force ? ["--force"] : [], path);
-  const branchDeleted = (merged || prMerged) && branch !== null && gitOk(ctx.cwd, "branch", prMerged && !merged ? "-D" : "-d", branch);
-  return { ...info, removed: true, branch_deleted: branchDeleted };
-}
-function plan(argv) {
-  const dash = argv.indexOf("--");
-  const [args, command] = dash === -1 ? [argv, []] : [argv.slice(0, dash), argv.slice(dash + 1)];
-  let parsed;
-  try {
-    parsed = parseArgs10({
-      args,
-      allowPositionals: true,
-      options: {
-        pr: { type: "string" },
-        base: { type: "string", default: "HEAD" },
-        force: { type: "boolean", default: false },
-        "default-branch": { type: "string" },
-        "merged-pr": { type: "string" },
-        help: { type: "boolean", short: "h", default: false }
-      }
-    });
-  } catch (error) {
-    throw new Fail("usage", error.message);
-  }
-  const { values, positionals } = parsed;
-  if (values.help)
-    return { out: usage7 };
-  const [subcommand, name, ...rest] = positionals;
-  if (!["create", "delete", "path"].includes(subcommand) || rest.length > 0)
-    throw new Fail("usage", usage7);
-  if (values["merged-pr"] !== undefined && subcommand !== "delete")
-    throw new Fail("usage", "--merged-pr works only with delete.");
-  if (command.length > 0 && subcommand !== "create")
-    throw new Fail("usage", "-- CMD works only with create.");
-  if (values.pr !== undefined && !/^\d+$/.test(values.pr))
-    throw new Fail("usage", "--pr needs a PR number.");
-  const cwd = process.cwd();
-  const ctx = context(cwd);
-  validName(cwd, name);
-  if (subcommand === "path") {
-    const path = templatePath(ctx, name);
-    const existing = find(ctx, name, path);
-    return { result: { path: existing?.path ?? path, branch: name, exists: existing !== undefined } };
-  }
-  if (subcommand === "delete") {
-    return { result: remove(ctx, name, {
-      force: values.force,
-      defaultBranch: values["default-branch"],
-      mergedPr: values["merged-pr"]
-    }) };
-  }
-  const result = create(ctx, name, { pr: values.pr, base: values.base });
-  return { result, command };
-}
-function exitWith(error) {
-  const { message } = error;
-  const code = error instanceof Fail ? error.error : "git-failed";
-  process.stdout.write(`${JSON.stringify({ error: code, message, ...error.extra })}
-`);
-  if (code !== "usage" || !message.startsWith("Usage:"))
-    process.stderr.write(`${message}
-`);
-  process.exit(CODES[code]);
-}
-function main10(argv) {
-  let outcome;
-  try {
-    outcome = plan(argv);
-  } catch (error) {
-    exitWith(error);
-  }
-  if ("out" in outcome) {
-    process.stdout.write(`${outcome.out}
-`);
-  } else if (outcome.command?.length) {
-    process.stderr.write(`${JSON.stringify(outcome.result)}
-`);
-    const [cmd, ...args] = outcome.command;
-    const child = spawn(cmd, args, { cwd: outcome.result.path, stdio: "inherit" });
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
-      process.on(signal, () => child.kill(signal));
-    child.on("error", (error) => {
-      process.stderr.write(`${cmd}: ${error.message}
-`);
-      process.exit(127);
-    });
-    child.on("exit", (code, signal) => process.exit(code ?? 128 + constants.signals[signal]));
-  } else {
-    process.stdout.write(`${JSON.stringify(outcome.result)}
-`);
-  }
-}
-var usage7 = `Usage:
-  node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
-  node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
-  node factory.mjs worktree path NAME
-
-Run the command in the project checkout. NAME is the branch name. The output is
-JSON on stdout. With "-- CMD", create prints its JSON to stderr, runs CMD in the
-worktree, and exits with the exit code of CMD.
-
-The path comes from "worktreePathTemplate" in $COPILOT_HOME/settings.json
-(default ~/.copilot). The fields are {repoPath}, {repo}, {branch}, and
-{branchSlug}. A leading "~" is the home directory. If the template is not set,
-the path is ~/Developer/worktrees/{repo}/{branch}.
-
-create makes a branch from local HEAD (or from --base REF). If a worktree
-already has the branch, create uses that worktree. delete removes a clean
-worktree whose tip is in the default branch or in a remote branch. --force
-skips both checks. A squash-merged branch is in neither. For that case, use
---merged-pr. Then delete asks gh if the PR is merged and if its head is the
-worktree tip or an ancestor of it. If both are true, delete removes the clean
-worktree and deletes the branch. It never asks the user.
-Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`, DEFAULT_TEMPLATE = "~/Developer/worktrees/{repo}/{branch}", CODES, Fail, git4 = (cwd, ...args) => run2("git", args, cwd), gitOk = (cwd, ...args) => {
-  try {
-    execFileSync5("git", args, { cwd, stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
-}, real2 = (path) => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve9(path);
-  }
-};
-var init_worktree = __esm(() => {
-  init_default_branch();
-  CODES = { usage: 1, refused: 2, "not-found": 3, "git-failed": 4 };
-  Fail = class Fail extends Error {
-    error;
-    extra;
-    constructor(error, message, extra = {}) {
-      super(message);
-      this.error = error;
-      this.extra = extra;
-    }
-  };
-});
-
 // plugins/factory/skills/lifecycle/worker-name.ts
 var exports_worker_name = {};
 __export(exports_worker_name, {
-  main: () => main11,
+  main: () => main12,
   workerName: () => workerName
 });
-import { parseArgs as parseArgs11 } from "node:util";
+import { parseArgs as parseArgs12 } from "node:util";
 function workerName({ role, ref, summary }) {
   const label = ROLES[role];
   if (!label)
@@ -8478,9 +9865,9 @@ function workerName({ role, ref, summary }) {
   const text = chars.length <= room ? chars.join("") : `${chars.slice(0, room - 1).join("").trimEnd()}…`;
   return `${id}: ${text}${suffix}`;
 }
-function main11(argv) {
+function main12(argv) {
   try {
-    const { values } = parseArgs11({
+    const { values } = parseArgs12({
       args: argv,
       options: { role: { type: "string" }, ref: { type: "string" }, summary: { type: "string" } },
       strict: true
@@ -8489,11 +9876,11 @@ function main11(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage8}`);
+${usage9}`);
     process.exit(1);
   }
 }
-var usage8 = `Usage:
+var usage9 = `Usage:
   node factory.mjs worker-name --role ROLE --ref REF [--summary TEXT]
 
 Prints the --name of a worker Copilot session: "<ref>: <summary> (<role>)".
@@ -8515,23 +9902,23 @@ var init_worker_name = __esm(() => {
 // plugins/factory/skills/lifecycle/shot.ts
 var exports_shot = {};
 __export(exports_shot, {
-  main: () => main12,
+  main: () => main13,
   parseShotArgs: () => parseShotArgs
 });
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
-import { copyFileSync, existsSync as existsSync5, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync as existsSync6, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname9, join as join15, resolve as resolve10 } from "node:path";
+import { dirname as dirname10, join as join16, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
-import { parseArgs as parseArgs12 } from "node:util";
+import { parseArgs as parseArgs13 } from "node:util";
 function parseShotArgs(argv, env = process.env) {
-  const { values } = parseArgs12({
+  const { values } = parseArgs13({
     args: argv,
     options: {
       help: { type: "boolean", short: "h" },
       widths: { type: "string", default: "1280,390" },
       height: { type: "string", default: "900" },
-      data: { type: "string", default: join15(here, "factory.example.json") },
+      data: { type: "string", default: join16(here, "factory.example.json") },
       out: { type: "string", default: env.TMPDIR || tmpdir() },
       browser: { type: "string", default: env.CHROME }
     }
@@ -8547,10 +9934,10 @@ function parseShotArgs(argv, env = process.env) {
 function findBrowser(requested) {
   if (requested)
     return requested;
-  return browsers.find((candidate) => candidate.startsWith("/") ? existsSync5(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
+  return browsers.find((candidate) => candidate.startsWith("/") ? existsSync6(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
 }
 function startServer(directory) {
-  const child = spawn2(process.execPath, [join15(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
+  const child = spawn2(process.execPath, [join16(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"]
   });
   const url = new Promise((ready, reject) => {
@@ -8561,7 +9948,7 @@ function startServer(directory) {
   });
   return { child, url };
 }
-async function main12(argv) {
+async function main13(argv) {
   let options;
   try {
     options = parseShotArgs(argv);
@@ -8572,7 +9959,7 @@ Run with --help for usage.`);
     return;
   }
   if (options.help) {
-    console.log(usage9);
+    console.log(usage10);
     return;
   }
   const browser = findBrowser(options.browser);
@@ -8581,31 +9968,31 @@ Run with --help for usage.`);
     process.exitCode = 1;
     return;
   }
-  const out = resolve10(options.out);
+  const out = resolve11(options.out);
   mkdirSync(out, { recursive: true });
-  const work = mkdtempSync(join15(out, "shot-"));
-  const state = join15(work, "state");
+  const work = mkdtempSync(join16(out, "shot-"));
+  const state = join16(work, "state");
   mkdirSync(state);
-  copyFileSync(resolve10(options.data), join15(state, "shot-factory.json"));
+  copyFileSync(resolve11(options.data), join16(state, "shot-factory.json"));
   const server = startServer(state);
   let failed = false;
   try {
     const url = await server.url;
     for (const width of options.widths) {
-      const png = join15(out, `dashboard-${width}.png`);
+      const png = join16(out, `dashboard-${width}.png`);
       rmSync(png, { force: true });
       const run = spawnSync2(browser, [
         "--headless=new",
         "--no-sandbox",
         "--disable-gpu",
         "--hide-scrollbars",
-        `--user-data-dir=${join15(work, "profile")}`,
+        `--user-data-dir=${join16(work, "profile")}`,
         `--window-size=${width},${options.height}`,
         "--virtual-time-budget=8000",
         `--screenshot=${png}`,
         `${url}?file=shot-factory.json`
       ], { encoding: "utf8", timeout: 90000 });
-      if (!existsSync5(png)) {
+      if (!existsSync6(png)) {
         failed = true;
         console.error(`No screenshot at width ${width}. Browser output:
 ${(run.stderr || "").trim().split(`
@@ -8622,7 +10009,7 @@ ${(run.stderr || "").trim().split(`
   if (failed)
     process.exitCode = 1;
 }
-var here, browsers, usage9 = `Screenshot the factory dashboard to PNG files.
+var here, browsers, usage10 = `Screenshot the factory dashboard to PNG files.
 
 Usage: node factory.mjs shot [--widths 1280,390] [--height 900] [--data FILE] [--out DIR] [--browser PATH]
 
@@ -8637,7 +10024,7 @@ Starts factory.mjs serve on a free port (never 8766) with a private copy of the 
 runs headless Chrome once per width, and prints one PNG path per line.
 Exits 2 for invalid arguments, 1 when the browser cannot render.`;
 var init_shot = __esm(() => {
-  here = dirname9(fileURLToPath4(import.meta.url));
+  here = dirname10(fileURLToPath4(import.meta.url));
   browsers = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -8650,10 +10037,10 @@ var init_shot = __esm(() => {
 // plugins/factory/skills/lifecycle/pr-watch.ts
 var exports_pr_watch = {};
 __export(exports_pr_watch, {
-  main: () => main13
+  main: () => main14
 });
-import { execFile as execFile3, spawn as spawn3 } from "node:child_process";
-import { parseArgs as parseArgs13, promisify as promisify3 } from "node:util";
+import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
+import { parseArgs as parseArgs14, promisify as promisify4 } from "node:util";
 function usageError(message) {
   process.stderr.write(`pr-watch: ${message}
 ${USAGE}
@@ -8672,7 +10059,7 @@ function parseOptions(argv) {
     }
     return n;
   };
-  const { tokens } = parseArgs13({
+  const { tokens } = parseArgs14({
     args: argv,
     strict: false,
     allowPositionals: true,
@@ -8747,7 +10134,7 @@ function retryAt(text) {
   const seconds = after ? Number(after[1]) : reset ? Number(reset[1]) - Date.now() / 1000 : RETRY_AFTER;
   return new Date(Date.now() + Math.max(seconds, 1) * 1000).toISOString();
 }
-async function resolve11({ pr, repo }) {
+async function resolve12({ pr, repo }) {
   const args = ["pr", "view", ...pr ? [pr] : [], ...repo ? ["--repo", repo] : [], "--json", "number,url"];
   const { number, url } = JSON.parse(await gh(args));
   const { hostname, pathname } = new URL(url);
@@ -8966,7 +10353,7 @@ async function watch2(opts) {
     for (;; ) {
       let fetched = null;
       try {
-        target ??= await resolve11(opts);
+        target ??= await resolve12(opts);
         if (listener === undefined) {
           listener = target.host === "github.com" ? new Listener(target.url, EVENTS_BY_MODE[opts.mode]) : null;
           await listener?.until(() => listener.attached, Math.min(deadline - Date.now(), SAFETY_CHECK));
@@ -9016,7 +10403,7 @@ async function watch2(opts) {
     listener?.stop();
   }
 }
-async function main13(argv) {
+async function main14(argv) {
   const opts = parseOptions(argv);
   try {
     await watch2(opts);
@@ -9081,7 +10468,7 @@ command polls on the interval.`, QUERY = `query($owner: String!, $repo: String!,
   }
 }`, FAILED, RATE_LIMIT, TRANSIENT, MAX_TRANSIENT = 5, RETRY_AFTER, SAFETY_CHECK, eventTypes2 = (types) => types.map((type) => `com.github.pull_request.${type}`).join(","), EVENTS_BY_MODE, RateLimited, Transient;
 var init_pr_watch = __esm(() => {
-  run3 = promisify3(execFile3);
+  run3 = promisify4(execFile4);
   FAILED = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
   RATE_LIMIT = /rate limit|abuse detection|HTTP 429|RATE_LIMITED/i;
   TRANSIENT = /HTTP 50[234]\b|bad gateway|service unavailable|gateway time-?out|ECONNRESET|connection reset|ETIMEDOUT|timed? ?out|\bEOF\b/i;
@@ -9112,12 +10499,12 @@ var init_pr_watch = __esm(() => {
 // plugins/factory/skills/lifecycle/land.ts
 var exports_land = {};
 __export(exports_land, {
-  main: () => main14
+  main: () => main15
 });
-import { execFile as execFile4, execFileSync as execFileSync6, spawn as spawn4 } from "node:child_process";
-import { readFile as readFile11, realpath as realpath5 } from "node:fs/promises";
-import { resolve as resolve12 } from "node:path";
-import { parseArgs as parseArgs14, promisify as promisify4 } from "node:util";
+import { execFile as execFile5, execFileSync as execFileSync7, spawn as spawn4 } from "node:child_process";
+import { readFile as readFile12, realpath as realpath5 } from "node:fs/promises";
+import { resolve as resolve13 } from "node:path";
+import { parseArgs as parseArgs15, promisify as promisify5 } from "node:util";
 function emitResult(result) {
   console.log(JSON.stringify(result));
   if (result.status === "refused" || result.status === "error") {
@@ -9139,7 +10526,7 @@ function errorMessage3(error) {
   return String(error);
 }
 function git5(cwd, ...args) {
-  return execFileSync6("git", ["-C", cwd, ...args], {
+  return execFileSync7("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"]
   }).trim();
@@ -9163,7 +10550,7 @@ function currentBranch(cwd) {
 }
 async function gitCommonDir(cwd) {
   const dir = git5(cwd, "rev-parse", "--git-common-dir");
-  return realpath5(resolve12(cwd, dir));
+  return realpath5(resolve13(cwd, dir));
 }
 function runRootTests(root) {
   return new Promise((resolveRun, rejectRun) => {
@@ -9212,7 +10599,7 @@ async function verifyPr(file, task, revision, expectedMergeCommit, dryRun, alrea
   };
   let raw;
   try {
-    const { stdout } = await execFileAsync("gh", ["pr", "view", task.pr, "--json", "state,mergeCommit,headRefOid"], {
+    const { stdout } = await execFileAsync2("gh", ["pr", "view", task.pr, "--json", "state,mergeCommit,headRefOid"], {
       encoding: "utf8",
       timeout: 30000,
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
@@ -9626,17 +11013,17 @@ async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, al
     };
   }
 }
-async function main14(argv) {
+async function main15(argv) {
   const [subcommand, ...rest] = argv;
   if (subcommand === "-h" || subcommand === "--help") {
-    console.log(usage10);
+    console.log(usage11);
     process.exitCode = 0;
     return;
   }
   if (subcommand !== "verify") {
     console.error(`${subcommand ? `Unknown land subcommand "${subcommand}".` : "Missing land subcommand."}
 
-${usage10}`);
+${usage11}`);
     process.exitCode = 2;
     return;
   }
@@ -9646,7 +11033,7 @@ ${usage10}`);
   let runTests = false;
   let dryRun = false;
   try {
-    const { values, positionals } = parseArgs14({
+    const { values, positionals } = parseArgs15({
       args: rest,
       options: {
         help: { type: "boolean", short: "h" },
@@ -9658,7 +11045,7 @@ ${usage10}`);
       allowPositionals: true
     });
     if (values.help) {
-      console.log(usage10);
+      console.log(usage11);
       process.exitCode = 0;
       return;
     }
@@ -9682,10 +11069,10 @@ Run with --help for usage.`);
     process.exitCode = 2;
     return;
   }
-  const file = resolve12(fileArg);
+  const file = resolve13(fileArg);
   let factory;
   try {
-    const parsed = JSON.parse(await readFile11(file, "utf8"));
+    const parsed = JSON.parse(await readFile12(file, "utf8"));
     if (!isObject(parsed))
       throw new Error("Factory file must contain a JSON object.");
     validate(parsed);
@@ -9759,7 +11146,7 @@ Run with --help for usage.`);
   }
   process.exitCode = earlyRefusal("Task has no PR and is not a local task (issue must be null).");
 }
-var execFileAsync, shaPattern, usage10 = `Verify a task landing and resolve the task as merged.
+var execFileAsync2, shaPattern, usage11 = `Verify a task landing and resolve the task as merged.
 
 Usage: node factory.mjs land verify FILE --task ID [--merge-commit SHA] [--run-tests] [--dry-run]
 
@@ -9779,7 +11166,7 @@ var init_land = __esm(() => {
   init_default_branch();
   init_factory_data();
   init_tasks();
-  execFileAsync = promisify4(execFile4);
+  execFileAsync2 = promisify5(execFile5);
   shaPattern = /^[a-f0-9]{40}$/;
 });
 
@@ -9788,17 +11175,17 @@ var exports_launch = {};
 __export(exports_launch, {
   WORKER_DENY_FLAGS: () => WORKER_DENY_FLAGS,
   launchWorker: () => launchWorker,
-  main: () => main15
+  main: () => main16
 });
-import { execFileSync as execFileSync7 } from "node:child_process";
-import { accessSync, constants as constants2, existsSync as existsSync6, realpathSync as realpathSync2, statSync as statSync2 } from "node:fs";
-import { readFile as readFile12 } from "node:fs/promises";
+import { execFileSync as execFileSync8 } from "node:child_process";
+import { accessSync, constants as constants2, existsSync as existsSync7, realpathSync as realpathSync3, statSync as statSync2 } from "node:fs";
+import { readFile as readFile13 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import { basename as basename9, delimiter, dirname as dirname10, isAbsolute as isAbsolute3, join as join16 } from "node:path";
-import { parseArgs as parseArgs15 } from "node:util";
+import { basename as basename10, delimiter, dirname as dirname11, isAbsolute as isAbsolute3, join as join17 } from "node:path";
+import { parseArgs as parseArgs16 } from "node:util";
 function safeRealpath(path) {
   try {
-    return realpathSync2(path);
+    return realpathSync3(path);
   } catch {
     return null;
   }
@@ -9808,7 +11195,7 @@ function resolveExecutable(name) {
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir)
       continue;
-    const candidate = join16(dir, name);
+    const candidate = join17(dir, name);
     try {
       accessSync(candidate, constants2.X_OK);
       if (!statSync2(candidate).isDirectory())
@@ -9832,7 +11219,7 @@ function computeWorkerName(factory, role, task, rule) {
 }
 function rexReadJSON(rexBin, ...args) {
   try {
-    const out = execFileSync7(rexBin, ["--autostart=false", ...args, "--json"], {
+    const out = execFileSync8(rexBin, ["--autostart=false", ...args, "--json"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 15000
@@ -9986,7 +11373,7 @@ function runDiscoveryPreflight(copilotBin, cwd, addDirs, env, realInstructionsFi
   ];
   let stdout;
   try {
-    stdout = execFileSync7(copilotBin, args, {
+    stdout = execFileSync8(copilotBin, args, {
       cwd,
       env,
       encoding: "utf8",
@@ -10077,16 +11464,16 @@ async function launchWorker(options) {
     revision: null,
     ...overrides
   });
-  if (taskId !== undefined && !taskRoles2.includes(role)) {
-    throw new UsageError4(`Task role must be one of: ${taskRoles2.join(", ")}.`);
+  if (taskId !== undefined && !taskRoles3.includes(role)) {
+    throw new UsageError5(`Task role must be one of: ${taskRoles3.join(", ")}.`);
   }
   if (ruleId !== undefined && !ruleRoles2.includes(role)) {
-    throw new UsageError4(`Rule role must be one of: ${ruleRoles2.join(", ")}.`);
+    throw new UsageError5(`Rule role must be one of: ${ruleRoles2.join(", ")}.`);
   }
   const resolvedFile = await resolveFactory(options.file);
   let factory;
   try {
-    factory = JSON.parse(await readFile12(resolvedFile, "utf8"));
+    factory = JSON.parse(await readFile13(resolvedFile, "utf8"));
     validate(factory);
   } catch (error) {
     throw new RefusalError2(`Invalid factory file ${resolvedFile}: ${error.message}`);
@@ -10118,30 +11505,30 @@ async function launchWorker(options) {
   let briefName = paths.briefName;
   if (briefOverride !== undefined) {
     if (!isAbsolute3(briefOverride)) {
-      throw new UsageError4("--brief must be an absolute path.");
+      throw new UsageError5("--brief must be an absolute path.");
     }
     const realBrief = safeRealpath(briefOverride);
-    if (!realBrief || dirname10(realBrief) !== realStateDir) {
+    if (!realBrief || dirname11(realBrief) !== realStateDir) {
       throw new RefusalError2(`Custom brief must be a canonical file directly inside ${realStateDir}.`);
     }
-    briefName = artifactName(basename9(realBrief), "brief");
+    briefName = artifactName(basename10(realBrief), "brief");
     const expectedPrefix = `${paths.projectPrefix}-${id}-${role}-brief`;
     if (!briefName.startsWith(expectedPrefix) || !briefName.endsWith(".md")) {
       throw new RefusalError2(`Custom brief basename "${briefName}" must match ${expectedPrefix}*.md.`);
     }
     briefPath = realBrief;
   }
-  if (!existsSync6(briefPath)) {
+  if (!existsSync7(briefPath)) {
     throw new RefusalError2(`Brief file does not exist: ${briefPath}`);
   }
-  if (!existsSync6(paths.instructions)) {
+  if (!existsSync7(paths.instructions)) {
     throw new RefusalError2(`Worker instructions file does not exist: ${paths.instructions}`);
   }
   const realInstructions = safeRealpath(paths.instructions);
   if (!realInstructions) {
     throw new RefusalError2(`Cannot resolve canonical instructions path: ${paths.instructions}`);
   }
-  const briefContent = await readFile12(briefPath, "utf8");
+  const briefContent = await readFile13(briefPath, "utf8");
   validateBriefContent(briefContent, {
     id,
     role,
@@ -10151,7 +11538,7 @@ async function launchWorker(options) {
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null
   });
-  const instructionsContent = await readFile12(realInstructions, "utf8");
+  const instructionsContent = await readFile13(realInstructions, "utf8");
   validateInstructionsContent(instructionsContent, { briefPath });
   let cwd;
   let repoPath;
@@ -10160,7 +11547,7 @@ async function launchWorker(options) {
     if (!wtPath) {
       throw new RefusalError2(`Task ${task.id} has no worktree recorded for ${role}.`);
     }
-    if (!existsSync6(wtPath)) {
+    if (!existsSync7(wtPath)) {
       throw new RefusalError2(`Recorded worktree does not exist: ${wtPath}`);
     }
     const resolved = resolveWorktree(wtPath, wtPath);
@@ -10175,7 +11562,7 @@ async function launchWorker(options) {
   }
   const addDirs = [worktreeRoot(repoPath), realStateDir];
   if (role === "improve") {
-    addDirs.push(join16(homedir6(), ".copilot", "session-state"));
+    addDirs.push(join17(homedir6(), ".copilot", "session-state"));
   }
   const name = computeWorkerName(factory, role, task, rule);
   const copilotBin = resolveExecutable("copilot");
@@ -10284,7 +11671,7 @@ async function launchWorker(options) {
   let pane = null;
   let windowId = placement.window;
   try {
-    const rawOut = execFileSync7(rexBin, rexArgs, {
+    const rawOut = execFileSync8(rexBin, rexArgs, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -10371,11 +11758,11 @@ async function launchWorker(options) {
     });
   }
 }
-async function main15(argv) {
+async function main16(argv) {
   let values;
   let positionals;
   try {
-    ({ values, positionals } = parseArgs15({
+    ({ values, positionals } = parseArgs16({
       args: argv,
       strict: true,
       allowPositionals: true,
@@ -10391,12 +11778,12 @@ async function main15(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage11}`);
+${usage12}`);
     process.exitCode = 2;
     return;
   }
   if (values.help) {
-    console.log(usage11);
+    console.log(usage12);
     process.exitCode = 0;
     return;
   }
@@ -10408,21 +11795,21 @@ ${usage11}`);
   if (positionals.length !== 1 || !file) {
     console.error(`FILE is required.
 
-${usage11}`);
+${usage12}`);
     process.exitCode = 2;
     return;
   }
   if (taskId !== undefined === (ruleId !== undefined)) {
     console.error(`Pass exactly one of --task ID or --rule ID.
 
-${usage11}`);
+${usage12}`);
     process.exitCode = 2;
     return;
   }
   if (!role || !modelRoles.includes(role)) {
     console.error(`--role must be one of: ${modelRoles.join(", ")}.
 
-${usage11}`);
+${usage12}`);
     process.exitCode = 2;
     return;
   }
@@ -10446,7 +11833,7 @@ ${usage11}`);
   } catch (error) {
     const message = error.message;
     console.error(message);
-    if (error instanceof UsageError4) {
+    if (error instanceof UsageError5) {
       process.exitCode = 2;
       return;
     }
@@ -10469,7 +11856,7 @@ ${usage11}`);
     process.exitCode = 1;
   }
 }
-var taskRoles2, ruleRoles2, WORKER_DENY_FLAGS, usage11 = `Launch a factory worker in Rex after preflight checks and capacity reservation.
+var taskRoles3, ruleRoles2, WORKER_DENY_FLAGS, usage12 = `Launch a factory worker in Rex after preflight checks and capacity reservation.
 
 Usage:
   node factory.mjs worker launch FILE (--task ID | --rule ID) --role ROLE [--brief ABS_PATH] [--dry-run]
@@ -10485,7 +11872,7 @@ Options:
 Prints one JSON object on stdout:
   {"status","reason","task","rule","role","name","cwd","pane","window","brief","result","revision"}
 
-Exit: 0 launched or valid dry-run, 1 refused or failed, 2 invalid usage.`, UsageError4, RefusalError2;
+Exit: 0 launched or valid dry-run, 1 refused or failed, 2 invalid usage.`, UsageError5, RefusalError2;
 var init_launch = __esm(() => {
   init_attention();
   init_broker();
@@ -10494,7 +11881,7 @@ var init_launch = __esm(() => {
   init_tasks();
   init_worker_name();
   init_worktree();
-  taskRoles2 = ["investigation", "implementation", "review"];
+  taskRoles3 = ["investigation", "implementation", "review"];
   ruleRoles2 = ["backlog", "improve"];
   WORKER_DENY_FLAGS = [
     "--deny-tool=shell(git stash)",
@@ -10515,7 +11902,7 @@ var init_launch = __esm(() => {
     "--deny-tool=shell(rex swap:*)",
     "--deny-tool=shell(rex resize:*)"
   ];
-  UsageError4 = class UsageError4 extends Error {
+  UsageError5 = class UsageError5 extends Error {
   };
   RefusalError2 = class RefusalError2 extends Error {
   };
@@ -10525,15 +11912,15 @@ var init_launch = __esm(() => {
 var exports_rename = {};
 __export(exports_rename, {
   TASK_ROLES: () => TASK_ROLES,
-  main: () => main16,
+  main: () => main17,
   renameWorker: () => renameWorker,
   resolveDesiredName: () => resolveDesiredName,
   validateName: () => validateName
 });
-import { execFile as execFile5 } from "node:child_process";
-import { readFile as readFile13, stat as stat9 } from "node:fs/promises";
-import { join as join17 } from "node:path";
-import { parseArgs as parseArgs16, promisify as promisify5 } from "node:util";
+import { execFile as execFile6 } from "node:child_process";
+import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
+import { join as join18 } from "node:path";
+import { parseArgs as parseArgs17, promisify as promisify6 } from "node:util";
 function validateName(value) {
   if (!value.trim())
     return "Name must not be blank.";
@@ -10571,7 +11958,7 @@ function resolveDesiredName(factory, task, worker, role, explicitName) {
   }
 }
 async function defaultRex(args) {
-  const { stdout } = await execFileAsync2("rex", ["--autostart=false", ...args], {
+  const { stdout } = await execFileAsync3("rex", ["--autostart=false", ...args], {
     encoding: "utf8",
     timeout: REX_TIMEOUT_MS
   });
@@ -10581,7 +11968,7 @@ async function defaultReadProcess(pid) {
   if (!alive(pid))
     return null;
   try {
-    const { stdout } = await execFileAsync2("ps", ["-o", "lstart=,command=", "-p", String(pid)], {
+    const { stdout } = await execFileAsync3("ps", ["-o", "lstart=,command=", "-p", String(pid)], {
       encoding: "utf8",
       timeout: PS_TIMEOUT_MS,
       env: { ...process.env, LC_ALL: "C" }
@@ -10653,7 +12040,7 @@ async function renameWorker(options, deps = {}) {
   }
   let factory;
   try {
-    const raw = JSON.parse(await readFile13(options.file, "utf8"));
+    const raw = JSON.parse(await readFile14(options.file, "utf8"));
     validate(raw);
     factory = raw;
   } catch (error) {
@@ -10795,7 +12182,7 @@ async function renameWorker(options, deps = {}) {
     if (procState.pid === null) {
       return { ok: false, kind: "refused", reason: "process-unverified", detail: `Cannot determine foreground PID in ${paneId}.` };
     }
-    const lockFile = join17(stateDir, copilotSession, `inuse.${procState.pid}.lock`);
+    const lockFile = join18(stateDir, copilotSession, `inuse.${procState.pid}.lock`);
     let lockMtimeMs;
     try {
       lockMtimeMs = (await stat9(lockFile)).mtimeMs;
@@ -10858,7 +12245,7 @@ async function renameWorker(options, deps = {}) {
     return fail(initialTarget.kind, initialTarget.reason, initialTarget.detail);
   let currentSessionName;
   try {
-    const yaml = await readFile13(join17(stateDir, copilotSession, "workspace.yaml"), "utf8");
+    const yaml = await readFile14(join18(stateDir, copilotSession, "workspace.yaml"), "utf8");
     currentSessionName = yamlField(yaml, "name");
   } catch {
     currentSessionName = undefined;
@@ -10980,11 +12367,11 @@ async function renameWorker(options, deps = {}) {
     exitCode: 0
   };
 }
-async function main16(argv) {
+async function main17(argv) {
   let values;
   let positionals;
   try {
-    const parsed = parseArgs16({
+    const parsed = parseArgs17({
       args: argv,
       allowPositionals: true,
       strict: true,
@@ -11001,33 +12388,33 @@ async function main16(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage12}`);
+${usage13}`);
     process.exitCode = 2;
     return;
   }
   if (values.help) {
-    console.log(usage12);
+    console.log(usage13);
     process.exitCode = 0;
     return;
   }
   if (positionals.length !== 1) {
     console.error(`Expected exactly one FILE argument.
 
-${usage12}`);
+${usage13}`);
     process.exitCode = 2;
     return;
   }
   if (!values.task || !values.task.trim()) {
     console.error(`--task ID is required.
 
-${usage12}`);
+${usage13}`);
     process.exitCode = 2;
     return;
   }
   if (!values.role || !TASK_ROLES.includes(values.role)) {
     console.error(`--role must be one of: ${TASK_ROLES.join(", ")}.
 
-${usage12}`);
+${usage13}`);
     process.exitCode = 2;
     return;
   }
@@ -11036,7 +12423,7 @@ ${usage12}`);
     if (err) {
       console.error(`Invalid --name: ${err}
 
-${usage12}`);
+${usage13}`);
       process.exitCode = 2;
       return;
     }
@@ -11051,7 +12438,7 @@ ${usage12}`);
   console.log(JSON.stringify(result));
   process.exitCode = exitCode;
 }
-var execFileAsync2, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage12 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+var execFileAsync3, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage13 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
 
 Rename a running worker's Rex tab and submit /rename to its idle Copilot pane.
 Coordinator-only; workers are denied. Never writes the factory file or broker log.
@@ -11079,7 +12466,7 @@ var init_rename = __esm(() => {
   init_sessions();
   init_state_dir();
   init_worker_name();
-  execFileAsync2 = promisify5(execFile5);
+  execFileAsync3 = promisify6(execFile6);
   TASK_ROLES = ["investigation", "implementation", "review"];
   REX_SESSION_RE = /^session:[\w-]+$/;
   REX_WINDOW_RE = /^(?:window|win):[\w-]+$/;
@@ -11335,11 +12722,11 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main17
+  main: () => main18
 });
-import { existsSync as existsSync7, realpathSync as realpathSync3 } from "node:fs";
+import { existsSync as existsSync8, realpathSync as realpathSync4 } from "node:fs";
 import { homedir as homedir7, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename10, dirname as dirname11, join as join18, resolve as resolve13, sep } from "node:path";
+import { basename as basename11, dirname as dirname12, join as join19, resolve as resolve14, sep } from "node:path";
 function unwrapInner(seg) {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -11363,27 +12750,27 @@ function commands(line) {
   }
   return out;
 }
-function real3(path) {
+function real4(path) {
   let head = path;
   const tail = [];
-  while (!existsSync7(head) && dirname11(head) !== head) {
-    tail.unshift(head.slice(dirname11(head).length + 1));
-    head = dirname11(head);
+  while (!existsSync8(head) && dirname12(head) !== head) {
+    tail.unshift(head.slice(dirname12(head).length + 1));
+    head = dirname12(head);
   }
-  return join18(realpathSync3(head), ...tail);
+  return join19(realpathSync4(head), ...tail);
 }
 function writeRoots() {
   const home = homedir7();
   const roots = [
-    join18(home, ".local/state/copilot-coordinator"),
-    join18(home, ".local/state/copilot-factory"),
-    join18(process.env.COPILOT_HOME || join18(home, ".copilot"), "session-state"),
+    join19(home, ".local/state/copilot-coordinator"),
+    join19(home, ".local/state/copilot-factory"),
+    join19(process.env.COPILOT_HOME || join19(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
-  return roots.flatMap((r) => [resolve13(r), real3(resolve13(r))]);
+  return roots.flatMap((r) => [resolve14(r), real4(resolve14(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve13(process.env.TMPDIR || tmpdir2()) : resolve13(homedir7());
+  return name === "TMPDIR" ? resolve14(process.env.TMPDIR || tmpdir2()) : resolve14(homedir7());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
@@ -11404,7 +12791,7 @@ function denyEscape(raw, suggested) {
     reason: `${raw} leaves the working directory. Use the absolute path ${suggested} instead.`
   };
 }
-function escapeDecision(raw, cwd, curDir = resolve13(cwd)) {
+function escapeDecision(raw, cwd, curDir = resolve14(cwd)) {
   const parentMatch = raw.match(PARENT_SEG);
   if (!parentMatch || parentMatch.index === undefined)
     return null;
@@ -11413,14 +12800,14 @@ function escapeDecision(raw, cwd, curDir = resolve13(cwd)) {
     if (m.index !== undefined && m.index > parentMatch.index) {
       const base = varBase(m[1] || m[2]);
       const rest = raw.slice(m.index + m[0].length).replace(/^\/+/, "");
-      return denyEscape(raw, rest ? resolve13(base, rest) : base);
+      return denyEscape(raw, rest ? resolve14(base, rest) : base);
     }
   }
-  const root = resolve13(cwd);
-  const realRoot = real3(root);
+  const root = resolve14(cwd);
+  const realRoot = real4(root);
   const expanded = expandLeadingVar(raw);
-  const fromCwd = resolve13(root, expanded);
-  const fromCur = resolve13(curDir, expanded);
+  const fromCwd = resolve14(root, expanded);
+  const fromCur = resolve14(curDir, expanded);
   if (isInsideRoot(fromCwd, root, realRoot) && isInsideRoot(fromCur, root, realRoot))
     return null;
   return denyEscape(raw, fromCur);
@@ -11440,7 +12827,7 @@ function checkSegment(seg, cwd, state) {
   const cmdHit = escapeDecision(words[0], cwd, state.curDir);
   if (cmdHit)
     return cmdHit;
-  const cmd = basename10(words[0]);
+  const cmd = basename11(words[0]);
   if (NON_PATH_CMDS.has(cmd))
     return null;
   if (cmd === "cd") {
@@ -11458,7 +12845,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve13(homedir7());
+      state.curDir = resolve14(homedir7());
       return null;
     }
     if (target === "-")
@@ -11466,7 +12853,7 @@ function checkSegment(seg, cwd, state) {
     const hit = escapeDecision(target, cwd, state.curDir);
     if (hit)
       return hit;
-    state.curDir = resolve13(state.curDir, expandLeadingVar(target));
+    state.curDir = resolve14(state.curDir, expandLeadingVar(target));
     return null;
   }
   const isFactoryCli = (cmd === "node" || cmd === "bun") && words.find((w, idx) => idx > 0 && !w.startsWith("-"))?.endsWith("factory.mjs");
@@ -11528,7 +12915,7 @@ function checkSegment(seg, cwd, state) {
   }
   return null;
 }
-function bashEscape(script, cwd, startDir = resolve13(cwd)) {
+function bashEscape(script, cwd, startDir = resolve14(cwd)) {
   const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
@@ -11572,7 +12959,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve13(cwd, p.replace(/^~(?=$|\/)/, homedir7())));
+  return rawTargets(tool, args).map((p) => resolve14(cwd, p.replace(/^~(?=$|\/)/, homedir7())));
 }
 function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -11581,12 +12968,11 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   const args = typeof toolArgs === "string" ? JSON.parse(toolArgs) : toolArgs ?? {};
   if (toolName === "bash") {
     const script = String(args.command ?? "");
-    if (coordinator) {
-      for (const command of commands(script)) {
-        const rule = BASH_RULES.find((r) => r.deny(command));
-        if (rule)
-          return rule;
-      }
+    const rules = coordinator ? BASH_RULES : WORKER_BASH_RULES;
+    for (const command of commands(script)) {
+      const rule = rules.find((r) => r.deny(command));
+      if (rule)
+        return rule;
     }
     const hit = bashEscape(script, cwd);
     if (hit)
@@ -11602,7 +12988,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && WRITE_TOOLS.includes(toolName)) {
     const roots = writeRoots();
     for (const path of targets(toolName, args, cwd)) {
-      const target = real3(path);
+      const target = real4(path);
       if (!roots.some((r) => target === r || target.startsWith(r + sep))) {
         return {
           name: "write-boundary",
@@ -11613,7 +12999,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   }
   return null;
 }
-function main17(_argv) {
+function main18(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -11628,7 +13014,7 @@ function main17(_argv) {
     }
   } catch {}
 }
-var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, BASH_RULES;
+var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, WORKER_BASH_RULES, BASH_RULES;
 var init_guard = __esm(() => {
   init_gate();
   DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
@@ -11681,6 +13067,13 @@ var init_guard = __esm(() => {
   };
   PATTERN_CMDS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "jq"]);
   PATTERN_GIVEN_FLAGS = new Set(["-e", "--regexp", "--expression", "-f", "--file", "--from-file", "--files"]);
+  WORKER_BASH_RULES = [
+    {
+      name: "worker-no-release",
+      reason: "A worker never runs `factory.mjs release`. Only the coordinator releases panes and worktrees.",
+      deny: (c) => /^(?:\S*\/)?(?:node|bun)\s+\S*factory\.mjs\s+release\b/.test(c)
+    }
+  ];
   BASH_RULES = [
     {
       name: "gh-pr-merge",
@@ -11713,12 +13106,12 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main18
+  main: () => main19
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join19 } from "node:path";
+import { join as join20 } from "node:path";
 function hasTimestamp(value) {
   return typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.length > 0;
 }
@@ -11831,14 +13224,14 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main18(_argv) {
+async function main19(_argv) {
   try {
     await run4();
   } catch {}
 }
-var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join19(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
-  return join19(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
+  return join20(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
@@ -11848,13 +13241,13 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main19
+  main: () => main20
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
 import { readFileSync as readFileSync5, statSync as statSync3 } from "node:fs";
 import { rm as rm4 } from "node:fs/promises";
-import { basename as basename11, dirname as dirname12, extname as extname8, join as join20 } from "node:path";
+import { basename as basename12, dirname as dirname13, extname as extname8, join as join21 } from "node:path";
 import { fileURLToPath as fileURLToPath5 } from "node:url";
 function block(reason) {
   process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, maxReason) })}
@@ -11937,10 +13330,10 @@ async function run5() {
   if (await waiterPid(resolved) === null) {
     if (await recentWaiterExit(resolved))
       return;
-    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join20(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
+    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join21(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
     return;
   }
-  const sweep = spawnSync3(process.execPath, [join20(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
+  const sweep = spawnSync3(process.execPath, [join21(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0)
     return;
   const { findings } = JSON.parse(sweep.stdout);
@@ -11951,17 +13344,17 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main19(_argv) {
+async function main20(_argv) {
   try {
     await run5();
   } catch {}
 }
-var import_write_file_atomic8, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join20(dirname12(file), `${basename11(file, extname8(file))}-stop-hook.hash`);
+var import_write_file_atomic8, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
   import_write_file_atomic8 = __toESM(require_lib(), 1);
-  lifecycle = dirname12(fileURLToPath5(import.meta.url));
+  lifecycle = dirname13(fileURLToPath5(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);
   skippedStaleBlockedClasses = new Set(["user-decision", "approval", "outside-action", "external-wait"]);
@@ -11971,12 +13364,12 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main20,
+  main: () => main21,
   parseGhPrCommand: () => parseGhPrCommand
 });
-import { execFileSync as execFileSync8 } from "node:child_process";
+import { execFileSync as execFileSync9 } from "node:child_process";
 import { readFileSync as readFileSync6 } from "node:fs";
-import { basename as basename12 } from "node:path";
+import { basename as basename13 } from "node:path";
 function parseSegment(segment) {
   const tokens = tokenizeShell(segment).filter((tok) => !tok.redirect && !tok.skip);
   let i = 0;
@@ -11990,7 +13383,7 @@ function parseSegment(segment) {
   }
   if (i + 2 >= tokens.length)
     return null;
-  if (basename12(tokens[i].value) !== "gh")
+  if (basename13(tokens[i].value) !== "gh")
     return null;
   if (tokens[i + 1].value !== "pr")
     return null;
@@ -12109,7 +13502,7 @@ function viewPr(cwd, ref, repo) {
     args.push("--repo", repo);
   args.push("--json", "number,title,url");
   try {
-    const raw = execFileSync8("gh", args, {
+    const raw = execFileSync9("gh", args, {
       cwd,
       encoding: "utf8",
       timeout: 1e4,
@@ -12210,7 +13603,7 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main20(_argv) {
+async function main21(_argv) {
   try {
     await run6();
   } catch {}
@@ -12263,6 +13656,7 @@ var commands2 = {
   broker: () => Promise.resolve().then(() => (init_broker(), exports_broker)),
   result: () => Promise.resolve().then(() => (init_result(), exports_result)),
   reconcile: () => Promise.resolve().then(() => (init_reconcile(), exports_reconcile)),
+  release: () => Promise.resolve().then(() => (init_release(), exports_release)),
   serve: () => Promise.resolve().then(() => (init_serve(), exports_serve)),
   worktree: () => Promise.resolve().then(() => (init_worktree(), exports_worktree)),
   "worker-name": () => Promise.resolve().then(() => (init_worker_name(), exports_worker_name)),
@@ -12282,7 +13676,7 @@ var hooks = {
   stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
   "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
-var usage13 = `Run a factory command.
+var usage14 = `Run a factory command.
 
 Usage: node factory.mjs COMMAND [ARGS]
 
@@ -12295,6 +13689,8 @@ Commands:
                             Wait for events, emit them, read the cursor, check the waiter
   result publish|apply      Validate/publish a worker result or apply it to a task
   reconcile FILE            Sweep a factory file and print findings
+  release FILE (--task ID | --rule ID) [OPTIONS]
+                            Release eligible worker panes and worktrees
   serve                     Serve the dashboard
   worktree create|delete|path
                             Manage the worktree of a task
@@ -12322,10 +13718,10 @@ Commands:
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main21(argv) {
+async function main22(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
-    (name === undefined ? console.error : console.log)(usage13);
+    (name === undefined ? console.error : console.log)(usage14);
     process.exitCode = name === undefined ? 2 : 0;
     return;
   }
@@ -12362,10 +13758,10 @@ async function main21(argv) {
   if (!load) {
     console.error(`Unknown command "${name}".
 
-${usage13}`);
+${usage14}`);
     process.exitCode = 2;
     return;
   }
   await (await load()).main(rest);
 }
-await main21(process.argv.slice(2));
+await main22(process.argv.slice(2));

@@ -197,15 +197,154 @@ function create(ctx: Context, name: string, { pr, base }: { pr?: string; base: s
   return { path: real(path), branch: name, created_by_run: true, base };
 }
 
-function mergedPR(ctx: Context, path: string, tip: string, ref: string) {
+function mergedPRInfo(ctx: Context, path: string, tip: string, ref: string) {
   const slug = repoSlug(ctx.cwd);
   const match = /^(?:https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/)?(\d+)\/?$/.exec(ref);
   if (!match || (match[1] && match[1].toLowerCase() !== slug.toLowerCase())) {
     throw new Fail("usage", `--merged-pr needs a PR number or a URL in ${slug}.`);
   }
   const pr = JSON.parse(run("gh", ["api", `repos/${slug}/pulls/${match[2]}`], ctx.cwd));
-  const head = pr.head?.sha ?? "";
-  return pr.merged === true && head !== "" && (head === tip || gitOk(path, "merge-base", "--is-ancestor", head, tip));
+  const head: string = pr.head?.sha ?? "";
+  const merged = pr.merged === true;
+  const exact = merged && head !== "" && head === tip;
+  const ancestor = merged && head !== "" && (exact || gitOk(path, "merge-base", "--is-ancestor", head, tip));
+  return { merged, head, exact, ancestor };
+}
+
+function mergedPR(ctx: Context, path: string, tip: string, ref: string) {
+  return mergedPRInfo(ctx, path, tip, ref).ancestor;
+}
+
+export type WorktreePreflightOk = {
+  ok: true;
+  path: string;
+  branch: string | null;
+  tip: string;
+  merged: boolean;
+  prMerged: boolean;
+  repoPath: string;
+};
+
+export type WorktreePreflightFail = {
+  ok: false;
+  error: keyof typeof CODES;
+  reason: string;
+  message: string;
+  path: string;
+  branch: string | null;
+};
+
+export type WorktreePreflightResult = WorktreePreflightOk | WorktreePreflightFail;
+
+// Path-bound preflight for deleting a specific registered worktree. Never derives NAME
+// or trusts branch-first lookup, and never uses --force.
+export function preflightRemoveByPath(
+  projectCwd: string,
+  targetPath: string,
+  {
+    defaultBranch: override,
+    mergedPr,
+    exactMergedPrTip = false,
+    callerCwd = process.cwd(),
+  }: { defaultBranch?: string; mergedPr?: string; exactMergedPrTip?: boolean; callerCwd?: string } = {},
+): WorktreePreflightResult {
+  const canonicalTarget = real(targetPath);
+  let ctx: Context;
+  try {
+    const worktrees = listWorktrees(projectCwd);
+    const repoPath = worktrees[0].path;
+    ctx = { cwd: projectCwd, worktrees, repoPath, template: DEFAULT_TEMPLATE };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: "git-failed", reason: "git-failed", message: msg, path: targetPath, branch: null };
+  }
+
+  const wt = ctx.worktrees.find((w) => real(w.path) === canonicalTarget);
+  if (!wt) {
+    const exists = existsSync(targetPath);
+    return {
+      ok: false,
+      error: exists ? "refused" : "not-found",
+      reason: exists ? "not-registered-worktree" : "already-absent",
+      message: exists ? `${targetPath} is not a registered git worktree.` : `${targetPath} is already absent.`,
+      path: targetPath,
+      branch: null,
+    };
+  }
+
+  const { path, branch } = wt;
+  if (real(path) === real(ctx.repoPath)) {
+    return { ok: false, error: "refused", reason: "main-checkout", message: "Cannot remove the main checkout.", path, branch };
+  }
+  if (real(path) === real(callerCwd)) {
+    return { ok: false, error: "refused", reason: "current-worktree", message: "Cannot remove the current worktree.", path, branch };
+  }
+  try {
+    const callerTop = git(callerCwd, "rev-parse", "--show-toplevel");
+    if (real(path) === real(callerTop)) {
+      return { ok: false, error: "refused", reason: "current-worktree", message: "Cannot remove the current worktree.", path, branch };
+    }
+  } catch {
+    // Caller cwd may be outside any git repository.
+  }
+
+  try {
+    if (git(path, "status", "--porcelain") !== "") {
+      return { ok: false, error: "refused", reason: "dirty", message: `${path} has uncommitted changes.`, path, branch };
+    }
+    const tip = git(path, "rev-parse", "HEAD");
+    const target = defaultBranch(ctx.cwd, override);
+    const merged = (target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target)) ||
+      git(path, "branch", "-r", "--contains", tip) !== "";
+    let prMerged = false;
+    if (mergedPr !== undefined) {
+      const info = mergedPRInfo(ctx, path, tip, mergedPr);
+      if (!info.ancestor) {
+        return {
+          ok: false,
+          error: "refused",
+          reason: "pr-not-merged",
+          message: `PR ${mergedPr} is not merged, or its head is not in ${branch ?? tip}.`,
+          path,
+          branch,
+        };
+      }
+      if (exactMergedPrTip && !info.exact && !merged) {
+        return {
+          ok: false,
+          error: "refused",
+          reason: "commits-after-merged-pr",
+          message: `${branch ?? tip} has commits after merged PR ${mergedPr} head ${info.head} that are not reachable elsewhere.`,
+          path,
+          branch,
+        };
+      }
+      prMerged = true;
+    }
+    if (!merged && !prMerged) {
+      return {
+        ok: false,
+        error: "refused",
+        reason: "unmerged",
+        message: `${branch ?? tip} is not in ${target ?? "the default branch"} and not in a remote branch.`,
+        path,
+        branch,
+      };
+    }
+    return { ok: true, path, branch, tip, merged, prMerged, repoPath: ctx.repoPath };
+  } catch (error) {
+    if (error instanceof Fail) {
+      return { ok: false, error: error.error, reason: error.error, message: error.message, path, branch };
+    }
+    return { ok: false, error: "git-failed", reason: "git-failed", message: (error as Error).message, path, branch };
+  }
+}
+
+export function executeRemoveByPath(plan: WorktreePreflightOk) {
+  git(plan.repoPath, "worktree", "remove", plan.path);
+  const branchDeleted = (plan.merged || plan.prMerged) && plan.branch !== null &&
+    gitOk(plan.repoPath, "branch", plan.prMerged && !plan.merged ? "-D" : "-d", plan.branch);
+  return { path: plan.path, branch: plan.branch, removed: true as const, branch_deleted: branchDeleted };
 }
 
 function remove(

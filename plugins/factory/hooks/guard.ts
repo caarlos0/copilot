@@ -75,6 +75,14 @@ const PATTERN_CMDS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk"
 const PATTERN_GIVEN_FLAGS = new Set(["-e", "--regexp", "--expression", "-f", "--file", "--from-file", "--files"]);
 
 // Each rule tests one command (see `commands`), anchored at its start.
+const WORKER_BASH_RULES: Rule[] = [
+  {
+    name: "worker-no-release",
+    reason: "A worker never runs `factory.mjs release`. Only the coordinator releases panes and worktrees.",
+    deny: (c) => /^(?:\S*\/)?(?:node|bun)\s+\S*factory\.mjs\s+release\b/.test(c),
+  },
+];
+
 const BASH_RULES: Rule[] = [
   {
     name: "gh-pr-merge",
@@ -356,11 +364,10 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }: Payload, coord
   const args = typeof toolArgs === "string" ? JSON.parse(toolArgs) : (toolArgs ?? {});
   if (toolName === "bash") {
     const script = String(args.command ?? "");
-    if (coordinator) {
-      for (const command of commands(script)) {
-        const rule = BASH_RULES.find((r) => r.deny(command));
-        if (rule) return rule;
-      }
+    const rules = coordinator ? BASH_RULES : WORKER_BASH_RULES;
+    for (const command of commands(script)) {
+      const rule = rules.find((r) => r.deny(command));
+      if (rule) return rule;
     }
     const hit = bashEscape(script, cwd);
     if (hit) return hit;
