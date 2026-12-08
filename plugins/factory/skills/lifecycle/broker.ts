@@ -20,7 +20,7 @@ export type BrokerEvent = {
   source: string;
   data: EventData;
 };
-type NewEvent = { type: string; task?: string | null; source: string; data?: EventData };
+export type NewEvent = { type: string; task?: string | null; source: string; data?: EventData };
 type WaitOptions = { since?: number; timeout?: number; exclude?: string[]; due?: boolean; reconcile?: number };
 type ArmedOptions = Required<Omit<WaitOptions, "since" | "timeout">> & Pick<WaitOptions, "since" | "timeout">;
 type WaitResult = { events: BrokerEvent[]; cursor: string; timeout?: true };
@@ -95,10 +95,10 @@ export const waiterExitFile = (file: string) =>
 
 export const waiterExitGraceMs = 30_000;
 
-class UsageError extends Error {}
+export class UsageError extends Error {}
 
 // A refused worker event.
-class RefusedError extends Error {
+export class RefusedError extends Error {
   kind: "not-rebased" | "dirty-worktree" | "head-mismatch" | "bad-result";
   constructor(kind: RefusedError["kind"], message: string) {
     super(message);
@@ -287,16 +287,22 @@ const git = (cwd: string, ...args: string[]) =>
 
 // The result file sits in the state directory beside the factory file; a worker names it,
 // so it must match the event it announces.
-async function checkResult(factory: string, { type, task, data }: { type: string; task: string | null; data: EventData }) {
+async function checkResult(
+  factory: string,
+  { type, task, data }: { type: string; task: string | null; data: EventData },
+  prospective?: Record<string, unknown>,
+) {
   const name = data.result;
   if (typeof name !== "string" || name !== basename(name) || name.startsWith(".")) {
     throw new RefusedError("bad-result", `${type} data "result" must name a result file in the state directory.`);
   }
-  let saved;
-  try {
-    saved = JSON.parse(await readFile(join(dirname(factory), name), "utf8"));
-  } catch (error) {
-    throw new RefusedError("bad-result", `Result file ${name} is not readable JSON in the state directory: ${(error as Error).message}`);
+  let saved: any = prospective;
+  if (saved === undefined) {
+    try {
+      saved = JSON.parse(await readFile(join(dirname(factory), name), "utf8"));
+    } catch (error) {
+      throw new RefusedError("bad-result", `Result file ${name} is not readable JSON in the state directory: ${(error as Error).message}`);
+    }
   }
   if (!isObject(saved)) {
     throw new RefusedError("bad-result", `Result file ${name} must be a JSON object.`);
@@ -332,10 +338,14 @@ async function checkHead(factory: string, task: string | null, head: string) {
 }
 
 // Refuses an event the factory could not trust. Nothing is appended on failure.
-async function checkEvent(factory: string, event: { type: string; task: string | null; data: EventData }) {
+async function checkEvent(
+  factory: string,
+  event: { type: string; task: string | null; data: EventData },
+  prospective?: Record<string, unknown>,
+) {
   const { type, task, data } = event;
   if (type === "worker.result" || (type === "worker.blocked" && data.result !== undefined)) {
-    await checkResult(factory, event);
+    await checkResult(factory, event, prospective);
   }
   if (type === "worker.result" && data.role === "implementation" && data.outcome === "complete" && typeof data.head === "string") {
     await checkHead(factory, task, data.head);
@@ -347,7 +357,12 @@ async function checkEvent(factory: string, event: { type: string; task: string |
 
 // The log directory is resolved the way factory.mjs write resolves its file.
 export async function resolveFactory(file: string) {
-  return join(await realpath(dirname(resolve(file))), basename(file));
+  try {
+    return await realpath(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return join(await realpath(dirname(resolve(file))), basename(file));
+  }
 }
 
 async function size(file: string) {
@@ -359,13 +374,24 @@ async function size(file: string) {
   }
 }
 
-// One O_APPEND write per event keeps concurrent emitters from interleaving lines.
-export async function emit(factory: string, { type, task = null, source, data = {} }: NewEvent) {
+// Validates and serializes one event without appending it. Pass prospective `result` for preflight
+// or dry-run before the result file is replaced on disk.
+export async function prepareEvent(
+  factory: string,
+  { type, task = null, source, data = {} }: NewEvent,
+  options: { result?: Record<string, unknown> } = {},
+) {
   validateEvent({ type, task, source, data });
-  await checkEvent(factory, { type, task, data });
+  await checkEvent(factory, { type, task, data }, options.result);
   const event = { id: randomUUID(), at: new Date().toISOString(), type, task, source, data };
   const line = `${JSON.stringify(event)}\n`;
   if (Buffer.byteLength(line) > maxLine) throw new Error("Event is larger than 64 KiB. Keep long evidence in the result file.");
+  return { event, line };
+}
+
+// One O_APPEND write per event keeps concurrent emitters from interleaving lines.
+export async function emit(factory: string, newEvent: NewEvent) {
+  const { event, line } = await prepareEvent(factory, newEvent);
   const handle = await open(eventsFile(factory), "a", 0o600);
   try {
     await handle.write(line);
@@ -696,7 +722,7 @@ export async function main(argv: string[]) {
 }
 
 // The refusal is already reported, so a failure here must not change the exit code or the message.
-async function recordRefusal(factory: string, { task, data }: NewEvent, error: RefusedError) {
+export async function recordRefusal(factory: string, { task, data }: NewEvent, error: RefusedError) {
   try {
     const { clip, recordStop, stopId } = await import("./stops.ts");
     const role = typeof data?.role === "string" ? data.role : null;

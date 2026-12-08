@@ -59,7 +59,8 @@ result or event.
 `write_agent` tools for factory work. Every worker, including backlog,
 discovery, and improve workers, is a Copilot session in a Rex tab (or a vertical
 split pane in the task's tab for later workers of the same task) with a brief, a
-result file, and `factory.mjs broker emit`. When you review a PR authored by the
+result file, and `factory.mjs result publish` (legacy `factory.mjs broker emit`
+remains compatible). Apply task results with `factory.mjs result apply`. When you review a PR authored by the
 factory (a task with an existing implementation worker), open the review worker
 in the same tab as the implementation worker as a vertical split (`--split=right`),
 never in a separate tab. External PRs given for review (no implementation worker

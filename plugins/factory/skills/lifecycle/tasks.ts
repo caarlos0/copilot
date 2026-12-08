@@ -280,6 +280,89 @@ async function announce(file: string, source: string, events: WriteEvent[]) {
   }
 }
 
+function applyTaskValues(
+  before: Task,
+  values: Values,
+  at: string,
+  operator: boolean,
+  addingTask: boolean,
+  track: Track,
+) {
+  const revision = before.revision ?? 0;
+  if (values["expected-revision"] !== undefined) {
+    if (!/^\d+$/.test(values["expected-revision"]) ||
+        !Number.isSafeInteger(Number(values["expected-revision"]))) {
+      throw new Error("--expected-revision must be a non-negative safe integer.");
+    }
+    if (addingTask) throw new Error("--expected-revision applies only to existing tasks.");
+    if (Number(values["expected-revision"]) !== revision) {
+      throw new ConflictError("The task changed since it was read. Read it again and reconcile. Then save.");
+    }
+  } else if (operator || before.feedback) {
+    throw new ConflictError("This task needs --expected-revision from the latest read.");
+  }
+  if (operator) {
+    if (addingTask) throw new Error("Select an existing task.");
+    if (typeof values.note !== "string" || !values.note.trim()) {
+      throw new Error("A comment is required to move a task from the dashboard.");
+    }
+    checkTransition(before, values.state, true);
+  } else if (values["ack-feedback"] !== undefined) {
+    if (!before.feedback || values["ack-feedback"] !== before.feedback.id) {
+      throw new ConflictError("Dashboard feedback changed. Read it again before you acknowledge it.");
+    }
+    if (Object.keys(values).some((key) => !["task", "expected-revision", "ack-feedback"].includes(key))) {
+      throw new Error("Use --ack-feedback only with --task and --expected-revision.");
+    }
+  } else if (before.feedback) {
+    if (before.feedback.acknowledged_id !== before.feedback.id) {
+      throw new ConflictError("Dashboard feedback is pending. Reconcile the workers. Then use --ack-feedback ID.");
+    }
+    if (values["feedback-id"] !== before.feedback.id) {
+      throw new ConflictError("The worker feedback ID is stale or missing. Brief the worker again before you apply its result.");
+    }
+  } else if (values["feedback-id"] !== undefined) {
+    throw new ConflictError("This task has no dashboard feedback that matches --feedback-id.");
+  }
+  let task = structuredClone(before);
+  if (values.state !== undefined && values.state !== task.state) {
+    changeState(task, values, at, operator);
+  } else {
+    if (values.blocker !== undefined) {
+      if (task.state !== "blocked") throw new Error("--blocker needs --state blocked or a blocked task.");
+      task.blocker = { from: task.blocker!.from, ...parseBlocker(values.blocker), since: task.blocker!.since };
+    }
+    if (values.resolution !== undefined) {
+      throw new Error("Use --resolution only when you move a task to resolved.");
+    }
+  }
+  const patch = taskPatch(task, values);
+  checkInvestigation(patch, task.state);
+  dropRelaunched(task, patch, track);
+  task = merge(task, { ...patch, updated_at: at, revision: revision + 1 });
+  if (before.state !== "resolved" && task.state === "resolved") {
+    for (const [role, worker] of Object.entries(task.workers ?? {})) {
+      if (worker && !patch.workers?.[role]?.status) worker.status = "closed";
+    }
+  }
+  return { task, patch };
+}
+
+export function previewTaskUpdate(current: Factory, values: Values): Task {
+  const before = current.tasks.find((task) => task.id === values.task);
+  if (!before) throw new Error(`Unknown task: ${values.task}`);
+  const now = new Date().toISOString();
+  const at = values["task-updated-at"] ?? now;
+  const { task } = applyTaskValues(before, values, at, false, false, () => {});
+  const next: Factory = {
+    ...current,
+    updated_at: now,
+    tasks: current.tasks.map((item) => (item.id === task.id ? task : item)),
+  };
+  validate(next);
+  return task;
+}
+
 async function writeFactory(file: string, values: Values, operator: boolean, source: string, createOnly = false) {
   const original = await readOptional(file);
   const isNew = original === null;
@@ -435,63 +518,7 @@ async function writeFactory(file: string, values: Values, operator: boolean, sou
     const at = values["task-updated-at"] ?? now;
     const before = restoring ? archived!.task
       : addingTask ? newTask(values, at) : tasks.find((task) => task.id === values.task)!;
-    const revision = before.revision ?? 0;
-    if (values["expected-revision"] !== undefined) {
-      if (!/^\d+$/.test(values["expected-revision"]) ||
-          !Number.isSafeInteger(Number(values["expected-revision"]))) {
-        throw new Error("--expected-revision must be a non-negative safe integer.");
-      }
-      if (addingTask) throw new Error("--expected-revision applies only to existing tasks.");
-      if (Number(values["expected-revision"]) !== revision) {
-        throw new ConflictError("The task changed since it was read. Read it again and reconcile. Then save.");
-      }
-    } else if (operator || before.feedback) {
-      throw new ConflictError("This task needs --expected-revision from the latest read.");
-    }
-    if (operator) {
-      if (addingTask) throw new Error("Select an existing task.");
-      if (typeof values.note !== "string" || !values.note.trim()) {
-        throw new Error("A comment is required to move a task from the dashboard.");
-      }
-      checkTransition(before, values.state, true);
-    } else if (values["ack-feedback"] !== undefined) {
-      if (!before.feedback || values["ack-feedback"] !== before.feedback.id) {
-        throw new ConflictError("Dashboard feedback changed. Read it again before you acknowledge it.");
-      }
-      if (Object.keys(values).some((key) => !["task", "expected-revision", "ack-feedback"].includes(key))) {
-        throw new Error("Use --ack-feedback only with --task and --expected-revision.");
-      }
-    } else if (before.feedback) {
-      if (before.feedback.acknowledged_id !== before.feedback.id) {
-        throw new ConflictError("Dashboard feedback is pending. Reconcile the workers. Then use --ack-feedback ID.");
-      }
-      if (values["feedback-id"] !== before.feedback.id) {
-        throw new ConflictError("The worker feedback ID is stale or missing. Brief the worker again before you apply its result.");
-      }
-    } else if (values["feedback-id"] !== undefined) {
-      throw new ConflictError("This task has no dashboard feedback that matches --feedback-id.");
-    }
-    let task = structuredClone(before);
-    if (values.state !== undefined && values.state !== task.state) {
-      changeState(task, values, at, operator);
-    } else {
-      if (values.blocker !== undefined) {
-        if (task.state !== "blocked") throw new Error("--blocker needs --state blocked or a blocked task.");
-        task.blocker = { from: task.blocker!.from, ...parseBlocker(values.blocker), since: task.blocker!.since };
-      }
-      if (values.resolution !== undefined) {
-        throw new Error("Use --resolution only when you move a task to resolved.");
-      }
-    }
-    const patch = taskPatch(task, values);
-    checkInvestigation(patch, task.state);
-    dropRelaunched(task, patch, track);
-    task = merge(task, { ...patch, updated_at: at, revision: revision + 1 });
-    if (before.state !== "resolved" && task.state === "resolved") {
-      for (const [role, worker] of Object.entries(task.workers ?? {})) {
-        if (worker && !patch.workers?.[role]?.status) worker.status = "closed";
-      }
-    }
+    const { task, patch } = applyTaskValues(before, values, at, operator, addingTask, track);
     for (const [role, worker] of Object.entries<any>(patch.workers ?? {})) {
       track(worker?.session, role, { task: task.id });
       if (worker?.status === "running") launches.add(`${task.id}:${role}`);

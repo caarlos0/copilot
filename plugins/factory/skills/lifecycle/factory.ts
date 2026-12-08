@@ -8,6 +8,7 @@ const commands: Record<string, Command> = {
   write: () => import("./tasks.ts"),
   owner: () => import("./owner.ts"),
   broker: () => import("./broker.ts"),
+  result: () => import("./result.ts"),
   reconcile: () => import("./reconcile.ts"),
   serve: () => import("./serve.ts"),
   worktree: () => import("./worktree.ts"),
@@ -40,6 +41,7 @@ Commands:
                             Claim, release, or inspect the factory owner lock
   broker wait|emit|cursor|armed
                             Wait for events, emit them, read the cursor, check the waiter
+  result publish|apply      Validate/publish a worker result or apply it to a task
   reconcile FILE            Sweep a factory file and print findings
   serve                     Serve the dashboard
   worktree create|delete|path

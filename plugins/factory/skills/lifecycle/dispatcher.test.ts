@@ -19,6 +19,7 @@ const commands: [string[], number, RegExp][] = [
   [["write", "--help"], 0, /Create or update a factory\.json/],
   [["owner", "--help"], 0, /Manage the owner lock/],
   [["broker", "--help"], 0, /Factory event broker/],
+  [["result", "--help"], 0, /Validate, publish, or apply a worker result/],
   [["reconcile"], 1, /Usage: node factory\.mjs reconcile/],
   [["serve", "--help"], 0, /Serve the factory dashboard/],
   [["worktree", "--help"], 0, /Usage:/],

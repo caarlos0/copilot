@@ -1596,13 +1596,17 @@ var init_stops = __esm(() => {
 // plugins/factory/skills/lifecycle/broker.ts
 var exports_broker = {};
 __export(exports_broker, {
+  RefusedError: () => RefusedError,
+  UsageError: () => UsageError,
   coordinatorExcludeSources: () => coordinatorExcludeSources,
   emit: () => emit,
   eventsFile: () => eventsFile,
   main: () => main2,
+  prepareEvent: () => prepareEvent,
   readEventLog: () => readEventLog,
   readEvents: () => readEvents,
   recentWaiterExit: () => recentWaiterExit,
+  recordRefusal: () => recordRefusal,
   resolveFactory: () => resolveFactory,
   stopCauses: () => stopCauses,
   stopClasses: () => stopClasses,
@@ -1828,16 +1832,18 @@ function validateAttention(type, data) {
     throw new UsageError(`${type} data "options" must be an array of strings.`);
   }
 }
-async function checkResult(factory, { type, task, data }) {
+async function checkResult(factory, { type, task, data }, prospective) {
   const name = data.result;
   if (typeof name !== "string" || name !== basename2(name) || name.startsWith(".")) {
     throw new RefusedError("bad-result", `${type} data "result" must name a result file in the state directory.`);
   }
-  let saved;
-  try {
-    saved = JSON.parse(await readFile3(join3(dirname2(factory), name), "utf8"));
-  } catch (error) {
-    throw new RefusedError("bad-result", `Result file ${name} is not readable JSON in the state directory: ${error.message}`);
+  let saved = prospective;
+  if (saved === undefined) {
+    try {
+      saved = JSON.parse(await readFile3(join3(dirname2(factory), name), "utf8"));
+    } catch (error) {
+      throw new RefusedError("bad-result", `Result file ${name} is not readable JSON in the state directory: ${error.message}`);
+    }
   }
   if (!isObject(saved)) {
     throw new RefusedError("bad-result", `Result file ${name} must be a JSON object.`);
@@ -1873,10 +1879,10 @@ async function checkHead(factory, task, head) {
     throw new RefusedError("not-rebased", `Head ${head} does not descend from ${base}. Run git rebase ${base}. Then emit the event again.`);
   }
 }
-async function checkEvent(factory, event) {
+async function checkEvent(factory, event, prospective) {
   const { type, task, data } = event;
   if (type === "worker.result" || type === "worker.blocked" && data.result !== undefined) {
-    await checkResult(factory, event);
+    await checkResult(factory, event, prospective);
   }
   if (type === "worker.result" && data.role === "implementation" && data.outcome === "complete" && typeof data.head === "string") {
     await checkHead(factory, task, data.head);
@@ -1886,7 +1892,13 @@ async function checkEvent(factory, event) {
   }
 }
 async function resolveFactory(file) {
-  return join3(await realpath(dirname2(resolve2(file))), basename2(file));
+  try {
+    return await realpath(file);
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      throw error;
+    return join3(await realpath(dirname2(resolve2(file))), basename2(file));
+  }
 }
 async function size(file) {
   try {
@@ -1897,14 +1909,18 @@ async function size(file) {
     throw error;
   }
 }
-async function emit(factory, { type, task = null, source, data = {} }) {
+async function prepareEvent(factory, { type, task = null, source, data = {} }, options = {}) {
   validateEvent({ type, task, source, data });
-  await checkEvent(factory, { type, task, data });
+  await checkEvent(factory, { type, task, data }, options.result);
   const event = { id: randomUUID(), at: new Date().toISOString(), type, task, source, data };
   const line = `${JSON.stringify(event)}
 `;
   if (Buffer.byteLength(line) > maxLine)
     throw new Error("Event is larger than 64 KiB. Keep long evidence in the result file.");
+  return { event, line };
+}
+async function emit(factory, newEvent) {
+  const { event, line } = await prepareEvent(factory, newEvent);
   const handle = await open(eventsFile(factory), "a", 384);
   try {
     await handle.write(line);
@@ -2598,6 +2614,7 @@ var exports_tasks = {};
 __export(exports_tasks, {
   ConflictError: () => ConflictError,
   main: () => main3,
+  previewTaskUpdate: () => previewTaskUpdate,
   update: () => update
 });
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -2853,6 +2870,84 @@ async function announce(file, source, events) {
     }
   }
 }
+function applyTaskValues(before, values, at, operator, addingTask, track) {
+  const revision = before.revision ?? 0;
+  if (values["expected-revision"] !== undefined) {
+    if (!/^\d+$/.test(values["expected-revision"]) || !Number.isSafeInteger(Number(values["expected-revision"]))) {
+      throw new Error("--expected-revision must be a non-negative safe integer.");
+    }
+    if (addingTask)
+      throw new Error("--expected-revision applies only to existing tasks.");
+    if (Number(values["expected-revision"]) !== revision) {
+      throw new ConflictError("The task changed since it was read. Read it again and reconcile. Then save.");
+    }
+  } else if (operator || before.feedback) {
+    throw new ConflictError("This task needs --expected-revision from the latest read.");
+  }
+  if (operator) {
+    if (addingTask)
+      throw new Error("Select an existing task.");
+    if (typeof values.note !== "string" || !values.note.trim()) {
+      throw new Error("A comment is required to move a task from the dashboard.");
+    }
+    checkTransition(before, values.state, true);
+  } else if (values["ack-feedback"] !== undefined) {
+    if (!before.feedback || values["ack-feedback"] !== before.feedback.id) {
+      throw new ConflictError("Dashboard feedback changed. Read it again before you acknowledge it.");
+    }
+    if (Object.keys(values).some((key) => !["task", "expected-revision", "ack-feedback"].includes(key))) {
+      throw new Error("Use --ack-feedback only with --task and --expected-revision.");
+    }
+  } else if (before.feedback) {
+    if (before.feedback.acknowledged_id !== before.feedback.id) {
+      throw new ConflictError("Dashboard feedback is pending. Reconcile the workers. Then use --ack-feedback ID.");
+    }
+    if (values["feedback-id"] !== before.feedback.id) {
+      throw new ConflictError("The worker feedback ID is stale or missing. Brief the worker again before you apply its result.");
+    }
+  } else if (values["feedback-id"] !== undefined) {
+    throw new ConflictError("This task has no dashboard feedback that matches --feedback-id.");
+  }
+  let task = structuredClone(before);
+  if (values.state !== undefined && values.state !== task.state) {
+    changeState(task, values, at, operator);
+  } else {
+    if (values.blocker !== undefined) {
+      if (task.state !== "blocked")
+        throw new Error("--blocker needs --state blocked or a blocked task.");
+      task.blocker = { from: task.blocker.from, ...parseBlocker(values.blocker), since: task.blocker.since };
+    }
+    if (values.resolution !== undefined) {
+      throw new Error("Use --resolution only when you move a task to resolved.");
+    }
+  }
+  const patch = taskPatch(task, values);
+  checkInvestigation(patch, task.state);
+  dropRelaunched(task, patch, track);
+  task = merge(task, { ...patch, updated_at: at, revision: revision + 1 });
+  if (before.state !== "resolved" && task.state === "resolved") {
+    for (const [role, worker] of Object.entries(task.workers ?? {})) {
+      if (worker && !patch.workers?.[role]?.status)
+        worker.status = "closed";
+    }
+  }
+  return { task, patch };
+}
+function previewTaskUpdate(current, values) {
+  const before = current.tasks.find((task) => task.id === values.task);
+  if (!before)
+    throw new Error(`Unknown task: ${values.task}`);
+  const now = new Date().toISOString();
+  const at = values["task-updated-at"] ?? now;
+  const { task } = applyTaskValues(before, values, at, false, false, () => {});
+  const next = {
+    ...current,
+    updated_at: now,
+    tasks: current.tasks.map((item) => item.id === task.id ? task : item)
+  };
+  validate(next);
+  return task;
+}
 async function writeFactory(file, values, operator, source, createOnly = false) {
   const original = await readOptional(file);
   const isNew = original === null;
@@ -3017,66 +3112,7 @@ async function writeFactory(file, values, operator, source, createOnly = false) 
     }
     const at = values["task-updated-at"] ?? now;
     const before = restoring ? archived.task : addingTask ? newTask(values, at) : tasks.find((task) => task.id === values.task);
-    const revision = before.revision ?? 0;
-    if (values["expected-revision"] !== undefined) {
-      if (!/^\d+$/.test(values["expected-revision"]) || !Number.isSafeInteger(Number(values["expected-revision"]))) {
-        throw new Error("--expected-revision must be a non-negative safe integer.");
-      }
-      if (addingTask)
-        throw new Error("--expected-revision applies only to existing tasks.");
-      if (Number(values["expected-revision"]) !== revision) {
-        throw new ConflictError("The task changed since it was read. Read it again and reconcile. Then save.");
-      }
-    } else if (operator || before.feedback) {
-      throw new ConflictError("This task needs --expected-revision from the latest read.");
-    }
-    if (operator) {
-      if (addingTask)
-        throw new Error("Select an existing task.");
-      if (typeof values.note !== "string" || !values.note.trim()) {
-        throw new Error("A comment is required to move a task from the dashboard.");
-      }
-      checkTransition(before, values.state, true);
-    } else if (values["ack-feedback"] !== undefined) {
-      if (!before.feedback || values["ack-feedback"] !== before.feedback.id) {
-        throw new ConflictError("Dashboard feedback changed. Read it again before you acknowledge it.");
-      }
-      if (Object.keys(values).some((key) => !["task", "expected-revision", "ack-feedback"].includes(key))) {
-        throw new Error("Use --ack-feedback only with --task and --expected-revision.");
-      }
-    } else if (before.feedback) {
-      if (before.feedback.acknowledged_id !== before.feedback.id) {
-        throw new ConflictError("Dashboard feedback is pending. Reconcile the workers. Then use --ack-feedback ID.");
-      }
-      if (values["feedback-id"] !== before.feedback.id) {
-        throw new ConflictError("The worker feedback ID is stale or missing. Brief the worker again before you apply its result.");
-      }
-    } else if (values["feedback-id"] !== undefined) {
-      throw new ConflictError("This task has no dashboard feedback that matches --feedback-id.");
-    }
-    let task = structuredClone(before);
-    if (values.state !== undefined && values.state !== task.state) {
-      changeState(task, values, at, operator);
-    } else {
-      if (values.blocker !== undefined) {
-        if (task.state !== "blocked")
-          throw new Error("--blocker needs --state blocked or a blocked task.");
-        task.blocker = { from: task.blocker.from, ...parseBlocker(values.blocker), since: task.blocker.since };
-      }
-      if (values.resolution !== undefined) {
-        throw new Error("Use --resolution only when you move a task to resolved.");
-      }
-    }
-    const patch = taskPatch(task, values);
-    checkInvestigation(patch, task.state);
-    dropRelaunched(task, patch, track);
-    task = merge(task, { ...patch, updated_at: at, revision: revision + 1 });
-    if (before.state !== "resolved" && task.state === "resolved") {
-      for (const [role, worker] of Object.entries(task.workers ?? {})) {
-        if (worker && !patch.workers?.[role]?.status)
-          worker.status = "closed";
-      }
-    }
+    const { task, patch } = applyTaskValues(before, values, at, operator, addingTask, track);
     for (const [role, worker] of Object.entries(patch.workers ?? {})) {
       track(worker?.session, role, { task: task.id });
       if (worker?.status === "running")
@@ -4094,10 +4130,1170 @@ var init_owner = __esm(() => {
   };
 });
 
+// plugins/factory/skills/lifecycle/result.ts
+var exports_result = {};
+__export(exports_result, {
+  main: () => main5
+});
+import { execFileSync as execFileSync3 } from "node:child_process";
+import { lstat as lstat2, readFile as readFile7 } from "node:fs/promises";
+import { basename as basename6, dirname as dirname5, extname as extname5, isAbsolute, join as join7, resolve as resolve6 } from "node:path";
+import { parseArgs as parseArgs5 } from "node:util";
+function isFullSHA(value) {
+  return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+}
+function ruleRole(rule) {
+  return rule.kind === "improve" ? "improve" : "backlog";
+}
+function blockerReason(blocker) {
+  if (typeof blocker === "string")
+    return blocker;
+  if (isObject(blocker) && typeof blocker.reason === "string") {
+    return blocker.reason;
+  }
+  return "Worker blocked";
+}
+async function loadCanonicalFactory(file) {
+  const abs = resolve6(file);
+  let info;
+  try {
+    info = await lstat2(abs);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      throw new ResultError(1, "factory-not-found", `Factory file does not exist: ${file}`);
+    }
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new ResultError(1, "ambiguous-factory", `Factory file must be a regular file, not a symlink or directory: ${file}`);
+  }
+  const canonical = await resolveFactory(abs);
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile7(canonical, "utf8"));
+  } catch (error) {
+    throw new ResultError(2, "invalid-factory", `Factory file is not valid JSON: ${error.message}`);
+  }
+  try {
+    validate(parsed);
+  } catch (error) {
+    throw new ResultError(2, "invalid-factory", `Factory file failed validation: ${error.message}`);
+  }
+  return { path: canonical, factory: parsed };
+}
+function reservedArtifactNames(canonicalFactory) {
+  const base = basename6(canonicalFactory);
+  const stem = basename6(canonicalFactory, extname5(canonicalFactory));
+  return new Set([
+    base,
+    basename6(eventsFile(canonicalFactory)),
+    `${stem}-waiter.pid`,
+    `${stem}-waiter-exit.json`,
+    `${stem}-sessions.jsonl`,
+    `${base}.write.lock`
+  ]);
+}
+function checkResultDestination(canonicalFactory, factory, resultName, ownerKey) {
+  try {
+    artifactName(resultName, "worker.result");
+  } catch (error) {
+    throw new ResultError(1, "invalid-result-path", error.message);
+  }
+  if (reservedArtifactNames(canonicalFactory).has(resultName)) {
+    throw new ResultError(1, "result-collision", `Result filename ${resultName} collides with a factory artifact.`);
+  }
+  for (const task of factory.tasks) {
+    for (const [role, worker] of Object.entries(task.workers ?? {})) {
+      if (!worker?.result)
+        continue;
+      if (`task:${task.id}:${role}` !== ownerKey && worker.result === resultName) {
+        throw new ResultError(1, "result-collision", `Result filename ${resultName} is also recorded on task ${task.id} (${role}).`);
+      }
+    }
+  }
+  for (const rule of factory.rules) {
+    if (!rule.worker?.result)
+      continue;
+    if (`rule:${rule.id}` !== ownerKey && rule.worker.result === resultName) {
+      throw new ResultError(1, "result-collision", `Result filename ${resultName} is also recorded on rule ${rule.id}.`);
+    }
+  }
+}
+async function assertSafeRegularPath(filePath, { mustExist }) {
+  try {
+    const info = await lstat2(filePath);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new ResultError(1, "unsafe-path", `Path must be a regular file, not a symlink or directory: ${filePath}`);
+    }
+  } catch (error) {
+    if (error instanceof ResultError)
+      throw error;
+    if (error.code === "ENOENT") {
+      if (mustExist)
+        throw new ResultError(1, "missing-file", `File does not exist: ${filePath}`);
+      return;
+    }
+    throw error;
+  }
+}
+async function readJsonObject(filePath, missingReason) {
+  await assertSafeRegularPath(filePath, { mustExist: true }).catch((error) => {
+    if (error instanceof ResultError && error.reason === "missing-file") {
+      throw new ResultError(1, missingReason, error.message);
+    }
+    throw error;
+  });
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile7(filePath, "utf8"));
+  } catch (error) {
+    throw new ResultError(2, "invalid-json", `File ${filePath} is not valid JSON: ${error.message}`);
+  }
+  if (!isObject(parsed)) {
+    throw new ResultError(2, "invalid-result", `Result in ${filePath} must be a JSON object.`);
+  }
+  return parsed;
+}
+function validateBlockerValue(value, field) {
+  if (typeof value === "string") {
+    if (!value.trim())
+      throw new ResultError(2, "invalid-result", `${field} must be a non-empty string or blocker object.`);
+    try {
+      return parseBlocker(value);
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  if (isObject(value)) {
+    try {
+      return parseBlocker(JSON.stringify(value));
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  throw new ResultError(2, "invalid-result", `${field} must be a non-empty string, blocker object, or null.`);
+}
+function validateEvidence(value) {
+  if (!isObject(value))
+    throw new ResultError(2, "invalid-result", "evidence must be a JSON object.");
+  const ev = value;
+  for (const key of ["reproduction", "checks", "gaps"]) {
+    if (ev[key] !== undefined && typeof ev[key] !== "string") {
+      throw new ResultError(2, "invalid-result", `evidence.${key} must be a string.`);
+    }
+  }
+  if (ev.pushed !== undefined && typeof ev.pushed !== "boolean") {
+    throw new ResultError(2, "invalid-result", "evidence.pushed must be a boolean.");
+  }
+}
+function validateReviewObject(value) {
+  if (value === null)
+    return;
+  if (!isObject(value))
+    throw new ResultError(2, "invalid-result", "review must be an object or null.");
+  const review = value;
+  if (review.id !== undefined && review.id !== null && typeof review.id !== "string" && typeof review.id !== "number") {
+    throw new ResultError(2, "invalid-result", "review.id must be a string, number, or null.");
+  }
+  if (review.url !== undefined && review.url !== null && (typeof review.url !== "string" || !review.url.trim())) {
+    throw new ResultError(2, "invalid-result", "review.url must be a non-empty string or null.");
+  }
+  if (review.event !== undefined && review.event !== null && (typeof review.event !== "string" || !review.event.trim())) {
+    throw new ResultError(2, "invalid-result", "review.event must be a non-empty string or null.");
+  }
+  if (review.commit !== undefined && review.commit !== null) {
+    try {
+      fullSHA(review.commit, "review.commit");
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+}
+function validateTaskResult(input, task, role, { forPublish }) {
+  const out = structuredClone(input);
+  if (out.task === undefined) {
+    if (!forPublish)
+      throw new ResultError(2, "invalid-result", 'Result is missing "task".');
+    out.task = task.id;
+  } else if (out.task !== task.id) {
+    throw new ResultError(forPublish ? 2 : 1, "result-mismatch", `Result task ${JSON.stringify(out.task)} does not match ${JSON.stringify(task.id)}.`);
+  }
+  if (out.role === undefined) {
+    if (!forPublish)
+      throw new ResultError(2, "invalid-result", 'Result is missing "role".');
+    out.role = role;
+  } else if (out.role !== role) {
+    throw new ResultError(forPublish ? 2 : 1, "result-mismatch", `Result role ${JSON.stringify(out.role)} does not match ${JSON.stringify(role)}.`);
+  }
+  if (out.updated_at === undefined) {
+    if (!forPublish)
+      throw new ResultError(2, "invalid-result", 'Result is missing "updated_at".');
+    out.updated_at = new Date().toISOString();
+  } else {
+    try {
+      timestamp(out.updated_at, "updated_at");
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  if (!workerOutcomes2.includes(out.outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes2.join(", ")}.`);
+  }
+  if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
+    throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
+  }
+  if (task.feedback != null) {
+    if (task.feedback.acknowledged_id !== task.feedback.id) {
+      throw new ResultError(1, "feedback-pending", `Task ${task.id} has pending dashboard feedback ${task.feedback.id}. Acknowledge it before publishing or applying results.`);
+    }
+    if (!Object.hasOwn(input, "feedback_id") || out.feedback_id !== task.feedback.id) {
+      throw new ResultError(1, forPublish ? "feedback-mismatch" : "stale-feedback", `Result feedback_id must explicitly match ${task.feedback.id}.`);
+    }
+  } else if (out.feedback_id === undefined) {
+    out.feedback_id = null;
+  } else if (out.feedback_id !== null) {
+    throw new ResultError(1, forPublish ? "feedback-mismatch" : "stale-feedback", `Task ${task.id} has no feedback, so feedback_id must be null.`);
+  }
+  for (const key of ["verdict", "pr", "head", "review", "merge_authorization", "merged", "blocker", "evidence"]) {
+    if (!Object.hasOwn(out, key)) {
+      throw new ResultError(2, "invalid-result", `Task result is missing required field "${key}".`);
+    }
+  }
+  if (out.verdict !== null && !investigationVerdicts.includes(out.verdict)) {
+    throw new ResultError(2, "invalid-result", `verdict must be null or one of: ${investigationVerdicts.join(", ")}.`);
+  }
+  if (out.pr !== null) {
+    try {
+      out.pr = prURL(out.pr, "pr");
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  try {
+    fullSHA(out.head, "head");
+  } catch (error) {
+    throw new ResultError(2, "invalid-result", error.message);
+  }
+  validateReviewObject(out.review);
+  if (out.merge_authorization !== null && !(typeof out.merge_authorization === "string" && out.merge_authorization.trim()) && !isObject(out.merge_authorization)) {
+    throw new ResultError(2, "invalid-result", "merge_authorization must be a non-empty string, object, or null.");
+  }
+  if (typeof out.merged !== "boolean") {
+    throw new ResultError(2, "invalid-result", "merged must be a boolean.");
+  }
+  if (out.merge_commit !== undefined && out.merge_commit !== null) {
+    try {
+      fullSHA(out.merge_commit, "merge_commit");
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  if (out.outcome === "blocked") {
+    if (out.blocker === null)
+      throw new ResultError(2, "invalid-result", 'blocker is required when outcome is "blocked".');
+    validateBlockerValue(out.blocker, "blocker");
+  } else if (out.blocker !== null) {
+    throw new ResultError(2, "invalid-result", 'blocker must be null unless outcome is "blocked".');
+  }
+  validateEvidence(out.evidence);
+  if (out.review_disposition !== undefined && out.review_disposition !== null && !reviewDispositions.includes(out.review_disposition)) {
+    throw new ResultError(2, "invalid-result", `review_disposition must be one of: ${reviewDispositions.join(", ")}.`);
+  }
+  if (out.resolution_hint !== undefined && out.resolution_hint !== null && !resolutionHints.includes(out.resolution_hint)) {
+    throw new ResultError(2, "invalid-result", `resolution_hint must be one of: ${resolutionHints.join(", ")}.`);
+  }
+  if (out.worker_fixable !== undefined && out.worker_fixable !== null && typeof out.worker_fixable !== "boolean") {
+    throw new ResultError(2, "invalid-result", "worker_fixable must be a boolean or null.");
+  }
+  if (role === "investigation" && out.outcome === "complete" && out.verdict === null) {
+    throw new ResultError(2, "invalid-result", `Complete investigation result requires verdict (${investigationVerdicts.join(", ")}).`);
+  }
+  if (role === "implementation" && out.outcome === "complete") {
+    if (out.merged) {
+      if (!isFullSHA(out.head)) {
+        throw new ResultError(2, "invalid-result", "Complete merged implementation result requires a full 40-character head SHA.");
+      }
+      if ((out.pr ?? task.pr) != null && !isFullSHA(out.merge_commit)) {
+        throw new ResultError(2, "invalid-result", "Complete merged PR implementation result requires a full 40-character merge_commit SHA.");
+      }
+    } else if (out.resolution_hint == null && !isFullSHA(out.head)) {
+      throw new ResultError(2, "invalid-result", "Complete implementation result requires a full 40-character head SHA or resolution_hint.");
+    }
+  }
+  return out;
+}
+function validateRuleResult(input, rule, role) {
+  const out = structuredClone(input);
+  if (out.task === undefined)
+    out.task = rule.id;
+  else if (out.task !== rule.id) {
+    throw new ResultError(2, "result-mismatch", `Rule result task ${JSON.stringify(out.task)} does not match rule ${JSON.stringify(rule.id)}.`);
+  }
+  if (out.role === undefined)
+    out.role = role;
+  else if (out.role !== role) {
+    throw new ResultError(2, "result-mismatch", `Rule result role ${JSON.stringify(out.role)} does not match ${JSON.stringify(role)}.`);
+  }
+  if (out.updated_at === undefined)
+    out.updated_at = new Date().toISOString();
+  else {
+    try {
+      timestamp(out.updated_at, "updated_at");
+    } catch (error) {
+      throw new ResultError(2, "invalid-result", error.message);
+    }
+  }
+  if (out.feedback_id === undefined)
+    out.feedback_id = null;
+  else if (out.feedback_id !== null) {
+    throw new ResultError(2, "invalid-result", "Rule result feedback_id must be null.");
+  }
+  if (!workerOutcomes2.includes(out.outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes2.join(", ")}.`);
+  }
+  if (out.summary !== undefined && out.summary !== null) {
+    if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
+      throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
+    }
+  }
+  if (out.outcome === "blocked") {
+    if (out.blocker == null)
+      throw new ResultError(2, "invalid-result", 'blocker is required when outcome is "blocked".');
+    validateBlockerValue(out.blocker, "blocker");
+  }
+  if (rule.kind === "improve" && out.format !== undefined && out.format !== "factory-improve/v1") {
+    throw new ResultError(2, "invalid-result", 'Improve rule result format must be "factory-improve/v1".');
+  }
+  return out;
+}
+function checkPrMatchesProject(prUrl, project) {
+  const url = new URL(prURL(prUrl, "pr"));
+  const [, owner, repo] = url.pathname.split("/");
+  if (`${owner}/${repo}`.toLowerCase() !== project.toLowerCase()) {
+    throw new ResultError(1, "pr-project-mismatch", `Pull request ${prUrl} does not belong to project ${project}.`);
+  }
+}
+function viewPR(prUrl) {
+  let stdout;
+  try {
+    stdout = execFileSync3("gh", ["pr", "view", prUrl, "--json", "headRefOid,state,mergeCommit"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+  } catch (error) {
+    const stderr = error.stderr?.trim();
+    throw new ResultError(1, "gh-unavailable", `Unable to verify PR ${prUrl} via gh: ${stderr || error.message}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (error) {
+    throw new ResultError(1, "gh-unavailable", `gh pr view returned invalid JSON for ${prUrl}: ${error.message}`);
+  }
+  if (!isObject(parsed) || typeof parsed.state !== "string") {
+    throw new ResultError(1, "gh-unavailable", `gh pr view returned an unexpected payload for ${prUrl}.`);
+  }
+  return {
+    headRefOid: typeof parsed.headRefOid === "string" ? parsed.headRefOid : null,
+    state: parsed.state,
+    mergeCommit: isObject(parsed.mergeCommit) ? parsed.mergeCommit : null
+  };
+}
+function runGit(cwd, ...args) {
+  try {
+    return execFileSync3("git", ["-C", cwd, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trim();
+  } catch (error) {
+    const stderr = error.stderr?.trim();
+    throw new ResultError(1, "git-unavailable", `git ${args.join(" ")} failed in ${cwd}: ${stderr || error.message}`);
+  }
+}
+function isAncestor(cwd, ancestor, descendant) {
+  try {
+    execFileSync3("git", ["-C", cwd, "merge-base", "--is-ancestor", ancestor, descendant], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    return true;
+  } catch (error) {
+    if (error.status === 1)
+      return false;
+    const stderr = error.stderr?.trim();
+    throw new ResultError(1, "git-unavailable", `git merge-base failed in ${cwd}: ${stderr || error.message}`);
+  }
+}
+function closedPrBlocker(prUrl) {
+  return JSON.stringify({
+    reason: `Pull request ${prUrl} was closed without merge. Decide whether to reopen or replace it, or cancel the task.`,
+    class: "user-decision",
+    owner: "operator",
+    options: [
+      { label: "Reopen or replace the pull request and continue implementation", state: "implementation", recommended: true },
+      { label: "Cancel the task" }
+    ]
+  });
+}
+function requireStructuredBlocker(blocker) {
+  const parsed = validateBlockerValue(blocker, "blocker");
+  if (!parsed.class || !parsed.owner) {
+    throw new ResultError(1, "incomplete-blocker", "External blocker requires both class and owner.");
+  }
+  if (parsed.class === "user-decision") {
+    const options = parsed.options ?? [];
+    if (!options.length || !options.some((opt) => opt.recommended === true)) {
+      throw new ResultError(1, "incomplete-blocker", "user-decision blocker requires options with one recommended choice.");
+    }
+  }
+  return JSON.stringify(parsed);
+}
+async function runPublish(args) {
+  const baseOut = (overrides) => ({
+    status: "error",
+    reason: null,
+    result: null,
+    outcome: null,
+    head: null,
+    feedback_id: null,
+    event_id: null,
+    ...overrides
+  });
+  if (!isAbsolute(args.input)) {
+    return {
+      exitCode: 2,
+      output: baseOut({ reason: "usage" }),
+      errorMessage: "--input must be an absolute path."
+    };
+  }
+  let canonicalFactory = "";
+  let resultName = null;
+  let normalized = null;
+  let targetId = "";
+  let planned = [];
+  try {
+    const loaded = await loadCanonicalFactory(args.file);
+    canonicalFactory = loaded.path;
+    const { factory } = loaded;
+    const rawInput = await readJsonObject(args.input, "missing-input");
+    if (args.taskId !== undefined) {
+      if (!workerRoles.includes(args.role)) {
+        throw new ResultError(2, "usage", `Task role must be one of: ${workerRoles.join(", ")}.`);
+      }
+      const role = args.role;
+      const task = factory.tasks.find((item) => item.id === args.taskId);
+      if (!task)
+        throw new ResultError(1, "task-not-found", `Unknown task: ${args.taskId}`);
+      const worker = task.workers?.[role];
+      if (!worker)
+        throw new ResultError(1, "worker-not-found", `Task ${task.id} has no recorded ${role} worker.`);
+      if (!worker.result)
+        throw new ResultError(1, "missing-result-path", `Task ${task.id} (${role}) has no recorded result filename.`);
+      resultName = worker.result;
+      targetId = task.id;
+      checkResultDestination(canonicalFactory, factory, resultName, `task:${task.id}:${role}`);
+      normalized = validateTaskResult(rawInput, task, role, { forPublish: true });
+      planned.push({
+        type: "worker.result",
+        task: task.id,
+        source: "worker",
+        data: {
+          role,
+          outcome: normalized.outcome,
+          head: normalized.head ?? null,
+          result: resultName,
+          feedback_id: normalized.feedback_id ?? null,
+          summary: normalized.summary
+        }
+      });
+      if (normalized.outcome === "blocked") {
+        planned.push({
+          type: "worker.blocked",
+          task: task.id,
+          source: "worker",
+          data: {
+            role,
+            reason: blockerReason(normalized.blocker),
+            result: resultName
+          }
+        });
+      }
+      const effectivePr = normalized.pr ?? task.pr ?? null;
+      if (role === "implementation" && normalized.outcome === "complete" && normalized.merged === true && effectivePr != null) {
+        planned.push({
+          type: "pr.merged",
+          task: task.id,
+          source: "worker",
+          data: {
+            role,
+            pr: effectivePr,
+            head: normalized.head,
+            merge_commit: normalized.merge_commit
+          }
+        });
+      }
+    } else {
+      const rule = factory.rules.find((item) => item.id === args.ruleId);
+      if (!rule)
+        throw new ResultError(1, "rule-not-found", `Unknown rule: ${args.ruleId}`);
+      const expectedRole = ruleRole(rule);
+      if (args.role !== expectedRole) {
+        throw new ResultError(2, "usage", `Rule ${rule.id} uses role "${expectedRole}", not "${args.role}".`);
+      }
+      const worker = rule.worker;
+      if (!worker)
+        throw new ResultError(1, "worker-not-found", `Rule ${rule.id} has no recorded worker.`);
+      if (!worker.result)
+        throw new ResultError(1, "missing-result-path", `Rule ${rule.id} has no recorded result filename.`);
+      resultName = worker.result;
+      targetId = rule.id;
+      checkResultDestination(canonicalFactory, factory, resultName, `rule:${rule.id}`);
+      normalized = validateRuleResult(rawInput, rule, expectedRole);
+      const summary = typeof normalized.summary === "string" ? normalized.summary : typeof normalized.change?.summary === "string" ? normalized.change.summary : null;
+      planned.push({
+        type: "worker.result",
+        task: rule.id,
+        source: "worker",
+        data: {
+          role: expectedRole,
+          outcome: normalized.outcome,
+          head: null,
+          result: resultName,
+          feedback_id: null,
+          ...summary !== null && { summary }
+        }
+      });
+      if (normalized.outcome === "blocked") {
+        planned.push({
+          type: "worker.blocked",
+          task: rule.id,
+          source: "worker",
+          data: {
+            role: expectedRole,
+            reason: blockerReason(normalized.blocker),
+            result: resultName
+          }
+        });
+      }
+    }
+    const destPath = join7(dirname5(canonicalFactory), resultName);
+    await assertSafeRegularPath(destPath, { mustExist: false });
+    for (const event of planned) {
+      try {
+        await prepareEvent(canonicalFactory, event, { result: normalized });
+      } catch (error) {
+        if (!args.dryRun && error instanceof RefusedError) {
+          await recordRefusal(canonicalFactory, event, error);
+        }
+        if (error instanceof UsageError) {
+          throw new ResultError(2, "invalid-event", error.message);
+        }
+        if (error instanceof RefusedError) {
+          throw new ResultError(1, error.kind, error.message);
+        }
+        throw new ResultError(1, "preflight-failed", error.message);
+      }
+    }
+    const common = {
+      result: resultName,
+      outcome: normalized.outcome,
+      head: normalized.head ?? null,
+      feedback_id: normalized.feedback_id ?? null
+    };
+    if (args.dryRun) {
+      return {
+        exitCode: 0,
+        output: baseOut({ status: "dry-run", reason: null, ...common, event_id: null })
+      };
+    }
+    await import_write_file_atomic5.default(destPath, `${JSON.stringify(normalized, null, 2)}
+`, { mode: 384 });
+    let primaryEventId = null;
+    for (let i = 0;i < planned.length; i += 1) {
+      try {
+        const emitted = await emit(canonicalFactory, planned[i]);
+        if (i === 0)
+          primaryEventId = emitted.id;
+      } catch (error) {
+        if (error instanceof RefusedError) {
+          await recordRefusal(canonicalFactory, planned[i], error);
+        }
+        return {
+          exitCode: 1,
+          output: baseOut({
+            status: "partial",
+            reason: "partial-emit",
+            ...common,
+            event_id: primaryEventId
+          }),
+          errorMessage: `Result ${resultName} was saved for ${targetId}, but emitting ${planned[i].type} failed: ${error.message}`
+        };
+      }
+    }
+    return {
+      exitCode: 0,
+      output: baseOut({ status: "published", reason: null, ...common, event_id: primaryEventId })
+    };
+  } catch (error) {
+    if (error instanceof ResultError) {
+      return {
+        exitCode: error.exitCode,
+        output: baseOut({
+          reason: error.reason,
+          result: resultName,
+          outcome: normalized?.outcome ?? null,
+          head: normalized?.head ?? null,
+          feedback_id: normalized?.feedback_id ?? null
+        }),
+        errorMessage: error.message
+      };
+    }
+    return {
+      exitCode: 1,
+      output: baseOut({
+        reason: "operational-error",
+        result: resultName,
+        outcome: normalized?.outcome ?? null,
+        head: normalized?.head ?? null,
+        feedback_id: normalized?.feedback_id ?? null
+      }),
+      errorMessage: error.message
+    };
+  }
+}
+function planTaskApply(factory, task, role, worker, result) {
+  const resultMs = Date.parse(result.updated_at);
+  if (worker.launched_at) {
+    const launchedMs = Date.parse(worker.launched_at);
+    if (Number.isFinite(launchedMs) && resultMs < launchedMs) {
+      throw new ResultError(1, "stale-worker-result", `Result updated_at ${result.updated_at} is older than worker launch ${worker.launched_at}.`);
+    }
+  }
+  if (worker.summary_at) {
+    const summaryMs = Date.parse(worker.summary_at);
+    if (Number.isFinite(summaryMs)) {
+      if (resultMs < summaryMs) {
+        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} is older than mirrored summary_at ${worker.summary_at}.`);
+      }
+      if (resultMs === summaryMs) {
+        if (worker.summary === result.summary) {
+          return { unchanged: true, reason: "already-applied" };
+        }
+        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} matches mirrored summary_at with different content.`);
+      }
+    }
+  }
+  if (task.state === "resolved") {
+    throw new ResultError(1, "task-resolved", `Task ${task.id} is already resolved. Refusing late ${role} result.`);
+  }
+  if (task.state === "blocked") {
+    throw new ResultError(1, "task-blocked", `Task ${task.id} is blocked. Unblock it before applying a ${role} result.`);
+  }
+  const values = {
+    task: task.id,
+    "expected-revision": String(task.revision ?? 0),
+    workers: JSON.stringify({
+      [role]: {
+        summary: result.summary,
+        summary_at: result.updated_at
+      }
+    })
+  };
+  if (task.feedback != null)
+    values["feedback-id"] = task.feedback.id;
+  if (resultMs > Date.now())
+    values["task-updated-at"] = result.updated_at;
+  const outcome = result.outcome;
+  if (outcome === "working" || outcome === "waiting") {
+    return { unchanged: false, values };
+  }
+  if (outcome === "blocked") {
+    if (result.worker_fixable === true) {
+      return { unchanged: false, values };
+    }
+    values.state = "blocked";
+    values.blocker = requireStructuredBlocker(result.blocker);
+    values.note = blockerReason(result.blocker);
+    values["next-action"] = "Resolve blocker and unblock task";
+    return { unchanged: false, values };
+  }
+  if (role === "investigation") {
+    if (task.state !== "investigation" && task.state !== "initial") {
+      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing late investigation result.`);
+    }
+    if (result.verdict === "implement") {
+      values.state = "implementation";
+      values.note = result.summary;
+      values["next-action"] = "Start implementation";
+      return { unchanged: false, values };
+    }
+    if (result.verdict === "already-fixed" || result.verdict === "duplicate" || result.verdict === "invalid") {
+      values.state = "resolved";
+      values.resolution = result.verdict;
+      values.note = result.summary;
+      values["next-action"] = "Task resolved";
+      return { unchanged: false, values };
+    }
+    throw new ResultError(1, "missing-verdict", `Investigation result for ${task.id} has no actionable verdict.`);
+  }
+  if (role === "implementation") {
+    if (task.state !== "implementation" && task.state !== "review") {
+      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing implementation result.`);
+    }
+    if (task.pr != null && result.pr != null && resourceId(task.pr) !== resourceId(result.pr)) {
+      throw new ResultError(1, "pr-mismatch", `Result PR ${result.pr} does not match recorded task PR ${task.pr}.`);
+    }
+    const effectivePr = task.pr ?? result.pr ?? null;
+    if (effectivePr != null)
+      checkPrMatchesProject(effectivePr, factory.project);
+    const hint = result.resolution_hint;
+    if (result.merged !== true && hint != null) {
+      values.state = "resolved";
+      values.resolution = hint;
+      values.note = result.summary;
+      values["next-action"] = "Task resolved";
+      return { unchanged: false, values };
+    }
+    if (result.merged === true) {
+      if (effectivePr != null) {
+        const prInfo = viewPR(effectivePr);
+        if (prInfo.state === "CLOSED") {
+          values.state = "blocked";
+          values.blocker = closedPrBlocker(effectivePr);
+          values.note = `PR ${effectivePr} closed without merge`;
+          values["next-action"] = "Decide next step for closed PR";
+          return { unchanged: false, values };
+        }
+        if (prInfo.state !== "MERGED") {
+          throw new ResultError(1, "pr-not-merged", `PR ${effectivePr} is ${prInfo.state}, not MERGED.`);
+        }
+        const mergeOid = prInfo.mergeCommit?.oid ?? null;
+        if (!isFullSHA(mergeOid)) {
+          throw new ResultError(1, "missing-merge-commit", `Merged PR ${effectivePr} did not report a valid mergeCommit.oid.`);
+        }
+        if (result.merge_commit != null && result.merge_commit !== mergeOid) {
+          throw new ResultError(1, "merge-commit-mismatch", `Result merge_commit ${result.merge_commit} does not match GitHub mergeCommit ${mergeOid}.`);
+        }
+        values.pr = effectivePr;
+        if (isFullSHA(prInfo.headRefOid))
+          values.head = prInfo.headRefOid;
+        else if (isFullSHA(result.head))
+          values.head = result.head;
+        values.details = JSON.stringify({ merge_commit: mergeOid });
+        values.state = "resolved";
+        values.resolution = "merged";
+        values.note = result.summary;
+        values["next-action"] = "Task merged";
+        return { unchanged: false, values };
+      }
+      if (task.issue != null) {
+        throw new ResultError(1, "pr-required", `Task ${task.id} has an issue and cannot resolve as a local merge without a PR.`);
+      }
+      if (!isFullSHA(result.head)) {
+        throw new ResultError(1, "missing-head", `Local landing for ${task.id} requires a full 40-character head SHA.`);
+      }
+      const wt = task.worktree?.path;
+      if (!wt) {
+        throw new ResultError(1, "missing-worktree", `Task ${task.id} has no recorded worktree to verify local merge.`);
+      }
+      const base = defaultBranch(wt) ?? "main";
+      if (!isAncestor(wt, result.head, base)) {
+        throw new ResultError(1, "not-landed", `Head ${result.head} is not an ancestor of ${base}.`);
+      }
+      const mergeCommit = isFullSHA(result.merge_commit) ? result.merge_commit : result.head;
+      if (mergeCommit !== result.head && !isAncestor(wt, mergeCommit, base)) {
+        throw new ResultError(1, "not-landed", `Merge commit ${mergeCommit} is not an ancestor of ${base}.`);
+      }
+      values.head = result.head;
+      values.details = JSON.stringify({ merge_commit: mergeCommit });
+      values.state = "resolved";
+      values.resolution = "merged";
+      values.note = result.summary;
+      values["next-action"] = "Task merged";
+      return { unchanged: false, values };
+    }
+    if (task.issue != null && effectivePr == null) {
+      throw new ResultError(1, "pr-required", `Task ${task.id} has an issue and requires a PR before moving to review.`);
+    }
+    if (!isFullSHA(result.head)) {
+      throw new ResultError(1, "missing-head", `Implementation result for ${task.id} requires a full 40-character head SHA.`);
+    }
+    if (effectivePr != null) {
+      const prInfo = viewPR(effectivePr);
+      if (prInfo.state === "CLOSED") {
+        values.state = "blocked";
+        values.blocker = closedPrBlocker(effectivePr);
+        values.note = `PR ${effectivePr} closed without merge`;
+        values["next-action"] = "Decide next step for closed PR";
+        return { unchanged: false, values };
+      }
+      if (prInfo.state === "MERGED") {
+        throw new ResultError(1, "pr-already-merged", `PR ${effectivePr} is already MERGED; report merged: true with merge_commit to resolve.`);
+      }
+      if (prInfo.headRefOid !== result.head) {
+        throw new ResultError(1, "head-mismatch", `PR ${effectivePr} head is ${prInfo.headRefOid}, not ${result.head}.`);
+      }
+      values.pr = effectivePr;
+    } else {
+      const wt = task.worktree?.path;
+      if (!wt) {
+        throw new ResultError(1, "missing-worktree", `Task ${task.id} has no recorded worktree to verify local head.`);
+      }
+      const liveHead = runGit(wt, "rev-parse", "HEAD");
+      if (liveHead !== result.head) {
+        throw new ResultError(1, "head-mismatch", `Worktree ${wt} is at ${liveHead}, not ${result.head}.`);
+      }
+      if (runGit(wt, "status", "--porcelain") !== "") {
+        throw new ResultError(1, "dirty-worktree", `Worktree ${wt} has uncommitted changes.`);
+      }
+      const base = defaultBranch(wt) ?? "main";
+      if (!isAncestor(wt, base, result.head)) {
+        throw new ResultError(1, "not-rebased", `Head ${result.head} does not descend from ${base}.`);
+      }
+    }
+    values.head = result.head;
+    if (result.head !== task.head) {
+      values["reviewed-head"] = "null";
+    }
+    values.state = "review";
+    values.note = result.summary;
+    values["next-action"] = "Start review";
+    return { unchanged: false, values };
+  }
+  if (task.state !== "review") {
+    throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing review result.`);
+  }
+  const disposition = result.review_disposition;
+  if (!disposition) {
+    throw new ResultError(1, "missing-review-disposition", `Complete review result for ${task.id} requires explicit review_disposition (${reviewDispositions.join(", ")}).`);
+  }
+  if (disposition === "skipped" || disposition === "failed") {
+    return { unchanged: false, values };
+  }
+  if (!isFullSHA(result.head)) {
+    throw new ResultError(1, "missing-head", `Review result for ${task.id} requires a full 40-character head SHA.`);
+  }
+  let liveHead = null;
+  if (task.pr != null) {
+    checkPrMatchesProject(task.pr, factory.project);
+    const prInfo = viewPR(task.pr);
+    if (prInfo.state === "CLOSED") {
+      values.state = "blocked";
+      values.blocker = closedPrBlocker(task.pr);
+      values.note = `PR ${task.pr} closed without merge`;
+      values["next-action"] = "Decide next step for closed PR";
+      return { unchanged: false, values };
+    }
+    if (prInfo.state === "MERGED") {
+      throw new ResultError(1, "pr-already-merged", `PR ${task.pr} is already MERGED.`);
+    }
+    liveHead = prInfo.headRefOid;
+  } else {
+    const wt = task.worktree?.path;
+    if (!wt) {
+      throw new ResultError(1, "missing-worktree", `Task ${task.id} has no recorded worktree to verify reviewed head.`);
+    }
+    liveHead = runGit(wt, "rev-parse", "HEAD");
+  }
+  if (!isFullSHA(liveHead) || liveHead !== result.head) {
+    throw new ResultError(1, "head-mismatch", `Live head is ${liveHead}, not reviewed head ${result.head}.`);
+  }
+  if (result.review?.commit != null && result.review.commit !== result.head) {
+    throw new ResultError(1, "review-commit-mismatch", `Posted review.commit ${result.review.commit} does not match head ${result.head}.`);
+  }
+  values.head = liveHead;
+  if (disposition === "findings") {
+    if (liveHead !== task.head)
+      values["reviewed-head"] = "null";
+    values.state = "implementation";
+    values.note = result.summary;
+    values["next-action"] = "Address review findings";
+    return { unchanged: false, values };
+  }
+  values["reviewed-head"] = liveHead;
+  values["next-action"] = "Review clean; ready to merge when authorized";
+  return { unchanged: false, values };
+}
+async function runApply(args) {
+  const baseOut = (overrides) => ({
+    status: "error",
+    reason: null,
+    task: args.taskId,
+    role: args.role,
+    old_state: null,
+    state: null,
+    head: null,
+    revision: null,
+    ...overrides
+  });
+  if (!workerRoles.includes(args.role)) {
+    return {
+      exitCode: 2,
+      output: baseOut({ reason: "usage" }),
+      errorMessage: `Task role must be one of: ${workerRoles.join(", ")}.`
+    };
+  }
+  const role = args.role;
+  let oldState = null;
+  let currentHead = null;
+  let currentRev = null;
+  try {
+    const { path: canonicalFactory, factory } = await loadCanonicalFactory(args.file);
+    const task = factory.tasks.find((item) => item.id === args.taskId);
+    if (!task)
+      throw new ResultError(1, "task-not-found", `Unknown task: ${args.taskId}`);
+    oldState = task.state;
+    currentHead = task.head ?? null;
+    currentRev = task.revision ?? 0;
+    const worker = task.workers?.[role];
+    if (!worker)
+      throw new ResultError(1, "worker-not-found", `Task ${task.id} has no recorded ${role} worker.`);
+    if (!worker.result)
+      throw new ResultError(1, "missing-result-path", `Task ${task.id} (${role}) has no recorded result filename.`);
+    try {
+      artifactName(worker.result, "worker.result");
+    } catch (error) {
+      throw new ResultError(1, "invalid-result-path", error.message);
+    }
+    const resultPath = join7(dirname5(canonicalFactory), worker.result);
+    const raw = await readJsonObject(resultPath, "missing-result");
+    const validated = validateTaskResult(raw, task, role, { forPublish: false });
+    const plan = planTaskApply(factory, task, role, worker, validated);
+    if (plan.unchanged) {
+      return {
+        exitCode: 0,
+        output: baseOut({
+          status: "unchanged",
+          reason: plan.reason,
+          old_state: oldState,
+          state: oldState,
+          head: currentHead,
+          revision: currentRev
+        })
+      };
+    }
+    if (args.dryRun) {
+      const preview = previewTaskUpdate(factory, plan.values);
+      return {
+        exitCode: 0,
+        output: baseOut({
+          status: "dry-run",
+          reason: null,
+          old_state: oldState,
+          state: preview.state,
+          head: preview.head ?? null,
+          revision: preview.revision ?? 0
+        })
+      };
+    }
+    const updatedFactory = await update(canonicalFactory, plan.values, { source: "coordinator" });
+    const updatedTask = updatedFactory.tasks.find((item) => item.id === task.id);
+    return {
+      exitCode: 0,
+      output: baseOut({
+        status: "applied",
+        reason: null,
+        old_state: oldState,
+        state: updatedTask.state,
+        head: updatedTask.head ?? null,
+        revision: updatedTask.revision ?? 0
+      })
+    };
+  } catch (error) {
+    if (error instanceof ResultError) {
+      return {
+        exitCode: error.exitCode,
+        output: baseOut({
+          reason: error.reason,
+          old_state: oldState,
+          state: oldState,
+          head: currentHead,
+          revision: currentRev
+        }),
+        errorMessage: error.message
+      };
+    }
+    if (error instanceof ConflictError) {
+      return {
+        exitCode: 1,
+        output: baseOut({
+          reason: "conflict",
+          old_state: oldState,
+          state: oldState,
+          head: currentHead,
+          revision: currentRev
+        }),
+        errorMessage: error.message
+      };
+    }
+    return {
+      exitCode: 1,
+      output: baseOut({
+        reason: "apply-failed",
+        old_state: oldState,
+        state: oldState,
+        head: currentHead,
+        revision: currentRev
+      }),
+      errorMessage: error.message
+    };
+  }
+}
+async function main5(argv) {
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs5({
+      args: argv,
+      options: {
+        help: { type: "boolean", short: "h" },
+        task: { type: "string" },
+        rule: { type: "string" },
+        role: { type: "string" },
+        input: { type: "string" },
+        "dry-run": { type: "boolean" }
+      },
+      allowPositionals: true
+    }));
+  } catch (error) {
+    console.error(`${error.message}
+Run with --help for usage.`);
+    process.exitCode = 2;
+    return;
+  }
+  if (values.help) {
+    console.log(usage4);
+    process.exitCode = 0;
+    return;
+  }
+  const [subcommand, file, ...extra] = positionals;
+  if (!subcommand || !["publish", "apply"].includes(subcommand)) {
+    console.error(`Unknown subcommand "${subcommand ?? ""}". Use publish or apply.
+Run with --help for usage.`);
+    process.exitCode = 2;
+    return;
+  }
+  if (!file || extra.length > 0) {
+    console.error(`Expected exactly one factory FILE.
+Run with --help for usage.`);
+    process.exitCode = 2;
+    return;
+  }
+  if (subcommand === "publish") {
+    const hasTask = values.task !== undefined;
+    const hasRule = values.rule !== undefined;
+    if (hasTask === hasRule || !values.role || !values.input) {
+      const msg = "publish requires FILE, exactly one of --task ID or --rule ID, --role ROLE, and --input ABS_JSON.";
+      console.log(JSON.stringify({
+        status: "error",
+        reason: "usage",
+        result: null,
+        outcome: null,
+        head: null,
+        feedback_id: null,
+        event_id: null
+      }));
+      console.error(`${msg}
+Run with --help for usage.`);
+      process.exitCode = 2;
+      return;
+    }
+    const res = await runPublish({
+      file,
+      taskId: values.task,
+      ruleId: values.rule,
+      role: values.role,
+      input: values.input,
+      dryRun: values["dry-run"] === true
+    });
+    console.log(JSON.stringify(res.output));
+    if (res.errorMessage)
+      console.error(res.errorMessage);
+    process.exitCode = res.exitCode;
+    return;
+  }
+  if (!values.task || !values.role || values.rule !== undefined || values.input !== undefined) {
+    const msg = "apply requires FILE, --task ID, and --role ROLE (do not pass --rule or --input).";
+    console.log(JSON.stringify({
+      status: "error",
+      reason: "usage",
+      task: values.task ?? null,
+      role: values.role ?? null,
+      old_state: null,
+      state: null,
+      head: null,
+      revision: null
+    }));
+    console.error(`${msg}
+Run with --help for usage.`);
+    process.exitCode = 2;
+    return;
+  }
+  const res = await runApply({
+    file,
+    taskId: values.task,
+    role: values.role,
+    dryRun: values["dry-run"] === true
+  });
+  console.log(JSON.stringify(res.output));
+  if (res.errorMessage)
+    console.error(res.errorMessage);
+  process.exitCode = res.exitCode;
+}
+var import_write_file_atomic5, workerOutcomes2, investigationVerdicts, reviewDispositions, resolutionHints, ResultError, usage4 = `Validate, publish, or apply a worker result.
+
+Usage:
+  node factory.mjs result publish FILE (--task ID | --rule ID) --role ROLE --input ABS_JSON [--dry-run]
+  node factory.mjs result apply FILE --task ID --role ROLE [--dry-run]
+
+publish  Validates INPUT JSON, atomically replaces the recorded worker result file in the
+         state directory, and emits worker.result (plus worker.blocked on blocked or
+         pr.merged on a PR landing). Prints one JSON object:
+         {status, reason, result, outcome, head, feedback_id, event_id}.
+apply    Reads the recorded task result from disk, checks feedback, launch/replay fences,
+         and live Git/GitHub evidence, then applies the transition and summary mirror in
+         one revision-fenced factory write. Prints one JSON object:
+         {status, reason, task, role, old_state, state, head, revision}.
+
+Optional explicit task result fields:
+  review_disposition   findings | clean | noop | skipped | failed
+  resolution_hint      already-fixed | completed
+  worker_fixable       boolean
+  merge_commit         full 40-character commit SHA (required for PR landings)
+
+Options:
+  --dry-run   Run full validation and read-only Git/gh checks without writing files,
+              taking locks, recording stops, or emitting events.
+  -h, --help  Show this help.
+
+Diagnostics go to stderr.
+Exit: 0 success/dry-run/unchanged, 1 operational/refusal/partial, 2 invalid usage or schema.`;
+var init_result = __esm(() => {
+  init_broker();
+  init_conflict();
+  init_default_branch();
+  init_factory_data();
+  init_tasks();
+  import_write_file_atomic5 = __toESM(require_lib(), 1);
+  workerOutcomes2 = ["working", "waiting", "complete", "blocked"];
+  investigationVerdicts = ["implement", "already-fixed", "duplicate", "invalid"];
+  reviewDispositions = ["findings", "clean", "noop", "skipped", "failed"];
+  resolutionHints = ["already-fixed", "completed"];
+  ResultError = class ResultError extends Error {
+    exitCode;
+    reason;
+    constructor(exitCode, reason, message) {
+      super(message);
+      this.exitCode = exitCode;
+      this.reason = reason;
+    }
+  };
+});
+
 // plugins/factory/skills/lifecycle/attention.ts
 import { execFile } from "node:child_process";
 import { open as open3, readdir as readdir4, stat as stat5 } from "node:fs/promises";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 import { promisify } from "node:util";
 async function tailEvents(file, since, maxBytes = maxTailBytes) {
   let handle;
@@ -4135,19 +5331,19 @@ async function tailEvents(file, since, maxBytes = maxTailBytes) {
 async function lastEvent(session) {
   if (!/^[\w-]+$/.test(session))
     return null;
-  const events = await tailEvents(join7(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
+  const events = await tailEvents(join8(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
 async function answerTimes(session, since) {
   if (!/^[\w-]+$/.test(session))
     return [];
-  const events = await tailEvents(join7(sessionStateDirectory(), session, "events.jsonl"), since);
+  const events = await tailEvents(join8(sessionStateDirectory(), session, "events.jsonl"), since);
   const askUser = new Set(events.filter(({ type, data }) => type === "tool.execution_start" && data?.toolName === "ask_user").map(({ data }) => data?.toolCallId));
   return events.filter(({ type, data }) => type === "permission.completed" || type === "tool.execution_complete" && askUser.has(data?.toolCallId)).map(({ timestamp }) => Date.parse(timestamp)).filter(Number.isFinite);
 }
 async function scanStamp(file, sessions = []) {
-  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join7(sessionStateDirectory(), session, "events.jsonl"))];
+  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join8(sessionStateDirectory(), session, "events.jsonl"))];
   return (await Promise.all(paths.map(async (path) => {
     try {
       const { size, mtimeMs } = await stat5(path);
@@ -4293,7 +5489,7 @@ async function isCopilotPid(pid) {
 async function sessionWakeState(session) {
   if (!/^[\w-]+$/.test(session))
     return "stale";
-  const dir = join7(sessionStateDirectory(), session);
+  const dir = join8(sessionStateDirectory(), session);
   let entries;
   try {
     entries = await readdir4(dir);
@@ -4315,7 +5511,7 @@ async function sessionWakeState(session) {
   }
   if (!live)
     return "stale";
-  const logPath = join7(dir, "events.jsonl");
+  const logPath = join8(dir, "events.jsonl");
   let stamp;
   try {
     const { size, mtimeMs } = await stat5(logPath);
@@ -4469,15 +5665,15 @@ var init_proposals = __esm(() => {
 // plugins/factory/skills/lifecycle/reconcile.ts
 var exports_reconcile = {};
 __export(exports_reconcile, {
-  main: () => main5
+  main: () => main6
 });
-import { execFile as execFile2, execFileSync as execFileSync3 } from "node:child_process";
+import { execFile as execFile2, execFileSync as execFileSync4 } from "node:child_process";
 import { existsSync as existsSync2 } from "node:fs";
-import { readFile as readFile7, stat as stat6 } from "node:fs/promises";
-import { dirname as dirname5, join as join8 } from "node:path";
+import { readFile as readFile8, stat as stat6 } from "node:fs/promises";
+import { dirname as dirname6, join as join9 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs as parseArgs5, promisify as promisify2 } from "node:util";
-function isAncestor(cwd, branch) {
+import { parseArgs as parseArgs6, promisify as promisify2 } from "node:util";
+function isAncestor2(cwd, branch) {
   try {
     git3(cwd, "merge-base", "--is-ancestor", "HEAD", branch);
     return true;
@@ -4545,8 +5741,8 @@ async function quietMinutes(worker, resultTime) {
   return Math.floor((Date.now() - event.at) / 60000);
 }
 async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
-  const factory = JSON.parse(await readFile7(file, "utf8"));
-  const directory = dirname5(file);
+  const factory = JSON.parse(await readFile8(file, "utf8"));
+  const directory = dirname6(file);
   const findings = [];
   const errors = [];
   const open = factory.tasks.filter((task) => task.state !== "resolved");
@@ -4589,7 +5785,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   };
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      const result = worker?.result ? await readJSON(join8(directory, worker.result)) : null;
+      const result = worker?.result ? await readJSON(join9(directory, worker.result)) : null;
       if (result?.outcome === "complete" && Date.parse(result.updated_at) > Date.parse(task.updated_at)) {
         findings.push({
           kind: "unprocessed-result",
@@ -4602,7 +5798,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
       } else {
         checkMissing(worker, { kind: "worker-missing", task: task.id, role, worktree: task.worktree?.path ?? null });
       }
-      const resultFile = worker?.result ? join8(directory, worker.result) : null;
+      const resultFile = worker?.result ? join9(directory, worker.result) : null;
       const resultTime = resultFile ? await stat6(resultFile).then(({ mtimeMs }) => mtimeMs, () => null) : null;
       const idle = await quietMinutes(worker, resultTime);
       if (idle !== null) {
@@ -4644,7 +5840,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
     if (task.resolution?.outcome !== "merged" || !worktree?.path || !existsSync2(worktree.path))
       continue;
     try {
-      if (git3(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor(worktree.path, defaultBranch(worktree.path, branchOverride) ?? "main")))
+      if (git3(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor2(worktree.path, defaultBranch(worktree.path, branchOverride) ?? "main")))
         continue;
       const finding = {
         kind: "merged-worktree",
@@ -4688,7 +5884,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   }
   for (const rule of factory.rules ?? []) {
     const worker = rule.worker;
-    const file = worker?.result ? join8(directory, worker.result) : null;
+    const file = worker?.result ? join9(directory, worker.result) : null;
     const result = file ? await readJSON(file) : null;
     const at = result && (Date.parse(result.updated_at) || (await stat6(file)).mtimeMs);
     const finished = result?.outcome === "complete" && (!rule.last_run_at || at > Date.parse(rule.last_run_at));
@@ -4726,7 +5922,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
     const { open: proposed, decided } = await scanProposals(await resolveFactory(file));
     const newest = (proposal) => ![...proposed, ...decided].some(({ result, at }) => result === proposal.result && Date.parse(at) > Date.parse(proposal.at));
     for (const proposal of decided.filter(newest)) {
-      const result = await readJSON(join8(directory, proposal.result));
+      const result = await readJSON(join9(directory, proposal.result));
       if (!result?.change || result.decision)
         continue;
       findings.push({
@@ -4771,9 +5967,9 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   findings.push(...missing);
   return { findings, errors };
 }
-async function main5(argv) {
+async function main6(argv) {
   try {
-    const { values, positionals } = parseArgs5({
+    const { values, positionals } = parseArgs6({
       args: argv,
       allowPositionals: true,
       options: {
@@ -4783,7 +5979,7 @@ async function main5(argv) {
       }
     });
     if (positionals.length !== 1)
-      throw new Error(usage4);
+      throw new Error(usage5);
     const duration = (flag) => {
       try {
         return intervalMs(values[flag]);
@@ -4797,10 +5993,10 @@ async function main5(argv) {
     process.exitCode = 1;
   }
 }
-var usage4 = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]", git3 = (cwd, ...args) => execFileSync3("git", ["-C", cwd, ...args], {
+var usage5 = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]", git3 = (cwd, ...args) => execFileSync4("git", ["-C", cwd, ...args], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "ignore"]
-}).trim(), factoryScript, closes, rexJSON = (...args) => JSON.parse(execFileSync3("rex", ["--autostart=false", ...args, "--json"], {
+}).trim(), factoryScript, closes, rexJSON = (...args) => JSON.parse(execFileSync4("rex", ["--autostart=false", ...args, "--json"], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "pipe"],
   timeout: 1e4
@@ -4814,7 +6010,7 @@ var init_reconcile = __esm(() => {
   init_proposals();
   init_state_dir();
   init_stops();
-  factoryScript = join8(dirname5(fileURLToPath(import.meta.url)), "factory.mjs");
+  factoryScript = join9(dirname6(fileURLToPath(import.meta.url)), "factory.mjs");
   closes = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)/gi;
   quietAfter = intervalMs("10m");
 });
@@ -4822,15 +6018,15 @@ var init_reconcile = __esm(() => {
 // plugins/factory/skills/lifecycle/session-metrics.ts
 var exports_session_metrics = {};
 __export(exports_session_metrics, {
-  main: () => main6,
+  main: () => main7,
   measureFile: () => measureFile,
   report: () => report
 });
 import { createReadStream } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join9, resolve as resolve6 } from "node:path";
+import { join as join10, resolve as resolve7 } from "node:path";
 import { createInterface } from "node:readline";
-import { parseArgs as parseArgs6 } from "node:util";
+import { parseArgs as parseArgs7 } from "node:util";
 async function measure(lines, from = null) {
   const tools = {};
   const calls = new Map;
@@ -4966,7 +6162,7 @@ async function report(entries, directory, activeSince = null) {
   const missing = [];
   for (const entry of entries) {
     try {
-      const metrics = await measureFile(join9(directory, entry.id, "events.jsonl"), from);
+      const metrics = await measureFile(join10(directory, entry.id, "events.jsonl"), from);
       if (from !== null && metrics.events === 0)
         continue;
       sessions.push({ id: entry.id, role: entry.role, task: entry.task, rule: entry.rule, ...metrics });
@@ -4982,18 +6178,18 @@ async function report(entries, directory, activeSince = null) {
   };
   return { ...window, totals: sum(sessions), missing, sessions };
 }
-async function main6(argv) {
+async function main7(argv) {
   let values;
   let positionals;
   try {
-    ({ values, positionals } = parseArgs6({
+    ({ values, positionals } = parseArgs7({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
         registry: { type: "string" },
         since: { type: "string" },
         "active-since": { type: "string" },
-        directory: { type: "string", default: join9(homedir3(), ".copilot", "session-state") }
+        directory: { type: "string", default: join10(homedir3(), ".copilot", "session-state") }
       },
       allowPositionals: true
     }));
@@ -5038,8 +6234,8 @@ Run with --help for usage.`);
     return;
   }
   try {
-    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve6(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
-    console.log(JSON.stringify(await report(entries, resolve6(values.directory), values["active-since"] ?? null), null, 2));
+    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve7(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
+    console.log(JSON.stringify(await report(entries, resolve7(values.directory), values["active-since"] ?? null), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
@@ -5059,7 +6255,7 @@ var init_session_metrics = __esm(() => {
 
 // plugins/factory/skills/lifecycle/usage.ts
 import { stat as stat7 } from "node:fs/promises";
-import { join as join10 } from "node:path";
+import { join as join11 } from "node:path";
 function remember(file, entry) {
   cache.delete(file);
   cache.set(file, entry);
@@ -5211,7 +6407,7 @@ async function factoryUsage(data, directory, options) {
 }
 var maxLogBytes, refreshMs = 30000, readers = 4, maxCached = 1024, usdPerCredit = 0.01, usdOf = (credits) => credits === null ? null : Math.round(credits * usdPerCredit * 1e4) / 1e4, cache, reading, sessionUsage = (session, directory) => {
   const id = sessionID(session);
-  return id === null ? null : readLog(join10(directory, id, "events.jsonl"));
+  return id === null ? null : readLog(join11(directory, id, "events.jsonl"));
 };
 var init_usage = __esm(() => {
   init_session_metrics();
@@ -5224,15 +6420,15 @@ var init_usage = __esm(() => {
 // plugins/factory/skills/lifecycle/serve.ts
 var exports_serve = {};
 __export(exports_serve, {
-  main: () => main7
+  main: () => main8
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { lstat as lstat2, mkdir as mkdir3, readFile as readFile8, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
+import { lstat as lstat3, mkdir as mkdir3, readFile as readFile9, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
 import { homedir as homedir4, networkInterfaces } from "node:os";
-import { dirname as dirname6, extname as extname5, join as join11, resolve as resolve7 } from "node:path";
+import { dirname as dirname7, extname as extname6, join as join12, resolve as resolve8 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { parseArgs as parseArgs7 } from "node:util";
+import { parseArgs as parseArgs8 } from "node:util";
 import { gzipSync } from "node:zlib";
 function matchesImageSignature(buffer, mime) {
   if (mime === "image/png") {
@@ -5257,7 +6453,7 @@ function lanAddresses() {
 }
 async function persistedToken(path) {
   try {
-    const saved = (await readFile8(path, "utf8")).trim();
+    const saved = (await readFile9(path, "utf8")).trim();
     if (tokenPattern.test(saved))
       return saved;
   } catch (error) {
@@ -5265,14 +6461,14 @@ async function persistedToken(path) {
       throw error;
   }
   const token = randomBytes(24).toString("base64url");
-  await import_write_file_atomic5.default(path, `${token}
+  await import_write_file_atomic6.default(path, `${token}
 `, { mode: 384 });
   return token;
 }
 async function serve(argv) {
   let options;
   try {
-    options = parseArgs7({
+    options = parseArgs8({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
@@ -5322,7 +6518,7 @@ To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
-  const checked = options.directory ? [resolve7(options.directory)] : candidates(homedir4());
+  const checked = options.directory ? [resolve8(options.directory)] : candidates(homedir4());
   let directories = [];
   async function resolveDirectories() {
     const found = [];
@@ -5339,13 +6535,13 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
   await resolveDirectories();
   if (!directories.length)
     throw new Error(`No state directory exists. Checked: ${checked.join(", ")}`);
-  const assets = dirname6(fileURLToPath2(import.meta.url));
+  const assets = dirname7(fileURLToPath2(import.meta.url));
   async function localFile(value, folder = "") {
     if (!value || value.includes("\x00"))
       throw new HttpError(400, "A filename is required.");
     for (const { configured, directory } of directories) {
-      const candidate = resolve7(configured, folder, value);
-      if (dirname6(candidate) !== join11(directory, folder) && dirname6(candidate) !== join11(configured, folder)) {
+      const candidate = resolve8(configured, folder, value);
+      if (dirname7(candidate) !== join12(directory, folder) && dirname7(candidate) !== join12(configured, folder)) {
         throw new HttpError(403, "File must be directly inside the configured state directory.");
       }
       let target;
@@ -5356,7 +6552,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
           continue;
         throw error;
       }
-      if (dirname6(target) !== join11(directory, folder) || !(await stat8(target)).isFile()) {
+      if (dirname7(target) !== join12(directory, folder) || !(await stat8(target)).isFile()) {
         throw new HttpError(403, "File must be a regular file inside the state directory.");
       }
       return target;
@@ -5376,7 +6572,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const cached = parsed.get(target);
     if (cached?.tag === tag)
       return cached.data;
-    const data = JSON.parse(await readFile8(target, "utf8"));
+    const data = JSON.parse(await readFile9(target, "utf8"));
     try {
       validate(data);
     } catch (error) {
@@ -5556,7 +6752,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     send(response, 200, entry.gzip, type, { ...headers, "Content-Encoding": "gzip" });
   }
   async function sendAsset(request, response, name, type) {
-    const body = await readFile8(join11(assets, name));
+    const body = await readFile9(join12(assets, name));
     await sendBody(request, response, name, createHash2("sha1").update(body).digest("base64url"), () => body, type);
   }
   async function sendTagged(request, response, key, tag, body) {
@@ -5723,7 +6919,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const dir = attachmentsDirectory(target);
     await mkdir3(dir, { recursive: true, mode: 448 });
     const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
-    await import_write_file_atomic5.default(join11(dir, name), buffer, { mode: 384 });
+    await import_write_file_atomic6.default(join12(dir, name), buffer, { mode: 384 });
     return { name, type: mime, size: buffer.length };
   }
   async function deleteAttachment(request, file) {
@@ -5733,9 +6929,9 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
     const target = await localFile(file);
     await loadFactory(file);
-    const path = join11(attachmentsDirectory(target), body.name);
+    const path = join12(attachmentsDirectory(target), body.name);
     try {
-      const info = await lstat2(path);
+      const info = await lstat3(path);
       if (!info.isFile())
         throw new HttpError(400, "Attachment must be a regular file.");
       await unlink2(path);
@@ -5780,7 +6976,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     for (const name of pending) {
       let info;
       try {
-        info = await lstat2(join11(attDir, name));
+        info = await lstat3(join12(attDir, name));
       } catch (error) {
         if (errorCode3(error) === "ENOENT")
           throw new HttpError(400, "An uploaded image is no longer available. Upload it again.");
@@ -5792,8 +6988,8 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const renamed = [];
     try {
       for (let index = 0;index < pending.length; index += 1) {
-        const from = join11(attDir, pending[index]);
-        const to = join11(attDir, `${id}-${index + 1}${extname5(pending[index])}`);
+        const from = join12(attDir, pending[index]);
+        const to = join12(attDir, `${id}-${index + 1}${extname6(pending[index])}`);
         await rename(from, to);
         renamed.push([from, to]);
       }
@@ -5950,7 +7146,7 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     return write(file, values);
   }
   const requireToken = !isLoopback(options.host);
-  const token = requireToken ? options.token ?? await persistedToken(join11(directories[0].directory, "dashboard-token")) : undefined;
+  const token = requireToken ? options.token ?? await persistedToken(join12(directories[0].directory, "dashboard-token")) : undefined;
   function allowedHosts(port) {
     const hosts = new Set;
     const add = (addr) => {
@@ -6104,7 +7300,7 @@ p{margin:0;color:#f87171}
         if (!name || !referenced) {
           throw new HttpError(403, "Artifact is not referenced by the selected factory.");
         }
-        send(response, 200, await readFile8(await briefFile(name)), "text/plain; charset=utf-8");
+        send(response, 200, await readFile9(await briefFile(name)), "text/plain; charset=utf-8");
       } else {
         throw new HttpError(404, "Not found.");
       }
@@ -6139,13 +7335,13 @@ p{margin:0;color:#f87171}
   }));
   process.on("SIGTERM", () => server.close());
 }
-function main7(argv) {
+function main8(argv) {
   return serve(argv).catch((error) => {
     console.error(errorMessage2(error));
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic5, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
+var import_write_file_atomic6, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
@@ -6159,7 +7355,7 @@ var init_serve = __esm(() => {
   init_stops();
   init_usage();
   init_state_dir();
-  import_write_file_atomic5 = __toESM(require_lib(), 1);
+  import_write_file_atomic6 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
   tokenPattern = /^[\w.~-]{16,}$/;
   pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
@@ -6181,16 +7377,16 @@ var init_serve = __esm(() => {
 // plugins/factory/skills/lifecycle/worktree.ts
 var exports_worktree = {};
 __export(exports_worktree, {
-  main: () => main8
+  main: () => main9
 });
-import { execFileSync as execFileSync4, spawn } from "node:child_process";
+import { execFileSync as execFileSync5, spawn } from "node:child_process";
 import { existsSync as existsSync3, readFileSync as readFileSync3, realpathSync } from "node:fs";
 import { constants, homedir as homedir5 } from "node:os";
-import { basename as basename6, join as join12, resolve as resolve8 } from "node:path";
-import { parseArgs as parseArgs8 } from "node:util";
+import { basename as basename7, join as join13, resolve as resolve9 } from "node:path";
+import { parseArgs as parseArgs9 } from "node:util";
 function run2(cmd, args, cwd) {
   try {
-    return execFileSync4(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    return execFileSync5(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   } catch (error) {
     const failure = error;
     if (failure.code === "ENOENT")
@@ -6218,7 +7414,7 @@ function listWorktrees(cwd) {
   return entries;
 }
 function readTemplate() {
-  const file = join12(process.env.COPILOT_HOME || join12(homedir5(), ".copilot"), "settings.json");
+  const file = join13(process.env.COPILOT_HOME || join13(homedir5(), ".copilot"), "settings.json");
   let settings;
   try {
     settings = JSON.parse(readFileSync3(file, "utf8"));
@@ -6241,9 +7437,9 @@ function context(cwd) {
   return { cwd, worktrees, repoPath, template: readTemplate() };
 }
 function templatePath({ repoPath, template }, name) {
-  const fields = { repoPath, repo: basename6(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
+  const fields = { repoPath, repo: basename7(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
   const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir5());
-  return resolve8(repoPath, expanded);
+  return resolve9(repoPath, expanded);
 }
 function validName(cwd, name) {
   if (!name || name.startsWith("-") || !gitOk(cwd, "check-ref-format", "--branch", name) || /^@\{/.test(name)) {
@@ -6337,7 +7533,7 @@ function plan(argv) {
   const [args, command] = dash === -1 ? [argv, []] : [argv.slice(0, dash), argv.slice(dash + 1)];
   let parsed;
   try {
-    parsed = parseArgs8({
+    parsed = parseArgs9({
       args,
       allowPositionals: true,
       options: {
@@ -6354,10 +7550,10 @@ function plan(argv) {
   }
   const { values, positionals } = parsed;
   if (values.help)
-    return { out: usage5 };
+    return { out: usage6 };
   const [subcommand, name, ...rest] = positionals;
   if (!["create", "delete", "path"].includes(subcommand) || rest.length > 0)
-    throw new Fail("usage", usage5);
+    throw new Fail("usage", usage6);
   if (values["merged-pr"] !== undefined && subcommand !== "delete")
     throw new Fail("usage", "--merged-pr works only with delete.");
   if (command.length > 0 && subcommand !== "create")
@@ -6392,7 +7588,7 @@ function exitWith(error) {
 `);
   process.exit(CODES[code]);
 }
-function main8(argv) {
+function main9(argv) {
   let outcome;
   try {
     outcome = plan(argv);
@@ -6420,7 +7616,7 @@ function main8(argv) {
 `);
   }
 }
-var usage5 = `Usage:
+var usage6 = `Usage:
   node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
   node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
   node factory.mjs worktree path NAME
@@ -6443,7 +7639,7 @@ worktree tip or an ancestor of it. If both are true, delete removes the clean
 worktree and deletes the branch. It never asks the user.
 Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`, DEFAULT_TEMPLATE = "~/Developer/worktrees/{repo}/{branch}", CODES, Fail, git4 = (cwd, ...args) => run2("git", args, cwd), gitOk = (cwd, ...args) => {
   try {
-    execFileSync4("git", args, { cwd, stdio: "ignore" });
+    execFileSync5("git", args, { cwd, stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -6452,7 +7648,7 @@ Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`, DEFAULT_TEMPL
   try {
     return realpathSync(path);
   } catch {
-    return resolve8(path);
+    return resolve9(path);
   }
 };
 var init_worktree = __esm(() => {
@@ -6472,10 +7668,10 @@ var init_worktree = __esm(() => {
 // plugins/factory/skills/lifecycle/worker-name.ts
 var exports_worker_name = {};
 __export(exports_worker_name, {
-  main: () => main9,
+  main: () => main10,
   workerName: () => workerName
 });
-import { parseArgs as parseArgs9 } from "node:util";
+import { parseArgs as parseArgs10 } from "node:util";
 function workerName({ role, ref, summary }) {
   const label = ROLES[role];
   if (!label)
@@ -6496,9 +7692,9 @@ function workerName({ role, ref, summary }) {
   const text = chars.length <= room ? chars.join("") : `${chars.slice(0, room - 1).join("").trimEnd()}…`;
   return `${id}: ${text}${suffix}`;
 }
-function main9(argv) {
+function main10(argv) {
   try {
-    const { values } = parseArgs9({
+    const { values } = parseArgs10({
       args: argv,
       options: { role: { type: "string" }, ref: { type: "string" }, summary: { type: "string" } },
       strict: true
@@ -6507,11 +7703,11 @@ function main9(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage6}`);
+${usage7}`);
     process.exit(1);
   }
 }
-var usage6 = `Usage:
+var usage7 = `Usage:
   node factory.mjs worker-name --role ROLE --ref REF [--summary TEXT]
 
 Prints the --name of a worker Copilot session: "<ref>: <summary> (<role>)".
@@ -6533,23 +7729,23 @@ var init_worker_name = __esm(() => {
 // plugins/factory/skills/lifecycle/shot.ts
 var exports_shot = {};
 __export(exports_shot, {
-  main: () => main10,
+  main: () => main11,
   parseShotArgs: () => parseShotArgs
 });
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
 import { copyFileSync, existsSync as existsSync4, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname7, join as join13, resolve as resolve9 } from "node:path";
+import { dirname as dirname8, join as join14, resolve as resolve10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { parseArgs as parseArgs10 } from "node:util";
+import { parseArgs as parseArgs11 } from "node:util";
 function parseShotArgs(argv, env = process.env) {
-  const { values } = parseArgs10({
+  const { values } = parseArgs11({
     args: argv,
     options: {
       help: { type: "boolean", short: "h" },
       widths: { type: "string", default: "1280,390" },
       height: { type: "string", default: "900" },
-      data: { type: "string", default: join13(here, "factory.example.json") },
+      data: { type: "string", default: join14(here, "factory.example.json") },
       out: { type: "string", default: env.TMPDIR || tmpdir() },
       browser: { type: "string", default: env.CHROME }
     }
@@ -6568,7 +7764,7 @@ function findBrowser(requested) {
   return browsers.find((candidate) => candidate.startsWith("/") ? existsSync4(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
 }
 function startServer(directory) {
-  const child = spawn2(process.execPath, [join13(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
+  const child = spawn2(process.execPath, [join14(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"]
   });
   const url = new Promise((ready, reject) => {
@@ -6579,7 +7775,7 @@ function startServer(directory) {
   });
   return { child, url };
 }
-async function main10(argv) {
+async function main11(argv) {
   let options;
   try {
     options = parseShotArgs(argv);
@@ -6590,7 +7786,7 @@ Run with --help for usage.`);
     return;
   }
   if (options.help) {
-    console.log(usage7);
+    console.log(usage8);
     return;
   }
   const browser = findBrowser(options.browser);
@@ -6599,25 +7795,25 @@ Run with --help for usage.`);
     process.exitCode = 1;
     return;
   }
-  const out = resolve9(options.out);
+  const out = resolve10(options.out);
   mkdirSync(out, { recursive: true });
-  const work = mkdtempSync(join13(out, "shot-"));
-  const state = join13(work, "state");
+  const work = mkdtempSync(join14(out, "shot-"));
+  const state = join14(work, "state");
   mkdirSync(state);
-  copyFileSync(resolve9(options.data), join13(state, "shot-factory.json"));
+  copyFileSync(resolve10(options.data), join14(state, "shot-factory.json"));
   const server = startServer(state);
   let failed = false;
   try {
     const url = await server.url;
     for (const width of options.widths) {
-      const png = join13(out, `dashboard-${width}.png`);
+      const png = join14(out, `dashboard-${width}.png`);
       rmSync(png, { force: true });
       const run = spawnSync2(browser, [
         "--headless=new",
         "--no-sandbox",
         "--disable-gpu",
         "--hide-scrollbars",
-        `--user-data-dir=${join13(work, "profile")}`,
+        `--user-data-dir=${join14(work, "profile")}`,
         `--window-size=${width},${options.height}`,
         "--virtual-time-budget=8000",
         `--screenshot=${png}`,
@@ -6640,7 +7836,7 @@ ${(run.stderr || "").trim().split(`
   if (failed)
     process.exitCode = 1;
 }
-var here, browsers, usage7 = `Screenshot the factory dashboard to PNG files.
+var here, browsers, usage8 = `Screenshot the factory dashboard to PNG files.
 
 Usage: node factory.mjs shot [--widths 1280,390] [--height 900] [--data FILE] [--out DIR] [--browser PATH]
 
@@ -6655,7 +7851,7 @@ Starts factory.mjs serve on a free port (never 8766) with a private copy of the 
 runs headless Chrome once per width, and prints one PNG path per line.
 Exits 2 for invalid arguments, 1 when the browser cannot render.`;
 var init_shot = __esm(() => {
-  here = dirname7(fileURLToPath3(import.meta.url));
+  here = dirname8(fileURLToPath3(import.meta.url));
   browsers = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -6668,10 +7864,10 @@ var init_shot = __esm(() => {
 // plugins/factory/skills/lifecycle/pr-watch.ts
 var exports_pr_watch = {};
 __export(exports_pr_watch, {
-  main: () => main11
+  main: () => main12
 });
 import { execFile as execFile3, spawn as spawn3 } from "node:child_process";
-import { parseArgs as parseArgs11, promisify as promisify3 } from "node:util";
+import { parseArgs as parseArgs12, promisify as promisify3 } from "node:util";
 function usageError(message) {
   process.stderr.write(`pr-watch: ${message}
 ${USAGE}
@@ -6690,7 +7886,7 @@ function parseOptions(argv) {
     }
     return n;
   };
-  const { tokens } = parseArgs11({
+  const { tokens } = parseArgs12({
     args: argv,
     strict: false,
     allowPositionals: true,
@@ -6765,7 +7961,7 @@ function retryAt(text) {
   const seconds = after ? Number(after[1]) : reset ? Number(reset[1]) - Date.now() / 1000 : RETRY_AFTER;
   return new Date(Date.now() + Math.max(seconds, 1) * 1000).toISOString();
 }
-async function resolve10({ pr, repo }) {
+async function resolve11({ pr, repo }) {
   const args = ["pr", "view", ...pr ? [pr] : [], ...repo ? ["--repo", repo] : [], "--json", "number,url"];
   const { number, url } = JSON.parse(await gh(args));
   const { hostname, pathname } = new URL(url);
@@ -6984,7 +8180,7 @@ async function watch2(opts) {
     for (;; ) {
       let fetched = null;
       try {
-        target ??= await resolve10(opts);
+        target ??= await resolve11(opts);
         if (listener === undefined) {
           listener = target.host === "github.com" ? new Listener(target.url, EVENTS_BY_MODE[opts.mode]) : null;
           await listener?.until(() => listener.attached, Math.min(deadline - Date.now(), SAFETY_CHECK));
@@ -7034,7 +8230,7 @@ async function watch2(opts) {
     listener?.stop();
   }
 }
-async function main11(argv) {
+async function main12(argv) {
   const opts = parseOptions(argv);
   try {
     await watch2(opts);
@@ -7130,12 +8326,12 @@ var init_pr_watch = __esm(() => {
 // plugins/factory/skills/lifecycle/land.ts
 var exports_land = {};
 __export(exports_land, {
-  main: () => main12
+  main: () => main13
 });
-import { execFile as execFile4, execFileSync as execFileSync5, spawn as spawn4 } from "node:child_process";
-import { readFile as readFile9, realpath as realpath5 } from "node:fs/promises";
-import { resolve as resolve11 } from "node:path";
-import { parseArgs as parseArgs12, promisify as promisify4 } from "node:util";
+import { execFile as execFile4, execFileSync as execFileSync6, spawn as spawn4 } from "node:child_process";
+import { readFile as readFile10, realpath as realpath5 } from "node:fs/promises";
+import { resolve as resolve12 } from "node:path";
+import { parseArgs as parseArgs13, promisify as promisify4 } from "node:util";
 function emitResult(result) {
   console.log(JSON.stringify(result));
   if (result.status === "refused" || result.status === "error") {
@@ -7157,12 +8353,12 @@ function errorMessage3(error) {
   return String(error);
 }
 function git5(cwd, ...args) {
-  return execFileSync5("git", ["-C", cwd, ...args], {
+  return execFileSync6("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"]
   }).trim();
 }
-function isAncestor2(cwd, commit, tip) {
+function isAncestor3(cwd, commit, tip) {
   try {
     git5(cwd, "merge-base", "--is-ancestor", commit, tip);
     return true;
@@ -7181,7 +8377,7 @@ function currentBranch(cwd) {
 }
 async function gitCommonDir(cwd) {
   const dir = git5(cwd, "rev-parse", "--git-common-dir");
-  return realpath5(resolve11(cwd, dir));
+  return realpath5(resolve12(cwd, dir));
 }
 function runRootTests(root) {
   return new Promise((resolveRun, rejectRun) => {
@@ -7429,7 +8625,7 @@ async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, al
   }
   let ancestor;
   try {
-    ancestor = isAncestor2(root, headSha, localTip);
+    ancestor = isAncestor3(root, headSha, localTip);
   } catch (error) {
     return {
       ...base,
@@ -7644,17 +8840,17 @@ async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, al
     };
   }
 }
-async function main12(argv) {
+async function main13(argv) {
   const [subcommand, ...rest] = argv;
   if (subcommand === "-h" || subcommand === "--help") {
-    console.log(usage8);
+    console.log(usage9);
     process.exitCode = 0;
     return;
   }
   if (subcommand !== "verify") {
     console.error(`${subcommand ? `Unknown land subcommand "${subcommand}".` : "Missing land subcommand."}
 
-${usage8}`);
+${usage9}`);
     process.exitCode = 2;
     return;
   }
@@ -7664,7 +8860,7 @@ ${usage8}`);
   let runTests = false;
   let dryRun = false;
   try {
-    const { values, positionals } = parseArgs12({
+    const { values, positionals } = parseArgs13({
       args: rest,
       options: {
         help: { type: "boolean", short: "h" },
@@ -7676,7 +8872,7 @@ ${usage8}`);
       allowPositionals: true
     });
     if (values.help) {
-      console.log(usage8);
+      console.log(usage9);
       process.exitCode = 0;
       return;
     }
@@ -7700,10 +8896,10 @@ Run with --help for usage.`);
     process.exitCode = 2;
     return;
   }
-  const file = resolve11(fileArg);
+  const file = resolve12(fileArg);
   let factory;
   try {
-    const parsed = JSON.parse(await readFile9(file, "utf8"));
+    const parsed = JSON.parse(await readFile10(file, "utf8"));
     if (!isObject(parsed))
       throw new Error("Factory file must contain a JSON object.");
     validate(parsed);
@@ -7777,7 +8973,7 @@ Run with --help for usage.`);
   }
   process.exitCode = earlyRefusal("Task has no PR and is not a local task (issue must be null).");
 }
-var execFileAsync, shaPattern, usage8 = `Verify a task landing and resolve the task as merged.
+var execFileAsync, shaPattern, usage9 = `Verify a task landing and resolve the task as merged.
 
 Usage: node factory.mjs land verify FILE --task ID [--merge-commit SHA] [--run-tests] [--dry-run]
 
@@ -7805,15 +9001,15 @@ var init_land = __esm(() => {
 var exports_rename = {};
 __export(exports_rename, {
   TASK_ROLES: () => TASK_ROLES,
-  main: () => main13,
+  main: () => main14,
   renameWorker: () => renameWorker,
   resolveDesiredName: () => resolveDesiredName,
   validateName: () => validateName
 });
 import { execFile as execFile5 } from "node:child_process";
-import { readFile as readFile10, stat as stat9 } from "node:fs/promises";
-import { join as join14 } from "node:path";
-import { parseArgs as parseArgs13, promisify as promisify5 } from "node:util";
+import { readFile as readFile11, stat as stat9 } from "node:fs/promises";
+import { join as join15 } from "node:path";
+import { parseArgs as parseArgs14, promisify as promisify5 } from "node:util";
 function validateName(value) {
   if (!value.trim())
     return "Name must not be blank.";
@@ -7933,7 +9129,7 @@ async function renameWorker(options, deps = {}) {
   }
   let factory;
   try {
-    const raw = JSON.parse(await readFile10(options.file, "utf8"));
+    const raw = JSON.parse(await readFile11(options.file, "utf8"));
     validate(raw);
     factory = raw;
   } catch (error) {
@@ -8075,7 +9271,7 @@ async function renameWorker(options, deps = {}) {
     if (procState.pid === null) {
       return { ok: false, kind: "refused", reason: "process-unverified", detail: `Cannot determine foreground PID in ${paneId}.` };
     }
-    const lockFile = join14(stateDir, copilotSession, `inuse.${procState.pid}.lock`);
+    const lockFile = join15(stateDir, copilotSession, `inuse.${procState.pid}.lock`);
     let lockMtimeMs;
     try {
       lockMtimeMs = (await stat9(lockFile)).mtimeMs;
@@ -8138,7 +9334,7 @@ async function renameWorker(options, deps = {}) {
     return fail(initialTarget.kind, initialTarget.reason, initialTarget.detail);
   let currentSessionName;
   try {
-    const yaml = await readFile10(join14(stateDir, copilotSession, "workspace.yaml"), "utf8");
+    const yaml = await readFile11(join15(stateDir, copilotSession, "workspace.yaml"), "utf8");
     currentSessionName = yamlField(yaml, "name");
   } catch {
     currentSessionName = undefined;
@@ -8260,11 +9456,11 @@ async function renameWorker(options, deps = {}) {
     exitCode: 0
   };
 }
-async function main13(argv) {
+async function main14(argv) {
   let values;
   let positionals;
   try {
-    const parsed = parseArgs13({
+    const parsed = parseArgs14({
       args: argv,
       allowPositionals: true,
       strict: true,
@@ -8281,33 +9477,33 @@ async function main13(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage9}`);
+${usage10}`);
     process.exitCode = 2;
     return;
   }
   if (values.help) {
-    console.log(usage9);
+    console.log(usage10);
     process.exitCode = 0;
     return;
   }
   if (positionals.length !== 1) {
     console.error(`Expected exactly one FILE argument.
 
-${usage9}`);
+${usage10}`);
     process.exitCode = 2;
     return;
   }
   if (!values.task || !values.task.trim()) {
     console.error(`--task ID is required.
 
-${usage9}`);
+${usage10}`);
     process.exitCode = 2;
     return;
   }
   if (!values.role || !TASK_ROLES.includes(values.role)) {
     console.error(`--role must be one of: ${TASK_ROLES.join(", ")}.
 
-${usage9}`);
+${usage10}`);
     process.exitCode = 2;
     return;
   }
@@ -8316,7 +9512,7 @@ ${usage9}`);
     if (err) {
       console.error(`Invalid --name: ${err}
 
-${usage9}`);
+${usage10}`);
       process.exitCode = 2;
       return;
     }
@@ -8331,7 +9527,7 @@ ${usage9}`);
   console.log(JSON.stringify(result));
   process.exitCode = exitCode;
 }
-var execFileAsync2, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage9 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+var execFileAsync2, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage10 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
 
 Rename a running worker's Rex tab and submit /rename to its idle Copilot pane.
 Coordinator-only; workers are denied. Never writes the factory file or broker log.
@@ -8615,11 +9811,11 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main14
+  main: () => main15
 });
 import { existsSync as existsSync5, realpathSync as realpathSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename7, dirname as dirname8, join as join15, resolve as resolve12, sep } from "node:path";
+import { basename as basename8, dirname as dirname9, join as join16, resolve as resolve13, sep } from "node:path";
 function unwrapInner(seg) {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -8646,24 +9842,24 @@ function commands(line) {
 function real3(path) {
   let head = path;
   const tail = [];
-  while (!existsSync5(head) && dirname8(head) !== head) {
-    tail.unshift(head.slice(dirname8(head).length + 1));
-    head = dirname8(head);
+  while (!existsSync5(head) && dirname9(head) !== head) {
+    tail.unshift(head.slice(dirname9(head).length + 1));
+    head = dirname9(head);
   }
-  return join15(realpathSync2(head), ...tail);
+  return join16(realpathSync2(head), ...tail);
 }
 function writeRoots() {
   const home = homedir6();
   const roots = [
-    join15(home, ".local/state/copilot-coordinator"),
-    join15(home, ".local/state/copilot-factory"),
-    join15(process.env.COPILOT_HOME || join15(home, ".copilot"), "session-state"),
+    join16(home, ".local/state/copilot-coordinator"),
+    join16(home, ".local/state/copilot-factory"),
+    join16(process.env.COPILOT_HOME || join16(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
-  return roots.flatMap((r) => [resolve12(r), real3(resolve12(r))]);
+  return roots.flatMap((r) => [resolve13(r), real3(resolve13(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve12(process.env.TMPDIR || tmpdir2()) : resolve12(homedir6());
+  return name === "TMPDIR" ? resolve13(process.env.TMPDIR || tmpdir2()) : resolve13(homedir6());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
@@ -8684,7 +9880,7 @@ function denyEscape(raw, suggested) {
     reason: `${raw} leaves the working directory. Use the absolute path ${suggested} instead.`
   };
 }
-function escapeDecision(raw, cwd, curDir = resolve12(cwd)) {
+function escapeDecision(raw, cwd, curDir = resolve13(cwd)) {
   const parentMatch = raw.match(PARENT_SEG);
   if (!parentMatch || parentMatch.index === undefined)
     return null;
@@ -8693,14 +9889,14 @@ function escapeDecision(raw, cwd, curDir = resolve12(cwd)) {
     if (m.index !== undefined && m.index > parentMatch.index) {
       const base = varBase(m[1] || m[2]);
       const rest = raw.slice(m.index + m[0].length).replace(/^\/+/, "");
-      return denyEscape(raw, rest ? resolve12(base, rest) : base);
+      return denyEscape(raw, rest ? resolve13(base, rest) : base);
     }
   }
-  const root = resolve12(cwd);
+  const root = resolve13(cwd);
   const realRoot = real3(root);
   const expanded = expandLeadingVar(raw);
-  const fromCwd = resolve12(root, expanded);
-  const fromCur = resolve12(curDir, expanded);
+  const fromCwd = resolve13(root, expanded);
+  const fromCur = resolve13(curDir, expanded);
   if (isInsideRoot(fromCwd, root, realRoot) && isInsideRoot(fromCur, root, realRoot))
     return null;
   return denyEscape(raw, fromCur);
@@ -8720,7 +9916,7 @@ function checkSegment(seg, cwd, state) {
   const cmdHit = escapeDecision(words[0], cwd, state.curDir);
   if (cmdHit)
     return cmdHit;
-  const cmd = basename7(words[0]);
+  const cmd = basename8(words[0]);
   if (NON_PATH_CMDS.has(cmd))
     return null;
   if (cmd === "cd") {
@@ -8738,7 +9934,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve12(homedir6());
+      state.curDir = resolve13(homedir6());
       return null;
     }
     if (target === "-")
@@ -8746,7 +9942,7 @@ function checkSegment(seg, cwd, state) {
     const hit = escapeDecision(target, cwd, state.curDir);
     if (hit)
       return hit;
-    state.curDir = resolve12(state.curDir, expandLeadingVar(target));
+    state.curDir = resolve13(state.curDir, expandLeadingVar(target));
     return null;
   }
   const isFactoryCli = (cmd === "node" || cmd === "bun") && words.find((w, idx) => idx > 0 && !w.startsWith("-"))?.endsWith("factory.mjs");
@@ -8808,7 +10004,7 @@ function checkSegment(seg, cwd, state) {
   }
   return null;
 }
-function bashEscape(script, cwd, startDir = resolve12(cwd)) {
+function bashEscape(script, cwd, startDir = resolve13(cwd)) {
   const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
@@ -8852,7 +10048,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve12(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
+  return rawTargets(tool, args).map((p) => resolve13(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
 }
 function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -8893,7 +10089,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   }
   return null;
 }
-function main14(_argv) {
+function main15(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -8993,12 +10189,12 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main15
+  main: () => main16
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join16 } from "node:path";
+import { join as join17 } from "node:path";
 function hasTimestamp(value) {
   return typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.length > 0;
 }
@@ -9111,14 +10307,14 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main15(_argv) {
+async function main16(_argv) {
   try {
     await run4();
   } catch {}
 }
-var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join16(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join17(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
-  return join16(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
+  return join17(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
@@ -9128,13 +10324,13 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main16
+  main: () => main17
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
 import { readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
 import { rm as rm4 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname9, extname as extname6, join as join17 } from "node:path";
+import { basename as basename9, dirname as dirname10, extname as extname7, join as join18 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 function block(reason) {
   process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, maxReason) })}
@@ -9194,7 +10390,7 @@ async function blockOnce(statePath, session, keys, reason) {
   const hash = blockHash(session, keys);
   if (readHash(statePath) === hash)
     return;
-  await import_write_file_atomic6.default(statePath, `${hash}
+  await import_write_file_atomic7.default(statePath, `${hash}
 `, { mode: 384 });
   block(reason);
 }
@@ -9217,10 +10413,10 @@ async function run5() {
   if (await waiterPid(resolved) === null) {
     if (await recentWaiterExit(resolved))
       return;
-    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join17(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
+    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join18(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
     return;
   }
-  const sweep = spawnSync3(process.execPath, [join17(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
+  const sweep = spawnSync3(process.execPath, [join18(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0)
     return;
   const { findings } = JSON.parse(sweep.stdout);
@@ -9231,17 +10427,17 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main16(_argv) {
+async function main17(_argv) {
   try {
     await run5();
   } catch {}
 }
-var import_write_file_atomic6, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join17(dirname9(file), `${basename8(file, extname6(file))}-stop-hook.hash`);
+var import_write_file_atomic7, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join18(dirname10(file), `${basename9(file, extname7(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
-  import_write_file_atomic6 = __toESM(require_lib(), 1);
-  lifecycle = dirname9(fileURLToPath4(import.meta.url));
+  import_write_file_atomic7 = __toESM(require_lib(), 1);
+  lifecycle = dirname10(fileURLToPath4(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);
   skippedStaleBlockedClasses = new Set(["user-decision", "approval", "outside-action", "external-wait"]);
@@ -9251,12 +10447,12 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main17,
+  main: () => main18,
   parseGhPrCommand: () => parseGhPrCommand
 });
-import { execFileSync as execFileSync6 } from "node:child_process";
+import { execFileSync as execFileSync7 } from "node:child_process";
 import { readFileSync as readFileSync6 } from "node:fs";
-import { basename as basename9 } from "node:path";
+import { basename as basename10 } from "node:path";
 function parseSegment(segment) {
   const tokens = tokenizeShell(segment).filter((tok) => !tok.redirect && !tok.skip);
   let i = 0;
@@ -9270,7 +10466,7 @@ function parseSegment(segment) {
   }
   if (i + 2 >= tokens.length)
     return null;
-  if (basename9(tokens[i].value) !== "gh")
+  if (basename10(tokens[i].value) !== "gh")
     return null;
   if (tokens[i + 1].value !== "pr")
     return null;
@@ -9389,7 +10585,7 @@ function viewPr(cwd, ref, repo) {
     args.push("--repo", repo);
   args.push("--json", "number,title,url");
   try {
-    const raw = execFileSync6("gh", args, {
+    const raw = execFileSync7("gh", args, {
       cwd,
       encoding: "utf8",
       timeout: 1e4,
@@ -9490,7 +10686,7 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main17(_argv) {
+async function main18(_argv) {
   try {
     await run6();
   } catch {}
@@ -9540,6 +10736,7 @@ var commands2 = {
   write: () => Promise.resolve().then(() => (init_tasks(), exports_tasks)),
   owner: () => Promise.resolve().then(() => (init_owner(), exports_owner)),
   broker: () => Promise.resolve().then(() => (init_broker(), exports_broker)),
+  result: () => Promise.resolve().then(() => (init_result(), exports_result)),
   reconcile: () => Promise.resolve().then(() => (init_reconcile(), exports_reconcile)),
   serve: () => Promise.resolve().then(() => (init_serve(), exports_serve)),
   worktree: () => Promise.resolve().then(() => (init_worktree(), exports_worktree)),
@@ -9559,7 +10756,7 @@ var hooks = {
   stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
   "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
-var usage10 = `Run a factory command.
+var usage11 = `Run a factory command.
 
 Usage: node factory.mjs COMMAND [ARGS]
 
@@ -9569,6 +10766,7 @@ Commands:
                             Claim, release, or inspect the factory owner lock
   broker wait|emit|cursor|armed
                             Wait for events, emit them, read the cursor, check the waiter
+  result publish|apply      Validate/publish a worker result or apply it to a task
   reconcile FILE            Sweep a factory file and print findings
   serve                     Serve the dashboard
   worktree create|delete|path
@@ -9597,10 +10795,10 @@ Commands:
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main18(argv) {
+async function main19(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
-    (name === undefined ? console.error : console.log)(usage10);
+    (name === undefined ? console.error : console.log)(usage11);
     process.exitCode = name === undefined ? 2 : 0;
     return;
   }
@@ -9637,10 +10835,10 @@ async function main18(argv) {
   if (!load) {
     console.error(`Unknown command "${name}".
 
-${usage10}`);
+${usage11}`);
     process.exitCode = 2;
     return;
   }
   await (await load()).main(rest);
 }
-await main18(process.argv.slice(2));
+await main19(process.argv.slice(2));

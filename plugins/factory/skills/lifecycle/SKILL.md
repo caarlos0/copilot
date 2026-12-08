@@ -1039,8 +1039,21 @@ worker still uses.
 
 The result file is evidence. The event is the notification. It wakes the
 factory within milliseconds. A file change alone wakes the factory on every
-write, including the factory's own writes. A worker emits after the atomic
-write, so the factory never reads a result that is not there yet:
+write, including the factory's own writes. Prefer `factory.mjs result publish`
+to validate a draft JSON file, atomically replace the recorded result file in
+the state directory, and emit `worker.result` (plus `worker.blocked` on a
+blocker or `pr.merged` on a PR landing) in one command:
+
+```sh
+node factory.mjs result publish /abs/state/owner.repo-factory.json --task issue-42 \
+  --role implementation --input "$TMPDIR/issue-42-implementation-result.json"
+node factory.mjs result publish /abs/state/owner.repo-factory.json --rule nightly-backlog \
+  --role backlog --input "$TMPDIR/nightly-backlog-result.json"
+```
+
+Pass `--dry-run` to validate and run read-only Git checks without writing files
+or emitting events. Legacy `factory.mjs broker emit` commands stay compatible
+for existing briefs and unrelated event types:
 
 ```sh
 node factory.mjs broker emit /abs/state/owner.repo-factory.json worker.result --task issue-42 \
@@ -1092,8 +1105,12 @@ A result file is cumulative and replaced atomically at each milestone:
 {
   "task": "issue-42", "role": "implementation", "updated_at": "ISO 8601 with timezone",
   "outcome": "working|waiting|complete|blocked", "feedback_id": "current ID or null",
-  "verdict": "implement|already-fixed|duplicate|invalid|blocked",
+  "verdict": "implement|already-fixed|duplicate|invalid|null",
+  "review_disposition": "findings|clean|noop|skipped|failed|null",
+  "resolution_hint": "already-fixed|completed|null",
+  "worker_fixable": false,
   "summary": "...", "pr": "URL or null", "head": "full SHA or null",
+  "merge_commit": "full SHA or null",
   "review": { "id": null, "url": null, "event": null, "commit": null },
   "merge_authorization": null, "merged": false, "blocker": null,
   "evidence": { "reproduction": "", "checks": "", "pushed": false, "gaps": "" }
@@ -1106,9 +1123,15 @@ workers (`backlog`, `improve`) keep these top-level keys alongside their rule
 fields (`issues` and `candidates` for `backlog`; `format`, `window`, `previous`,
 `change`, and `findings` for `improve`).
 
-`verdict` is for investigation. `review` is for a published review. Keep it
+`verdict` is for investigation. `review_disposition` is the explicit review
+outcome (`findings`, `clean`, `noop`, `skipped`, `failed`); `skipped` and
+`failed` mirror summary without marking the head reviewed. `resolution_hint`
+(`already-fixed` or `completed`) marks an explicit no-work implementation
+resolution. Set `worker_fixable: true` on a blocker that a worker can fix so
+`result apply` keeps the task in its current state. `merge_commit` is required
+on a `merged: true` PR landing. `review` is for a published review. Keep it
 null if no review was posted. A clean `cross-model-review` result can be
-`NOOP`. Record its head and evidence. Do not invent a GitHub approval.
+`noop`. Record its head and evidence. Do not invent a GitHub approval.
 `merge_authorization` reports a head-specific Lever landing decision, not a
 new grant. Require actual check results, full SHAs, the push state, and the
 gaps (unrun or failed checks and denied operations). Never accept "done"
@@ -1661,12 +1684,17 @@ Rules:
    you. `wait` refuses to start with stdout sent to a file or `/dev/null`.
    The guard hook denies the other forms.
 4. Use the tool's completion notification to resume. Reconcile dashboard
-   direction first, then handle each event in order. For a `worker.result`,
-   read the result file named in `data.result`. Verify its feedback ID and
-   evidence, mirror it with `factory.mjs write`, then write the state change.
-   The event is a hint. The result file and Git are the evidence. For
-   `worker.renamed` events, treat them as hints, coalesce by task and role, and
-   run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`
+   direction first, then handle each event in order. For a task `worker.result`
+   (or an `unprocessed-result` reconcile finding), run
+   `node factory.mjs result apply FACTORY_FILE --task ID --role ROLE` (or add
+   `--dry-run` to preview). It reads the saved result file from disk, verifies
+   feedback, launch/replay fences, and live Git/GitHub evidence, mirrors
+   `summary`/`summary_at`, and applies the transition in one revision-fenced
+   write. Handle rule results (`backlog`, `improve`), feedback acknowledgment,
+   Rex panes, and landing authority separately (`result apply` is task-only and
+   never touches Rex or grants). The event is a hint. The result file and Git
+   are the evidence. For `worker.renamed` events, treat them as hints, coalesce
+   by task and role, and run `node factory.mjs worker rename FACTORY_FILE --task ID --role ROLE`
    without `--name` so it uses the current persisted name and verified IDs from
    the factory file, not event `pane` or `window`. If it returns `deferred`
    (exit 0), retain only the latest deferred item per task and role and retry
