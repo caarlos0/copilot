@@ -897,7 +897,7 @@ Run options:
   --updated-at VALUE    Explicit run timestamp (ISO 8601 with timezone)
   --source NAME         Source of the events that this write emits to the broker (default coordinator;
                         task.moved, task.updated, feedback.pending). The factory waits with
-                        --exclude-source coordinator, so its own writes do not wake it
+                        broker wait --coordinator (which excludes coordinator), so its own writes do not wake it
 
 Task options:
   --task ID             Task ID. Required to change a task

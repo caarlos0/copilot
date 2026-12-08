@@ -83,11 +83,21 @@ export function ownsLock(file: string | null, sessionId: string | null) {
   return Boolean(file && sessionId && lockSession(lockPath(file)) === sessionId);
 }
 
+export function isCoordinatorForFile(
+  file: string | null,
+  sessionId: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.FACTORY_COORDINATOR === "0") return false;
+  if (env.FACTORY_COORDINATOR === "1") return true;
+  return sessionId !== null && ownsLock(file, sessionId);
+}
+
 export function isCoordinator(input: HookInput, env: NodeJS.ProcessEnv = process.env) {
   if (env.FACTORY_COORDINATOR === "0") return false;
   if (env.FACTORY_COORDINATOR === "1") return true;
   const sessionId = hookSession(input);
-  return sessionId !== null && ownsLock(factoryFile(input?.cwd ?? process.cwd(), env), sessionId);
+  return sessionId !== null && isCoordinatorForFile(factoryFile(input?.cwd ?? process.cwd(), env), sessionId, env);
 }
 
 // True when the session belongs to a factory worker: launcher env vars (which
@@ -111,7 +121,7 @@ export function hooksInactive(file: string, env: NodeJS.ProcessEnv = process.env
   if (env.FACTORY_COORDINATOR === "0") return "FACTORY_COORDINATOR=0 turns the hooks off";
   if (env.FACTORY_COORDINATOR === "1") return null;
   const owner = lockSession(lock);
-  if (!owner) return `${lock} records no Copilot session. Write owner.json with copilot_session.`;
+  if (!owner) return `${lock} records no Copilot session. Run factory.mjs owner claim ${file} if you own this lock.`;
   const session = env.COPILOT_AGENT_SESSION_ID;
   return session && session !== owner ? `${lock} records session ${owner}, not this session ${session}` : null;
 }

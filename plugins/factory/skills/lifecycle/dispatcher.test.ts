@@ -17,6 +17,7 @@ async function directory(t: TestContext) {
 // Each command answers with its own module's text, so a wrong route fails here.
 const commands: [string[], number, RegExp][] = [
   [["write", "--help"], 0, /Create or update a factory\.json/],
+  [["owner", "--help"], 0, /Manage the owner lock/],
   [["broker", "--help"], 0, /Factory event broker/],
   [["reconcile"], 1, /Usage: node factory\.mjs reconcile/],
   [["serve", "--help"], 0, /Serve the factory dashboard/],

@@ -29,6 +29,7 @@ const maxTimer = 2 ** 31 - 1;
 const maxLine = 64 * 1024;
 const reconcileEvery = "5m";
 const reconcileMs = 5 * 60_000;
+export const coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "improve", "stops"] as const;
 const workerOutcomes = ["working", "waiting", "complete", "blocked"];
 const attentionKinds = ["permission", "sandbox-bypass", "ask-user", "other"];
 const maxAttentionText = 2000;
@@ -525,8 +526,8 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
 
 const usage = `Factory event broker: a durable event log that only grows, with a waiter that wakes at once.
 
-Usage: node factory.mjs broker wait FACTORY_FILE [--since CURSOR] [--timeout SECONDS]
-                                  [--exclude-source SOURCE ...] [--due]
+Usage: node factory.mjs broker wait FACTORY_FILE [--coordinator] [--no-due] [--since CURSOR]
+                                  [--timeout SECONDS] [--exclude-source SOURCE ...] [--due]
        node factory.mjs broker emit FACTORY_FILE TYPE [--task ID] [--source SOURCE] [--data JSON]
        node factory.mjs broker cursor FACTORY_FILE
        node factory.mjs broker armed FACTORY_FILE
@@ -537,6 +538,10 @@ byte offset in the log. Events are notifications. The factory JSON file stays th
 wait    Waits until an event exists after the cursor, prints {"events":[...],"cursor":"N"},
         and exits. Give the printed cursor to the next wait. Then no event is lost between calls.
         Without --since, wait starts at the current end of the log ("cursor" prints that end).
+        --coordinator applies the coordinator preset: excludes sources coordinator, attention,
+        reconcile, improve, and stops (unioned with any --exclude-source), and enables --due.
+        --no-due disables both rule.due and reconcile.due, even with --coordinator or --due.
+        Use --no-due when no backlog slot is free for a scheduled rule.
         --exclude-source skips events from a source (repeatable), so the factory ignores its
         own writes. Skipped events still advance the cursor.
         --timeout S exits 0 with "events":[] and "timeout":true after S seconds.
@@ -615,6 +620,8 @@ export async function main(argv: string[]) {
         timeout: { type: "string" },
         "exclude-source": { type: "string", multiple: true },
         due: { type: "boolean" },
+        coordinator: { type: "boolean" },
+        "no-due": { type: "boolean" },
         task: { type: "string" },
         source: { type: "string" },
         data: { type: "string" },
@@ -629,6 +636,9 @@ export async function main(argv: string[]) {
     const [name, file, ...args] = positionals;
     if (!["wait", "emit", "cursor", "armed"].includes(name)) throw new Error(`Unknown command ${name}.`);
     if (!file) throw new Error("A factory FILE is required.");
+    if (name !== "wait" && (values.coordinator || values["no-due"])) {
+      throw new Error("--coordinator and --no-due can only be used with wait.");
+    }
     command = name;
     factory = file;
     if (command === "emit") {
@@ -645,11 +655,15 @@ export async function main(argv: string[]) {
         if (values.since !== undefined && !/^\d+$/.test(values.since)) throw new Error("--since must be a cursor printed by wait or cursor.");
         const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
         if (timeout !== undefined && !(timeout > 0)) throw new Error("--timeout must be a positive number of seconds.");
+        const explicitExclude = values["exclude-source"] ?? [];
+        const exclude = values.coordinator
+          ? [...new Set([...coordinatorExcludeSources, ...explicitExclude])]
+          : explicitExclude;
         waitOptions = {
           since: values.since === undefined ? undefined : Number(values.since),
           timeout,
-          exclude: values["exclude-source"] ?? [],
-          due: values.due === true,
+          exclude,
+          due: values["no-due"] !== true && (values.due === true || values.coordinator === true),
         };
       }
     }

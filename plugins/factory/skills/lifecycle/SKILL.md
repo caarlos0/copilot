@@ -183,16 +183,15 @@ filename-safe key. Do not add dates, run IDs, or session IDs to the name.
 [factory.example.json](factory.example.json) shows the shape. Use it as a
 shape only, not as real data.
 
-Allow one factory agent for each project. Claim it with an atomic `mkdir` of
-`<project>-factory.lock` in the state directory. Before your first turn ends,
-write `owner.json` inside it with `copilot_session` (your session ID, from
-`$COPILOT_AGENT_SESSION_ID`), `rex_session`, `pane`, `claimed_at` and
-`purpose`. The stop hook and coordinator guard rules activate only for the session
-recorded there; the guard's relative-path escape rule also runs for factory workers. A lock without `copilot_session` leaves the coordinator hooks off, and
-`factory.mjs reconcile` reports `hooks-inactive`. If the lock exists, verify its owner
-and send new work to that factory. Do not start a second writer. Reclaim a lock
-only after you verify that the owner stopped. If you are not sure, stop and
-report the blocker. Release only your own lock when the factory stops.
+Allow one factory agent for each project. Claim the lock before your first turn ends with:
+
+```sh
+node factory.mjs owner claim "$FILE" --purpose "Run the factory for owner/repo"
+```
+
+The command creates `<project>-factory.lock` (mode 0700) beside `$FILE` and writes `owner.json` (mode 0600) with `copilot_session` (from `--session` or `$COPILOT_AGENT_SESSION_ID`), `rex_session` (from `--rex-session` or `$REX_SESSION`), `pane` (from `--pane` or `$REX_BLOCK`), `claimed_at`, and `purpose`. Running `owner claim` again for the same session refreshes `claimed_at` and preserves omitted metadata. Check lock and hook status with `node factory.mjs owner status "$FILE"`, which prints `{"claimed":bool,"owner":record|null,"hooks_active":bool}`. `hooks_active` reports whether coordinator gating applies to this caller for `$FILE` (via `COPILOT_AGENT_SESSION_ID` and `FACTORY_COORDINATOR=0|1`); it does not verify hook installation or owner liveness. The stop hook and coordinator guard rules activate only for the session recorded in the lock; the guard's relative-path escape rule also runs for factory workers. A lock without `copilot_session` leaves the coordinator hooks off, and `factory.mjs reconcile` reports `hooks-inactive`.
+
+`owner claim` and `owner release` fail closed on foreign, incomplete, malformed, or stale locks and never auto-takeover. If a lock exists, verify its owner and send new work to that factory. Do not start a second writer. Recover a stale lock manually only after you verify that the owner stopped. If a crashed `owner` command leaves `<lock>.op.lock`, verify that no `factory.mjs owner` command is running before removing it. If you are not sure, stop and report the blocker. Release your own lock when the factory stops with `node factory.mjs owner release "$FILE"`. Do not mix manual lock edits with active `owner` commands.
 
 All writes use `factory.mjs write`, including operator changes through the dashboard.
 Resolve it beside this loaded skill and run it with Node. Never
@@ -367,9 +366,9 @@ leave work undone. Treat each finding as unfinished work:
   appears.
 - `hooks-inactive`: the owner lock exists but the stop and guard hooks would not
   run for your session (the lock records no `copilot_session`, records another
-  session, or `FACTORY_COORDINATOR=0` is set). If you own the factory, rewrite
-  `owner.json` in the lock with your session ID (`$COPILOT_AGENT_SESSION_ID`).
-  Otherwise, report it.
+  session, or `FACTORY_COORDINATOR=0` is set). If you own this lock, run
+  `node factory.mjs owner claim FILE` to refresh your session ID. Never
+  overwrite another coordinator's lock. Otherwise, report it.
 - `unprocessed-result`: a `complete` result is newer than its task. Mirror and
   verify it now, then advance the task.
 - `branch-ahead`: the branch of an open task without an issue (it lands by local
@@ -657,8 +656,8 @@ is a search rule. It follows the same start, request, and queue-drain rules.
 2. An enabled `search` or `backlog` rule runs on start, on a user request, and
    in each queue-drain sweep when capacity is free. A rule with `every` also
    runs when due. This happens only while the factory is `active` and running.
-   `factory.mjs broker wait --due` returns a `rule.due` event (see "Receive worker
-   events"). A paused, blocked, or finished
+   `factory.mjs broker wait --coordinator` (which includes `--due`) returns a `rule.due` event (see "Receive worker
+   events"). Pass `--no-due` when no backlog slot is free. A paused, blocked, or finished
    factory runs no scheduled rule. A rule never runs when the factory is
    not running.
 3. For each due rule, first stamp it: `--rule ID --ran`. Do it before you
@@ -1582,10 +1581,10 @@ Do not poll. Find `factory.mjs` beside this loaded skill. Run one
 attached async command:
 
 ```sh
-node factory.mjs broker wait /abs/state/owner.repo-factory.json --since CURSOR \
-  --exclude-source coordinator --exclude-source attention --exclude-source improve \
-  --exclude-source stops --due
+node factory.mjs broker wait /abs/state/owner.repo-factory.json --coordinator --since CURSOR
 ```
+
+Add `--no-due` when no backlog slot is free so scheduled `rule.due` and `reconcile.due` events stay suppressed.
 
 It exits with `{"events":[...],"cursor":"N"}` when one event exists after
 the cursor. Each event has `id`, `at`, `type`, `task`, `source`, and `data`:
@@ -1616,18 +1615,25 @@ Rules:
    A wait with no `--since` starts at the end of the log. After a restart or a
    lost cursor, take a new `cursor` first, arm, then reconcile. Then no event
    falls between them.
-2. `--exclude-source coordinator` skips events from your own `factory.mjs write`
-   writes (the default source), so they never wake you. Skipped events still
-   advance the cursor. Dashboard events have source `dashboard` and always
-   wake you, even when every worker is blocked. `--exclude-source attention`
-   skips `attention.requested` and `attention.resolved`. Hooks emit them with
-   source `attention` for the dashboard. A session that waits for the user
-   is not work for you, so these events never wake you. `--exclude-source improve`
-   skips your own `improve.proposed` events, so a proposal never wakes you. The
-   user's `improve.decided` has source `dashboard` and always wakes you.
-   `--exclude-source stops` skips `stop.recorded` and `stop.dismissed`. `factory.mjs reconcile` and
-   `broker emit` write `stop.recorded`, and the dashboard writes `stop.dismissed`, for the dashboard and for the next sweep. A stop
-   never wakes you on its own. You see open stops as `stop` findings in the sweep.
+2. `--coordinator` excludes five event sources (`coordinator`, `attention`,
+   `reconcile`, `improve`, and `stops`) and enables `--due`. Skipped events
+   still advance the cursor.
+   - `coordinator`: skips events from your own `factory.mjs write` calls.
+     Dashboard events have source `dashboard` and always wake you, even when
+     every worker is blocked.
+   - `attention`: skips `attention.requested` and `attention.resolved` emitted
+     by hooks for the dashboard.
+   - `reconcile`: skips stored events emitted by `factory.mjs reconcile` (such
+     as `attention.resolved`). This is separate from the synthetic
+     `reconcile.due` event, which has source `broker` and still wakes you every
+     5 minutes while the run is `active` unless `--no-due` is set.
+   - `improve`: skips your own `improve.proposed` events. The user's
+     `improve.decided` has source `dashboard` and always wakes you.
+   - `stops`: skips `stop.recorded` and `stop.dismissed`. You see open stops as
+     `stop` findings in the sweep.
+   Add `--no-due` to disable both `rule.due` and `reconcile.due` (for example
+   when no backlog slot is free). Repeatable `--exclude-source` flags can still
+   be added and are unioned with the preset.
 3. Every turn of a non-finished factory ends with exactly one armed `wait`
    (async bash, latest cursor). Never end a turn without one: not after a
    notification, a merge, a test run, a tool completion, or a user message. Arm

@@ -1596,6 +1596,7 @@ var init_stops = __esm(() => {
 // plugins/factory/skills/lifecycle/broker.ts
 var exports_broker = {};
 __export(exports_broker, {
+  coordinatorExcludeSources: () => coordinatorExcludeSources,
   emit: () => emit,
   eventsFile: () => eventsFile,
   main: () => main2,
@@ -2082,6 +2083,8 @@ async function main2(argv) {
         timeout: { type: "string" },
         "exclude-source": { type: "string", multiple: true },
         due: { type: "boolean" },
+        coordinator: { type: "boolean" },
+        "no-due": { type: "boolean" },
         task: { type: "string" },
         source: { type: "string" },
         data: { type: "string" }
@@ -2098,6 +2101,9 @@ async function main2(argv) {
       throw new Error(`Unknown command ${name}.`);
     if (!file)
       throw new Error("A factory FILE is required.");
+    if (name !== "wait" && (values.coordinator || values["no-due"])) {
+      throw new Error("--coordinator and --no-due can only be used with wait.");
+    }
     command = name;
     factory = file;
     if (command === "emit") {
@@ -2118,11 +2124,13 @@ async function main2(argv) {
         const timeout = values.timeout === undefined ? undefined : Number(values.timeout);
         if (timeout !== undefined && !(timeout > 0))
           throw new Error("--timeout must be a positive number of seconds.");
+        const explicitExclude = values["exclude-source"] ?? [];
+        const exclude = values.coordinator ? [...new Set([...coordinatorExcludeSources, ...explicitExclude])] : explicitExclude;
         waitOptions = {
           since: values.since === undefined ? undefined : Number(values.since),
           timeout,
-          exclude: values["exclude-source"] ?? [],
-          due: values.due === true
+          exclude,
+          due: values["no-due"] !== true && (values.due === true || values.coordinator === true)
         };
       }
     }
@@ -2174,7 +2182,7 @@ async function recordRefusal(factory, { task, data }, error) {
     });
   } catch {}
 }
-var import_write_file_atomic2, maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), waiterExitFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter-exit.json`), waiterExitGraceMs = 30000, UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
+var import_write_file_atomic2, maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, coordinatorExcludeSources, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), waiterExitFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter-exit.json`), waiterExitGraceMs = 30000, UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
 var init_broker = __esm(() => {
   init_default_branch();
   init_factory_data();
@@ -2183,6 +2191,7 @@ var init_broker = __esm(() => {
   maxTimer = 2 ** 31 - 1;
   maxLine = 64 * 1024;
   reconcileMs = 5 * 60000;
+  coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "improve", "stops"];
   workerOutcomes = ["working", "waiting", "complete", "blocked"];
   attentionKinds = ["permission", "sandbox-bypass", "ask-user", "other"];
   changeKinds = ["rule", "limit", "budget", "process", "skill", "grant"];
@@ -2221,8 +2230,8 @@ var init_broker = __esm(() => {
   };
   usage2 = `Factory event broker: a durable event log that only grows, with a waiter that wakes at once.
 
-Usage: node factory.mjs broker wait FACTORY_FILE [--since CURSOR] [--timeout SECONDS]
-                                  [--exclude-source SOURCE ...] [--due]
+Usage: node factory.mjs broker wait FACTORY_FILE [--coordinator] [--no-due] [--since CURSOR]
+                                  [--timeout SECONDS] [--exclude-source SOURCE ...] [--due]
        node factory.mjs broker emit FACTORY_FILE TYPE [--task ID] [--source SOURCE] [--data JSON]
        node factory.mjs broker cursor FACTORY_FILE
        node factory.mjs broker armed FACTORY_FILE
@@ -2233,6 +2242,10 @@ byte offset in the log. Events are notifications. The factory JSON file stays th
 wait    Waits until an event exists after the cursor, prints {"events":[...],"cursor":"N"},
         and exits. Give the printed cursor to the next wait. Then no event is lost between calls.
         Without --since, wait starts at the current end of the log ("cursor" prints that end).
+        --coordinator applies the coordinator preset: excludes sources coordinator, attention,
+        reconcile, improve, and stops (unioned with any --exclude-source), and enables --due.
+        --no-due disables both rule.due and reconcile.due, even with --coordinator or --due.
+        Use --no-due when no backlog slot is free for a scheduled rule.
         --exclude-source skips events from a source (repeatable), so the factory ignores its
         own writes. Skipped events still advance the cursor.
         --timeout S exits 0 with "events":[] and "timeout":true after S seconds.
@@ -3415,7 +3428,7 @@ Run options:
   --updated-at VALUE    Explicit run timestamp (ISO 8601 with timezone)
   --source NAME         Source of the events that this write emits to the broker (default coordinator;
                         task.moved, task.updated, feedback.pending). The factory waits with
-                        --exclude-source coordinator, so its own writes do not wake it
+                        broker wait --coordinator (which excludes coordinator), so its own writes do not wake it
 
 Task options:
   --task ID             Task ID. Required to change a task
@@ -3538,10 +3551,553 @@ var init_tasks = __esm(() => {
   ];
 });
 
+// plugins/factory/skills/lifecycle/gate.ts
+import { spawnSync } from "node:child_process";
+import { readFileSync as readFileSync2 } from "node:fs";
+import { basename as basename5, dirname as dirname4, join as join5 } from "node:path";
+function factoryFile(cwd, env = process.env) {
+  if (env.FACTORY_FILE)
+    return env.FACTORY_FILE;
+  const remote = spawnSync("git", ["-C", cwd, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
+  const match = remote.status === 0 && remote.stdout.trim().match(/[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/);
+  return match ? stateFile(`${match[1]}.${match[2]}-factory.json`) : null;
+}
+function lockOwner2(lock) {
+  try {
+    const data = JSON.parse(read(join5(lock, "owner.json")) ?? "null");
+    if (data && typeof data === "object") {
+      const session = typeof data.copilot_session === "string" && data.copilot_session ? data.copilot_session : null;
+      const pane = typeof data.pane === "string" && data.pane ? data.pane : null;
+      if (session || pane)
+        return { session, pane };
+    }
+  } catch {}
+  const legacy = read(join5(lock, "owner"));
+  return {
+    session: legacy?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null,
+    pane: legacy?.match(/\bpane\s+(block:[\w-]+)/)?.[1] ?? null
+  };
+}
+function lockSession(lock) {
+  return lockOwner2(lock).session;
+}
+function readHookInput() {
+  try {
+    const parsed = JSON.parse(readFileSync2(0, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function findWorkerBySession(file, sessionId) {
+  try {
+    const factory = JSON.parse(read(file) ?? "null");
+    for (const task of factory?.tasks ?? []) {
+      for (const [role, worker] of Object.entries(task?.workers ?? {})) {
+        if (worker?.session === sessionId)
+          return { role, pane: worker.pane ?? undefined };
+      }
+    }
+    if ((factory?.rules ?? []).some((rule) => rule?.worker?.session === sessionId)) {
+      return { rule: true };
+    }
+  } catch {}
+  return null;
+}
+function ownsLock(file, sessionId) {
+  return Boolean(file && sessionId && lockSession(lockPath(file)) === sessionId);
+}
+function isCoordinatorForFile(file, sessionId, env = process.env) {
+  if (env.FACTORY_COORDINATOR === "0")
+    return false;
+  if (env.FACTORY_COORDINATOR === "1")
+    return true;
+  return sessionId !== null && ownsLock(file, sessionId);
+}
+function isCoordinator(input, env = process.env) {
+  if (env.FACTORY_COORDINATOR === "0")
+    return false;
+  if (env.FACTORY_COORDINATOR === "1")
+    return true;
+  const sessionId = hookSession(input);
+  return sessionId !== null && isCoordinatorForFile(factoryFile(input?.cwd ?? process.cwd(), env), sessionId, env);
+}
+function isWorker(input, env = process.env) {
+  if (env.FACTORY_COORDINATOR === "0")
+    return false;
+  if (env.FACTORY_TASK || env.FACTORY_ROLE)
+    return true;
+  const sessionId = hookSession(input);
+  if (typeof sessionId !== "string" || !sessionId)
+    return false;
+  const file = factoryFile(input?.cwd ?? process.cwd(), env);
+  return file ? findWorkerBySession(file, sessionId) !== null : false;
+}
+function hooksInactive(file, env = process.env) {
+  const lock = lockPath(file);
+  if (!read(join5(lock, "owner.json")) && !read(join5(lock, "owner")))
+    return null;
+  if (env.FACTORY_COORDINATOR === "0")
+    return "FACTORY_COORDINATOR=0 turns the hooks off";
+  if (env.FACTORY_COORDINATOR === "1")
+    return null;
+  const owner = lockSession(lock);
+  if (!owner)
+    return `${lock} records no Copilot session. Run factory.mjs owner claim ${file} if you own this lock.`;
+  const session = env.COPILOT_AGENT_SESSION_ID;
+  return session && session !== owner ? `${lock} records session ${owner}, not this session ${session}` : null;
+}
+var lockPath = (file) => join5(dirname4(file), `${basename5(file, ".json")}.lock`), read = (path) => {
+  try {
+    return readFileSync2(path, "utf8");
+  } catch {
+    return null;
+  }
+}, hookSession = (input) => input?.sessionId ?? input?.session_id ?? null;
+var init_gate = __esm(() => {
+  init_state_dir();
+});
+
+// plugins/factory/skills/lifecycle/owner.ts
+var exports_owner = {};
+__export(exports_owner, {
+  guardPath: () => guardPath,
+  main: () => main4
+});
+import { lstat, mkdir as mkdir2, readdir as readdir3, readFile as readFile6, rmdir, unlink } from "node:fs/promises";
+import { join as join6, resolve as resolve5 } from "node:path";
+import { parseArgs as parseArgs4 } from "node:util";
+function parseUUID(value, label) {
+  if (value === undefined || value === "") {
+    throw new UsageError2(`${label} is required. Pass --session UUID or set COPILOT_AGENT_SESSION_ID.`);
+  }
+  if (!UUID_RE.test(value)) {
+    throw new UsageError2(`${label} must be a valid Copilot session UUID.`);
+  }
+  return value.toLowerCase();
+}
+function optionalFlag(value, flag) {
+  if (value === undefined)
+    return;
+  if (value.trim() === "")
+    throw new UsageError2(`${flag} must not be empty.`);
+  return value;
+}
+function nonEmptyEnv(value) {
+  return value && value.trim() !== "" ? value : undefined;
+}
+async function resolveFactoryPath(file, allowMissingParent) {
+  try {
+    return { resolved: await resolveFactory(file), parentExists: true };
+  } catch (error) {
+    if (allowMissingParent && error.code === "ENOENT") {
+      return { resolved: resolve5(file), parentExists: false };
+    }
+    throw error;
+  }
+}
+async function withMutationGuard(lock, action) {
+  const guard = guardPath(lock);
+  const deadline = Date.now() + GUARD_WAIT_MS;
+  let acquired = false;
+  while (true) {
+    try {
+      await mkdir2(guard, { mode: 448 });
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST")
+        throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(`Owner mutation guard ${guard} is busy or stale. Verify that no factory.mjs owner command is running, then remove ${guard}.`);
+      }
+      await new Promise((done) => setTimeout(done, GUARD_RETRY_MS));
+    }
+  }
+  try {
+    return await action();
+  } finally {
+    if (acquired)
+      await rmdir(guard).catch(() => {});
+  }
+}
+function normalizeOwnerJson(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: "owner.json is not valid JSON" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "owner.json must be a JSON object" };
+  }
+  const data = parsed;
+  const fields = ["copilot_session", "rex_session", "pane", "claimed_at", "purpose"];
+  const record = {
+    copilot_session: null,
+    rex_session: null,
+    pane: null,
+    claimed_at: null,
+    purpose: null
+  };
+  for (const field of fields) {
+    const val = data[field];
+    if (val === undefined || val === null) {
+      record[field] = null;
+    } else if (typeof val === "string") {
+      record[field] = val === "" ? null : val;
+    } else {
+      return { ok: false, reason: `owner.json field "${field}" must be a string or null` };
+    }
+  }
+  return { ok: true, record };
+}
+function parseLegacyOwner(raw) {
+  const session = raw.match(/\bsession\s+([\w-]+)/)?.[1] ?? null;
+  const pane = raw.match(/\bpane\s+(block:[\w-]+)/)?.[1] ?? null;
+  if (!session && !pane)
+    return null;
+  return {
+    copilot_session: session,
+    rex_session: null,
+    pane,
+    claimed_at: null,
+    purpose: null
+  };
+}
+async function readRegularFile(path) {
+  const info = await lstat(path);
+  if (!info.isFile())
+    throw new Error(`${path} is not a regular file`);
+  return readFile6(path, "utf8");
+}
+async function inspectLock(lock) {
+  let info;
+  try {
+    info = await lstat(lock);
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return { state: "free" };
+    throw error;
+  }
+  if (!info.isDirectory()) {
+    return { state: "invalid", reason: `${lock} exists and is not a directory` };
+  }
+  const entries = (await readdir3(lock)).sort();
+  const unexpected = entries.filter((name) => !KNOWN_LOCK_FILES.has(name));
+  const hasJson = entries.includes("owner.json");
+  const hasLegacy = entries.includes("owner");
+  if (hasJson) {
+    let raw;
+    try {
+      raw = await readRegularFile(join6(lock, "owner.json"));
+    } catch (error) {
+      return { state: "malformed", entries, unexpected, reason: `cannot read owner.json: ${error.message}` };
+    }
+    const parsed = normalizeOwnerJson(raw);
+    if (!parsed.ok) {
+      return { state: "malformed", entries, unexpected, reason: parsed.reason };
+    }
+    return { state: "claimed", entries, unexpected, hasJson, hasLegacy, record: parsed.record };
+  }
+  if (hasLegacy) {
+    let raw;
+    try {
+      raw = await readRegularFile(join6(lock, "owner"));
+    } catch (error) {
+      return { state: "malformed", entries, unexpected, reason: `cannot read legacy owner: ${error.message}` };
+    }
+    const record = parseLegacyOwner(raw);
+    if (!record) {
+      return { state: "malformed", entries, unexpected, reason: "legacy owner file records no session or pane" };
+    }
+    return { state: "claimed", entries, unexpected, hasJson, hasLegacy, record };
+  }
+  return { state: "incomplete", entries, unexpected, reason: `${lock} has no owner metadata` };
+}
+function sameSession(recorded, session) {
+  return recorded !== null && recorded.toLowerCase() === session;
+}
+function assertOwnedForMutation(lock, inspected, session) {
+  if (inspected.state === "invalid" || inspected.state === "incomplete" || inspected.state === "malformed") {
+    throw new Error(`Lock ${lock} cannot be modified (${inspected.reason}). Verify the owner stopped and recover the lock manually.`);
+  }
+  if (inspected.state === "free") {
+    throw new Error(`Lock ${lock} does not exist.`);
+  }
+  if (!inspected.record.copilot_session) {
+    throw new Error(`Lock ${lock} records no copilot_session. Verify the owner stopped and recover the lock manually.`);
+  }
+  if (!sameSession(inspected.record.copilot_session, session)) {
+    throw new Error(`Lock ${lock} is owned by session ${inspected.record.copilot_session}, not ${session}. Verify the owner stopped before manual recovery.`);
+  }
+  return inspected;
+}
+async function runClaim({ file, session, rexSession, pane, purpose, dryRun, env }) {
+  const { resolved } = await resolveFactoryPath(file, false);
+  const lock = lockPath(resolved);
+  const effectiveRex = rexSession ?? nonEmptyEnv(env.REX_SESSION);
+  const effectivePane = pane ?? nonEmptyEnv(env.REX_BLOCK);
+  const buildRecord = (existing) => ({
+    copilot_session: session,
+    rex_session: effectiveRex ?? existing?.rex_session ?? null,
+    pane: effectivePane ?? existing?.pane ?? null,
+    claimed_at: new Date().toISOString(),
+    purpose: purpose ?? existing?.purpose ?? null
+  });
+  if (dryRun) {
+    const inspected = await inspectLock(lock);
+    if (inspected.state === "free") {
+      return { action: "claim", dry_run: true, changed: false, lock, owner: buildRecord() };
+    }
+    const owned = assertOwnedForMutation(lock, inspected, session);
+    return { action: "refresh", dry_run: true, changed: false, lock, owner: buildRecord(owned.record) };
+  }
+  return withMutationGuard(lock, async () => {
+    let created = false;
+    try {
+      await mkdir2(lock, { mode: 448 });
+      created = true;
+    } catch (error) {
+      if (error.code !== "EEXIST")
+        throw error;
+    }
+    if (created) {
+      const owner = buildRecord();
+      try {
+        await import_write_file_atomic4.default(join6(lock, "owner.json"), `${JSON.stringify(owner, null, 2)}
+`, { mode: 384 });
+      } catch (error) {
+        await rmdir(lock).catch(() => {});
+        throw error;
+      }
+      return { action: "claim", dry_run: false, changed: true, lock, owner };
+    }
+    const inspected = await inspectLock(lock);
+    const owned = assertOwnedForMutation(lock, inspected, session);
+    const owner = buildRecord(owned.record);
+    await import_write_file_atomic4.default(join6(lock, "owner.json"), `${JSON.stringify(owner, null, 2)}
+`, { mode: 384 });
+    if (owned.hasLegacy) {
+      await unlink(join6(lock, "owner")).catch((error) => {
+        if (error.code !== "ENOENT")
+          throw error;
+      });
+    }
+    return { action: "refresh", dry_run: false, changed: true, lock, owner };
+  });
+}
+async function runRelease({ file, session, dryRun }) {
+  const { resolved, parentExists } = await resolveFactoryPath(file, true);
+  const lock = lockPath(resolved);
+  if (!parentExists) {
+    return { action: "release", dry_run: dryRun, changed: false, released: false, lock };
+  }
+  const checkRelease = (inspected) => {
+    if (inspected.state === "free")
+      return null;
+    const owned = assertOwnedForMutation(lock, inspected, session);
+    if (owned.unexpected.length > 0) {
+      throw new Error(`Lock ${lock} contains unexpected entries (${owned.unexpected.join(", ")}). Remove them manually before releasing.`);
+    }
+    return owned;
+  };
+  if (dryRun) {
+    const owned = checkRelease(await inspectLock(lock));
+    if (!owned)
+      return { action: "release", dry_run: true, changed: false, released: false, lock };
+    return { action: "release", dry_run: true, changed: false, released: false, lock, owner: owned.record };
+  }
+  return withMutationGuard(lock, async () => {
+    const owned = checkRelease(await inspectLock(lock));
+    if (!owned) {
+      return { action: "release", dry_run: false, changed: false, released: false, lock };
+    }
+    if (owned.hasLegacy) {
+      await unlink(join6(lock, "owner")).catch((error) => {
+        if (error.code !== "ENOENT")
+          throw error;
+      });
+    }
+    if (owned.hasJson) {
+      await unlink(join6(lock, "owner.json")).catch((error) => {
+        if (error.code !== "ENOENT")
+          throw error;
+      });
+    }
+    await rmdir(lock);
+    return { action: "release", dry_run: false, changed: true, released: true, lock, owner: owned.record };
+  });
+}
+async function runStatus(file, env) {
+  const { resolved } = await resolveFactoryPath(file, true);
+  const lock = lockPath(resolved);
+  const inspected = await inspectLock(lock);
+  if (inspected.state === "invalid") {
+    throw new Error(inspected.reason);
+  }
+  const claimed = inspected.state !== "free";
+  const owner = inspected.state === "claimed" ? inspected.record : null;
+  const callerSession = env.COPILOT_AGENT_SESSION_ID || null;
+  const hooks_active = isCoordinatorForFile(resolved, callerSession, env);
+  return { claimed, owner, hooks_active };
+}
+async function main4(argv, env = process.env) {
+  if (argv.length === 0) {
+    console.error(usage3);
+    process.exitCode = 2;
+    return;
+  }
+  if (argv[0] === "-h" || argv[0] === "--help") {
+    console.log(usage3);
+    process.exitCode = 0;
+    return;
+  }
+  const [verb, ...rest] = argv;
+  try {
+    if (verb === "claim") {
+      const { values, positionals } = parseArgs4({
+        args: rest,
+        options: {
+          help: { type: "boolean", short: "h" },
+          session: { type: "string" },
+          "rex-session": { type: "string" },
+          pane: { type: "string" },
+          purpose: { type: "string" },
+          "dry-run": { type: "boolean" }
+        },
+        strict: true,
+        allowPositionals: true
+      });
+      if (values.help) {
+        console.log(usage3);
+        process.exitCode = 0;
+        return;
+      }
+      if (positionals.length === 0)
+        throw new UsageError2("A factory FILE is required.");
+      if (positionals.length > 1)
+        throw new UsageError2(`Unexpected argument: ${positionals[1]}.`);
+      const file = positionals[0];
+      if (!file)
+        throw new UsageError2("A factory FILE is required.");
+      const session = parseUUID(values.session !== undefined ? values.session : env.COPILOT_AGENT_SESSION_ID, "Session ID");
+      const rexSession = optionalFlag(values["rex-session"], "--rex-session");
+      const pane = optionalFlag(values.pane, "--pane");
+      const purpose = optionalFlag(values.purpose, "--purpose");
+      const result = await runClaim({
+        file,
+        session,
+        rexSession,
+        pane,
+        purpose,
+        dryRun: values["dry-run"] === true,
+        env
+      });
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (verb === "release") {
+      const { values, positionals } = parseArgs4({
+        args: rest,
+        options: {
+          help: { type: "boolean", short: "h" },
+          session: { type: "string" },
+          "dry-run": { type: "boolean" }
+        },
+        strict: true,
+        allowPositionals: true
+      });
+      if (values.help) {
+        console.log(usage3);
+        process.exitCode = 0;
+        return;
+      }
+      if (positionals.length === 0)
+        throw new UsageError2("A factory FILE is required.");
+      if (positionals.length > 1)
+        throw new UsageError2(`Unexpected argument: ${positionals[1]}.`);
+      const file = positionals[0];
+      if (!file)
+        throw new UsageError2("A factory FILE is required.");
+      const session = parseUUID(values.session !== undefined ? values.session : env.COPILOT_AGENT_SESSION_ID, "Session ID");
+      const result = await runRelease({
+        file,
+        session,
+        dryRun: values["dry-run"] === true
+      });
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (verb === "status") {
+      const { values, positionals } = parseArgs4({
+        args: rest,
+        options: {
+          help: { type: "boolean", short: "h" }
+        },
+        strict: true,
+        allowPositionals: true
+      });
+      if (values.help) {
+        console.log(usage3);
+        process.exitCode = 0;
+        return;
+      }
+      if (positionals.length === 0)
+        throw new UsageError2("A factory FILE is required.");
+      if (positionals.length > 1)
+        throw new UsageError2(`Unexpected argument: ${positionals[1]}.`);
+      const file = positionals[0];
+      if (!file)
+        throw new UsageError2("A factory FILE is required.");
+      const result = await runStatus(file, env);
+      console.log(JSON.stringify(result));
+      return;
+    }
+    throw new UsageError2(`Unknown command "${verb}". Use claim, release, or status.`);
+  } catch (error) {
+    const err = error;
+    const isUsage = error instanceof UsageError2 || err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" || err.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" || err.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL";
+    console.error(isUsage ? `${err.message}
+Run with --help for usage.` : err.message);
+    process.exitCode = isUsage ? 2 : 1;
+  }
+}
+var import_write_file_atomic4, UUID_RE, KNOWN_LOCK_FILES, GUARD_WAIT_MS = 1000, GUARD_RETRY_MS = 10, UsageError2, guardPath = (lock) => `${lock}.op.lock`, usage3 = `Manage the owner lock of a factory.
+
+Usage: node factory.mjs owner claim FILE [--session UUID] [--rex-session ID] [--pane ID] [--purpose TEXT] [--dry-run]
+       node factory.mjs owner release FILE [--session UUID] [--dry-run]
+       node factory.mjs owner status FILE
+
+The owner lock is <owner.repo>-factory.lock beside FILE (mode 0700) with owner.json (mode 0600).
+Flags override COPILOT_AGENT_SESSION_ID, REX_SESSION, and REX_BLOCK.
+
+claim    Claim a free lock or refresh your own lock. Requires a valid Copilot session UUID.
+         Fails closed on foreign, incomplete, or malformed locks. Never steals stale locks.
+         On same-session refresh, preserves omitted metadata and updates claimed_at.
+release  Release your own lock. Succeeds without change when no lock exists.
+         Removes only known ownership files (owner, owner.json) and rmdir.
+status   Print {"claimed":bool,"owner":record|null,"hooks_active":bool}.
+         hooks_active reports whether coordinator hooks apply to this caller for FILE
+         (respecting FACTORY_COORDINATOR=0|1 and COPILOT_AGENT_SESSION_ID).
+
+--dry-run checks inputs and ownership without creating or modifying files or directories.
+If a crashed command leaves <lock>.op.lock, verify no owner command is running and remove it.
+Exit: 0 success, 1 conflict or operational error, 2 invalid usage.`;
+var init_owner = __esm(() => {
+  init_broker();
+  init_gate();
+  import_write_file_atomic4 = __toESM(require_lib(), 1);
+  UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  KNOWN_LOCK_FILES = new Set(["owner.json", "owner"]);
+  UsageError2 = class UsageError2 extends Error {
+  };
+});
+
 // plugins/factory/skills/lifecycle/attention.ts
 import { execFile } from "node:child_process";
-import { open as open3, readdir as readdir3, stat as stat5 } from "node:fs/promises";
-import { join as join5 } from "node:path";
+import { open as open3, readdir as readdir4, stat as stat5 } from "node:fs/promises";
+import { join as join7 } from "node:path";
 import { promisify } from "node:util";
 async function tailEvents(file, since, maxBytes = maxTailBytes) {
   let handle;
@@ -3579,19 +4135,19 @@ async function tailEvents(file, since, maxBytes = maxTailBytes) {
 async function lastEvent(session) {
   if (!/^[\w-]+$/.test(session))
     return null;
-  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
+  const events = await tailEvents(join7(sessionStateDirectory(), session, "events.jsonl"), Date.now(), tailBytes);
   const event = events.at(-1);
   return event ? { type: event.type, at: Date.parse(event.timestamp) } : null;
 }
 async function answerTimes(session, since) {
   if (!/^[\w-]+$/.test(session))
     return [];
-  const events = await tailEvents(join5(sessionStateDirectory(), session, "events.jsonl"), since);
+  const events = await tailEvents(join7(sessionStateDirectory(), session, "events.jsonl"), since);
   const askUser = new Set(events.filter(({ type, data }) => type === "tool.execution_start" && data?.toolName === "ask_user").map(({ data }) => data?.toolCallId));
   return events.filter(({ type, data }) => type === "permission.completed" || type === "tool.execution_complete" && askUser.has(data?.toolCallId)).map(({ timestamp }) => Date.parse(timestamp)).filter(Number.isFinite);
 }
 async function scanStamp(file, sessions = []) {
-  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join5(sessionStateDirectory(), session, "events.jsonl"))];
+  const paths = [eventsFile(file), ...sessions.filter((session) => /^[\w-]+$/.test(session)).map((session) => join7(sessionStateDirectory(), session, "events.jsonl"))];
   return (await Promise.all(paths.map(async (path) => {
     try {
       const { size, mtimeMs } = await stat5(path);
@@ -3737,10 +4293,10 @@ async function isCopilotPid(pid) {
 async function sessionWakeState(session) {
   if (!/^[\w-]+$/.test(session))
     return "stale";
-  const dir = join5(sessionStateDirectory(), session);
+  const dir = join7(sessionStateDirectory(), session);
   let entries;
   try {
-    entries = await readdir3(dir);
+    entries = await readdir4(dir);
   } catch (error) {
     if (errorCode2(error) === "ENOENT")
       return "stale";
@@ -3759,7 +4315,7 @@ async function sessionWakeState(session) {
   }
   if (!live)
     return "stale";
-  const logPath = join5(dir, "events.jsonl");
+  const logPath = join7(dir, "events.jsonl");
   let stamp;
   try {
     const { size, mtimeMs } = await stat5(logPath);
@@ -3868,106 +4424,6 @@ var init_attention = __esm(() => {
   wakeStateCache = new Map;
 });
 
-// plugins/factory/skills/lifecycle/gate.ts
-import { spawnSync } from "node:child_process";
-import { readFileSync as readFileSync2 } from "node:fs";
-import { basename as basename5, dirname as dirname4, join as join6 } from "node:path";
-function factoryFile(cwd, env = process.env) {
-  if (env.FACTORY_FILE)
-    return env.FACTORY_FILE;
-  const remote = spawnSync("git", ["-C", cwd, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
-  const match = remote.status === 0 && remote.stdout.trim().match(/[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/);
-  return match ? stateFile(`${match[1]}.${match[2]}-factory.json`) : null;
-}
-function lockOwner2(lock) {
-  try {
-    const data = JSON.parse(read(join6(lock, "owner.json")) ?? "null");
-    if (data && typeof data === "object") {
-      const session = typeof data.copilot_session === "string" && data.copilot_session ? data.copilot_session : null;
-      const pane = typeof data.pane === "string" && data.pane ? data.pane : null;
-      if (session || pane)
-        return { session, pane };
-    }
-  } catch {}
-  const legacy = read(join6(lock, "owner"));
-  return {
-    session: legacy?.match(/\bsession\s+([\w-]+)/)?.[1] ?? null,
-    pane: legacy?.match(/\bpane\s+(block:[\w-]+)/)?.[1] ?? null
-  };
-}
-function lockSession(lock) {
-  return lockOwner2(lock).session;
-}
-function readHookInput() {
-  try {
-    const parsed = JSON.parse(readFileSync2(0, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-function findWorkerBySession(file, sessionId) {
-  try {
-    const factory = JSON.parse(read(file) ?? "null");
-    for (const task of factory?.tasks ?? []) {
-      for (const [role, worker] of Object.entries(task?.workers ?? {})) {
-        if (worker?.session === sessionId)
-          return { role, pane: worker.pane ?? undefined };
-      }
-    }
-    if ((factory?.rules ?? []).some((rule) => rule?.worker?.session === sessionId)) {
-      return { rule: true };
-    }
-  } catch {}
-  return null;
-}
-function ownsLock(file, sessionId) {
-  return Boolean(file && sessionId && lockSession(lockPath(file)) === sessionId);
-}
-function isCoordinator(input, env = process.env) {
-  if (env.FACTORY_COORDINATOR === "0")
-    return false;
-  if (env.FACTORY_COORDINATOR === "1")
-    return true;
-  const sessionId = hookSession(input);
-  return sessionId !== null && ownsLock(factoryFile(input?.cwd ?? process.cwd(), env), sessionId);
-}
-function isWorker(input, env = process.env) {
-  if (env.FACTORY_COORDINATOR === "0")
-    return false;
-  if (env.FACTORY_TASK || env.FACTORY_ROLE)
-    return true;
-  const sessionId = hookSession(input);
-  if (typeof sessionId !== "string" || !sessionId)
-    return false;
-  const file = factoryFile(input?.cwd ?? process.cwd(), env);
-  return file ? findWorkerBySession(file, sessionId) !== null : false;
-}
-function hooksInactive(file, env = process.env) {
-  const lock = lockPath(file);
-  if (!read(join6(lock, "owner.json")) && !read(join6(lock, "owner")))
-    return null;
-  if (env.FACTORY_COORDINATOR === "0")
-    return "FACTORY_COORDINATOR=0 turns the hooks off";
-  if (env.FACTORY_COORDINATOR === "1")
-    return null;
-  const owner = lockSession(lock);
-  if (!owner)
-    return `${lock} records no Copilot session. Write owner.json with copilot_session.`;
-  const session = env.COPILOT_AGENT_SESSION_ID;
-  return session && session !== owner ? `${lock} records session ${owner}, not this session ${session}` : null;
-}
-var lockPath = (file) => join6(dirname4(file), `${basename5(file, ".json")}.lock`), read = (path) => {
-  try {
-    return readFileSync2(path, "utf8");
-  } catch {
-    return null;
-  }
-}, hookSession = (input) => input?.sessionId ?? input?.session_id ?? null;
-var init_gate = __esm(() => {
-  init_state_dir();
-});
-
 // plugins/factory/skills/lifecycle/proposals.ts
 async function scanProposals(file) {
   const proposals = new Map;
@@ -4013,14 +4469,14 @@ var init_proposals = __esm(() => {
 // plugins/factory/skills/lifecycle/reconcile.ts
 var exports_reconcile = {};
 __export(exports_reconcile, {
-  main: () => main4
+  main: () => main5
 });
 import { execFile as execFile2, execFileSync as execFileSync3 } from "node:child_process";
 import { existsSync as existsSync2 } from "node:fs";
-import { readFile as readFile6, stat as stat6 } from "node:fs/promises";
-import { dirname as dirname5, join as join7 } from "node:path";
+import { readFile as readFile7, stat as stat6 } from "node:fs/promises";
+import { dirname as dirname5, join as join8 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs as parseArgs4, promisify as promisify2 } from "node:util";
+import { parseArgs as parseArgs5, promisify as promisify2 } from "node:util";
 function isAncestor(cwd, branch) {
   try {
     git3(cwd, "merge-base", "--is-ancestor", "HEAD", branch);
@@ -4089,7 +4545,7 @@ async function quietMinutes(worker, resultTime) {
   return Math.floor((Date.now() - event.at) / 60000);
 }
 async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
-  const factory = JSON.parse(await readFile6(file, "utf8"));
+  const factory = JSON.parse(await readFile7(file, "utf8"));
   const directory = dirname5(file);
   const findings = [];
   const errors = [];
@@ -4133,7 +4589,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   };
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      const result = worker?.result ? await readJSON(join7(directory, worker.result)) : null;
+      const result = worker?.result ? await readJSON(join8(directory, worker.result)) : null;
       if (result?.outcome === "complete" && Date.parse(result.updated_at) > Date.parse(task.updated_at)) {
         findings.push({
           kind: "unprocessed-result",
@@ -4146,7 +4602,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
       } else {
         checkMissing(worker, { kind: "worker-missing", task: task.id, role, worktree: task.worktree?.path ?? null });
       }
-      const resultFile = worker?.result ? join7(directory, worker.result) : null;
+      const resultFile = worker?.result ? join8(directory, worker.result) : null;
       const resultTime = resultFile ? await stat6(resultFile).then(({ mtimeMs }) => mtimeMs, () => null) : null;
       const idle = await quietMinutes(worker, resultTime);
       if (idle !== null) {
@@ -4232,7 +4688,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   }
   for (const rule of factory.rules ?? []) {
     const worker = rule.worker;
-    const file = worker?.result ? join7(directory, worker.result) : null;
+    const file = worker?.result ? join8(directory, worker.result) : null;
     const result = file ? await readJSON(file) : null;
     const at = result && (Date.parse(result.updated_at) || (await stat6(file)).mtimeMs);
     const finished = result?.outcome === "complete" && (!rule.last_run_at || at > Date.parse(rule.last_run_at));
@@ -4270,7 +4726,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
     const { open: proposed, decided } = await scanProposals(await resolveFactory(file));
     const newest = (proposal) => ![...proposed, ...decided].some(({ result, at }) => result === proposal.result && Date.parse(at) > Date.parse(proposal.at));
     for (const proposal of decided.filter(newest)) {
-      const result = await readJSON(join7(directory, proposal.result));
+      const result = await readJSON(join8(directory, proposal.result));
       if (!result?.change || result.decision)
         continue;
       findings.push({
@@ -4315,9 +4771,9 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   findings.push(...missing);
   return { findings, errors };
 }
-async function main4(argv) {
+async function main5(argv) {
   try {
-    const { values, positionals } = parseArgs4({
+    const { values, positionals } = parseArgs5({
       args: argv,
       allowPositionals: true,
       options: {
@@ -4327,7 +4783,7 @@ async function main4(argv) {
       }
     });
     if (positionals.length !== 1)
-      throw new Error(usage3);
+      throw new Error(usage4);
     const duration = (flag) => {
       try {
         return intervalMs(values[flag]);
@@ -4341,7 +4797,7 @@ async function main4(argv) {
     process.exitCode = 1;
   }
 }
-var usage3 = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]", git3 = (cwd, ...args) => execFileSync3("git", ["-C", cwd, ...args], {
+var usage4 = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]", git3 = (cwd, ...args) => execFileSync3("git", ["-C", cwd, ...args], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "ignore"]
 }).trim(), factoryScript, closes, rexJSON = (...args) => JSON.parse(execFileSync3("rex", ["--autostart=false", ...args, "--json"], {
@@ -4358,7 +4814,7 @@ var init_reconcile = __esm(() => {
   init_proposals();
   init_state_dir();
   init_stops();
-  factoryScript = join7(dirname5(fileURLToPath(import.meta.url)), "factory.mjs");
+  factoryScript = join8(dirname5(fileURLToPath(import.meta.url)), "factory.mjs");
   closes = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)/gi;
   quietAfter = intervalMs("10m");
 });
@@ -4366,15 +4822,15 @@ var init_reconcile = __esm(() => {
 // plugins/factory/skills/lifecycle/session-metrics.ts
 var exports_session_metrics = {};
 __export(exports_session_metrics, {
-  main: () => main5,
+  main: () => main6,
   measureFile: () => measureFile,
   report: () => report
 });
 import { createReadStream } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join8, resolve as resolve5 } from "node:path";
+import { join as join9, resolve as resolve6 } from "node:path";
 import { createInterface } from "node:readline";
-import { parseArgs as parseArgs5 } from "node:util";
+import { parseArgs as parseArgs6 } from "node:util";
 async function measure(lines, from = null) {
   const tools = {};
   const calls = new Map;
@@ -4510,7 +4966,7 @@ async function report(entries, directory, activeSince = null) {
   const missing = [];
   for (const entry of entries) {
     try {
-      const metrics = await measureFile(join8(directory, entry.id, "events.jsonl"), from);
+      const metrics = await measureFile(join9(directory, entry.id, "events.jsonl"), from);
       if (from !== null && metrics.events === 0)
         continue;
       sessions.push({ id: entry.id, role: entry.role, task: entry.task, rule: entry.rule, ...metrics });
@@ -4526,18 +4982,18 @@ async function report(entries, directory, activeSince = null) {
   };
   return { ...window, totals: sum(sessions), missing, sessions };
 }
-async function main5(argv) {
+async function main6(argv) {
   let values;
   let positionals;
   try {
-    ({ values, positionals } = parseArgs5({
+    ({ values, positionals } = parseArgs6({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
         registry: { type: "string" },
         since: { type: "string" },
         "active-since": { type: "string" },
-        directory: { type: "string", default: join8(homedir3(), ".copilot", "session-state") }
+        directory: { type: "string", default: join9(homedir3(), ".copilot", "session-state") }
       },
       allowPositionals: true
     }));
@@ -4582,8 +5038,8 @@ Run with --help for usage.`);
     return;
   }
   try {
-    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve5(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
-    console.log(JSON.stringify(await report(entries, resolve5(values.directory), values["active-since"] ?? null), null, 2));
+    const entries = values.registry === undefined ? positionals.map((id) => ({ id })) : (await readSessions(resolve6(values.registry))).filter((entry) => values.since === undefined || entry.role === "factory" || Date.parse(entry.at) >= Date.parse(values.since));
+    console.log(JSON.stringify(await report(entries, resolve6(values.directory), values["active-since"] ?? null), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
@@ -4603,7 +5059,7 @@ var init_session_metrics = __esm(() => {
 
 // plugins/factory/skills/lifecycle/usage.ts
 import { stat as stat7 } from "node:fs/promises";
-import { join as join9 } from "node:path";
+import { join as join10 } from "node:path";
 function remember(file, entry) {
   cache.delete(file);
   cache.set(file, entry);
@@ -4755,7 +5211,7 @@ async function factoryUsage(data, directory, options) {
 }
 var maxLogBytes, refreshMs = 30000, readers = 4, maxCached = 1024, usdPerCredit = 0.01, usdOf = (credits) => credits === null ? null : Math.round(credits * usdPerCredit * 1e4) / 1e4, cache, reading, sessionUsage = (session, directory) => {
   const id = sessionID(session);
-  return id === null ? null : readLog(join9(directory, id, "events.jsonl"));
+  return id === null ? null : readLog(join10(directory, id, "events.jsonl"));
 };
 var init_usage = __esm(() => {
   init_session_metrics();
@@ -4768,15 +5224,15 @@ var init_usage = __esm(() => {
 // plugins/factory/skills/lifecycle/serve.ts
 var exports_serve = {};
 __export(exports_serve, {
-  main: () => main6
+  main: () => main7
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { lstat, mkdir as mkdir2, readFile as readFile7, readdir as readdir4, realpath as realpath4, rename, stat as stat8, unlink } from "node:fs/promises";
+import { lstat as lstat2, mkdir as mkdir3, readFile as readFile8, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
 import { homedir as homedir4, networkInterfaces } from "node:os";
-import { dirname as dirname6, extname as extname5, join as join10, resolve as resolve6 } from "node:path";
+import { dirname as dirname6, extname as extname5, join as join11, resolve as resolve7 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { parseArgs as parseArgs6 } from "node:util";
+import { parseArgs as parseArgs7 } from "node:util";
 import { gzipSync } from "node:zlib";
 function matchesImageSignature(buffer, mime) {
   if (mime === "image/png") {
@@ -4801,7 +5257,7 @@ function lanAddresses() {
 }
 async function persistedToken(path) {
   try {
-    const saved = (await readFile7(path, "utf8")).trim();
+    const saved = (await readFile8(path, "utf8")).trim();
     if (tokenPattern.test(saved))
       return saved;
   } catch (error) {
@@ -4809,14 +5265,14 @@ async function persistedToken(path) {
       throw error;
   }
   const token = randomBytes(24).toString("base64url");
-  await import_write_file_atomic4.default(path, `${token}
+  await import_write_file_atomic5.default(path, `${token}
 `, { mode: 384 });
   return token;
 }
 async function serve(argv) {
   let options;
   try {
-    options = parseArgs6({
+    options = parseArgs7({
       args: argv,
       options: {
         help: { type: "boolean", short: "h" },
@@ -4866,7 +5322,7 @@ To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
-  const checked = options.directory ? [resolve6(options.directory)] : candidates(homedir4());
+  const checked = options.directory ? [resolve7(options.directory)] : candidates(homedir4());
   let directories = [];
   async function resolveDirectories() {
     const found = [];
@@ -4888,8 +5344,8 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     if (!value || value.includes("\x00"))
       throw new HttpError(400, "A filename is required.");
     for (const { configured, directory } of directories) {
-      const candidate = resolve6(configured, folder, value);
-      if (dirname6(candidate) !== join10(directory, folder) && dirname6(candidate) !== join10(configured, folder)) {
+      const candidate = resolve7(configured, folder, value);
+      if (dirname6(candidate) !== join11(directory, folder) && dirname6(candidate) !== join11(configured, folder)) {
         throw new HttpError(403, "File must be directly inside the configured state directory.");
       }
       let target;
@@ -4900,7 +5356,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
           continue;
         throw error;
       }
-      if (dirname6(target) !== join10(directory, folder) || !(await stat8(target)).isFile()) {
+      if (dirname6(target) !== join11(directory, folder) || !(await stat8(target)).isFile()) {
         throw new HttpError(403, "File must be a regular file inside the state directory.");
       }
       return target;
@@ -4920,7 +5376,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const cached = parsed.get(target);
     if (cached?.tag === tag)
       return cached.data;
-    const data = JSON.parse(await readFile7(target, "utf8"));
+    const data = JSON.parse(await readFile8(target, "utf8"));
     try {
       validate(data);
     } catch (error) {
@@ -5019,7 +5475,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     if (cached?.mtimeMs === mtimeMs)
       return cached.names;
     const names = [];
-    for (const entry of await readdir4(directory, { withFileTypes: true })) {
+    for (const entry of await readdir5(directory, { withFileTypes: true })) {
       if (!entry.isFile() && !entry.isSymbolicLink() || !factoryFile2.test(entry.name) || entry.name.startsWith("."))
         continue;
       names.push(entry.name);
@@ -5100,7 +5556,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     send(response, 200, entry.gzip, type, { ...headers, "Content-Encoding": "gzip" });
   }
   async function sendAsset(request, response, name, type) {
-    const body = await readFile7(join10(assets, name));
+    const body = await readFile8(join11(assets, name));
     await sendBody(request, response, name, createHash2("sha1").update(body).digest("base64url"), () => body, type);
   }
   async function sendTagged(request, response, key, tag, body) {
@@ -5265,9 +5721,9 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
       throw new HttpError(400, "The uploaded file does not match its image type.");
     }
     const dir = attachmentsDirectory(target);
-    await mkdir2(dir, { recursive: true, mode: 448 });
+    await mkdir3(dir, { recursive: true, mode: 448 });
     const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
-    await import_write_file_atomic4.default(join10(dir, name), buffer, { mode: 384 });
+    await import_write_file_atomic5.default(join11(dir, name), buffer, { mode: 384 });
     return { name, type: mime, size: buffer.length };
   }
   async function deleteAttachment(request, file) {
@@ -5277,12 +5733,12 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     }
     const target = await localFile(file);
     await loadFactory(file);
-    const path = join10(attachmentsDirectory(target), body.name);
+    const path = join11(attachmentsDirectory(target), body.name);
     try {
-      const info = await lstat(path);
+      const info = await lstat2(path);
       if (!info.isFile())
         throw new HttpError(400, "Attachment must be a regular file.");
-      await unlink(path);
+      await unlink2(path);
       return { deleted: true };
     } catch (error) {
       if (errorCode3(error) === "ENOENT")
@@ -5324,7 +5780,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     for (const name of pending) {
       let info;
       try {
-        info = await lstat(join10(attDir, name));
+        info = await lstat2(join11(attDir, name));
       } catch (error) {
         if (errorCode3(error) === "ENOENT")
           throw new HttpError(400, "An uploaded image is no longer available. Upload it again.");
@@ -5336,8 +5792,8 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     const renamed = [];
     try {
       for (let index = 0;index < pending.length; index += 1) {
-        const from = join10(attDir, pending[index]);
-        const to = join10(attDir, `${id}-${index + 1}${extname5(pending[index])}`);
+        const from = join11(attDir, pending[index]);
+        const to = join11(attDir, `${id}-${index + 1}${extname5(pending[index])}`);
         await rename(from, to);
         renamed.push([from, to]);
       }
@@ -5494,7 +5950,7 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     return write(file, values);
   }
   const requireToken = !isLoopback(options.host);
-  const token = requireToken ? options.token ?? await persistedToken(join10(directories[0].directory, "dashboard-token")) : undefined;
+  const token = requireToken ? options.token ?? await persistedToken(join11(directories[0].directory, "dashboard-token")) : undefined;
   function allowedHosts(port) {
     const hosts = new Set;
     const add = (addr) => {
@@ -5648,7 +6104,7 @@ p{margin:0;color:#f87171}
         if (!name || !referenced) {
           throw new HttpError(403, "Artifact is not referenced by the selected factory.");
         }
-        send(response, 200, await readFile7(await briefFile(name)), "text/plain; charset=utf-8");
+        send(response, 200, await readFile8(await briefFile(name)), "text/plain; charset=utf-8");
       } else {
         throw new HttpError(404, "Not found.");
       }
@@ -5683,13 +6139,13 @@ p{margin:0;color:#f87171}
   }));
   process.on("SIGTERM", () => server.close());
 }
-function main6(argv) {
+function main7(argv) {
   return serve(argv).catch((error) => {
     console.error(errorMessage2(error));
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic4, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
+var import_write_file_atomic5, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode3 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
@@ -5703,7 +6159,7 @@ var init_serve = __esm(() => {
   init_stops();
   init_usage();
   init_state_dir();
-  import_write_file_atomic4 = __toESM(require_lib(), 1);
+  import_write_file_atomic5 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
   tokenPattern = /^[\w.~-]{16,}$/;
   pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
@@ -5725,13 +6181,13 @@ var init_serve = __esm(() => {
 // plugins/factory/skills/lifecycle/worktree.ts
 var exports_worktree = {};
 __export(exports_worktree, {
-  main: () => main7
+  main: () => main8
 });
 import { execFileSync as execFileSync4, spawn } from "node:child_process";
 import { existsSync as existsSync3, readFileSync as readFileSync3, realpathSync } from "node:fs";
 import { constants, homedir as homedir5 } from "node:os";
-import { basename as basename6, join as join11, resolve as resolve7 } from "node:path";
-import { parseArgs as parseArgs7 } from "node:util";
+import { basename as basename6, join as join12, resolve as resolve8 } from "node:path";
+import { parseArgs as parseArgs8 } from "node:util";
 function run2(cmd, args, cwd) {
   try {
     return execFileSync4(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -5762,7 +6218,7 @@ function listWorktrees(cwd) {
   return entries;
 }
 function readTemplate() {
-  const file = join11(process.env.COPILOT_HOME || join11(homedir5(), ".copilot"), "settings.json");
+  const file = join12(process.env.COPILOT_HOME || join12(homedir5(), ".copilot"), "settings.json");
   let settings;
   try {
     settings = JSON.parse(readFileSync3(file, "utf8"));
@@ -5787,7 +6243,7 @@ function context(cwd) {
 function templatePath({ repoPath, template }, name) {
   const fields = { repoPath, repo: basename6(repoPath), branch: name, branchSlug: name.replaceAll("/", "-") };
   const expanded = template.replace(/\{(repoPath|repo|branch|branchSlug)\}/g, (_, key) => fields[key]).replace(/^~(?=\/|$)/, homedir5());
-  return resolve7(repoPath, expanded);
+  return resolve8(repoPath, expanded);
 }
 function validName(cwd, name) {
   if (!name || name.startsWith("-") || !gitOk(cwd, "check-ref-format", "--branch", name) || /^@\{/.test(name)) {
@@ -5881,7 +6337,7 @@ function plan(argv) {
   const [args, command] = dash === -1 ? [argv, []] : [argv.slice(0, dash), argv.slice(dash + 1)];
   let parsed;
   try {
-    parsed = parseArgs7({
+    parsed = parseArgs8({
       args,
       allowPositionals: true,
       options: {
@@ -5898,10 +6354,10 @@ function plan(argv) {
   }
   const { values, positionals } = parsed;
   if (values.help)
-    return { out: usage4 };
+    return { out: usage5 };
   const [subcommand, name, ...rest] = positionals;
   if (!["create", "delete", "path"].includes(subcommand) || rest.length > 0)
-    throw new Fail("usage", usage4);
+    throw new Fail("usage", usage5);
   if (values["merged-pr"] !== undefined && subcommand !== "delete")
     throw new Fail("usage", "--merged-pr works only with delete.");
   if (command.length > 0 && subcommand !== "create")
@@ -5936,7 +6392,7 @@ function exitWith(error) {
 `);
   process.exit(CODES[code]);
 }
-function main7(argv) {
+function main8(argv) {
   let outcome;
   try {
     outcome = plan(argv);
@@ -5964,7 +6420,7 @@ function main7(argv) {
 `);
   }
 }
-var usage4 = `Usage:
+var usage5 = `Usage:
   node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
   node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
   node factory.mjs worktree path NAME
@@ -5996,7 +6452,7 @@ Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`, DEFAULT_TEMPL
   try {
     return realpathSync(path);
   } catch {
-    return resolve7(path);
+    return resolve8(path);
   }
 };
 var init_worktree = __esm(() => {
@@ -6016,10 +6472,10 @@ var init_worktree = __esm(() => {
 // plugins/factory/skills/lifecycle/worker-name.ts
 var exports_worker_name = {};
 __export(exports_worker_name, {
-  main: () => main8,
+  main: () => main9,
   workerName: () => workerName
 });
-import { parseArgs as parseArgs8 } from "node:util";
+import { parseArgs as parseArgs9 } from "node:util";
 function workerName({ role, ref, summary }) {
   const label = ROLES[role];
   if (!label)
@@ -6040,9 +6496,9 @@ function workerName({ role, ref, summary }) {
   const text = chars.length <= room ? chars.join("") : `${chars.slice(0, room - 1).join("").trimEnd()}…`;
   return `${id}: ${text}${suffix}`;
 }
-function main8(argv) {
+function main9(argv) {
   try {
-    const { values } = parseArgs8({
+    const { values } = parseArgs9({
       args: argv,
       options: { role: { type: "string" }, ref: { type: "string" }, summary: { type: "string" } },
       strict: true
@@ -6051,11 +6507,11 @@ function main8(argv) {
   } catch (error) {
     console.error(`${error.message}
 
-${usage5}`);
+${usage6}`);
     process.exit(1);
   }
 }
-var usage5 = `Usage:
+var usage6 = `Usage:
   node factory.mjs worker-name --role ROLE --ref REF [--summary TEXT]
 
 Prints the --name of a worker Copilot session: "<ref>: <summary> (<role>)".
@@ -6077,23 +6533,23 @@ var init_worker_name = __esm(() => {
 // plugins/factory/skills/lifecycle/shot.ts
 var exports_shot = {};
 __export(exports_shot, {
-  main: () => main9,
+  main: () => main10,
   parseShotArgs: () => parseShotArgs
 });
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
 import { copyFileSync, existsSync as existsSync4, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname7, join as join12, resolve as resolve8 } from "node:path";
+import { dirname as dirname7, join as join13, resolve as resolve9 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { parseArgs as parseArgs9 } from "node:util";
+import { parseArgs as parseArgs10 } from "node:util";
 function parseShotArgs(argv, env = process.env) {
-  const { values } = parseArgs9({
+  const { values } = parseArgs10({
     args: argv,
     options: {
       help: { type: "boolean", short: "h" },
       widths: { type: "string", default: "1280,390" },
       height: { type: "string", default: "900" },
-      data: { type: "string", default: join12(here, "factory.example.json") },
+      data: { type: "string", default: join13(here, "factory.example.json") },
       out: { type: "string", default: env.TMPDIR || tmpdir() },
       browser: { type: "string", default: env.CHROME }
     }
@@ -6112,7 +6568,7 @@ function findBrowser(requested) {
   return browsers.find((candidate) => candidate.startsWith("/") ? existsSync4(candidate) : spawnSync2("which", [candidate], { stdio: "ignore" }).status === 0);
 }
 function startServer(directory) {
-  const child = spawn2(process.execPath, [join12(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
+  const child = spawn2(process.execPath, [join13(here, "factory.mjs"), "serve", "--directory", directory, "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"]
   });
   const url = new Promise((ready, reject) => {
@@ -6123,7 +6579,7 @@ function startServer(directory) {
   });
   return { child, url };
 }
-async function main9(argv) {
+async function main10(argv) {
   let options;
   try {
     options = parseShotArgs(argv);
@@ -6134,7 +6590,7 @@ Run with --help for usage.`);
     return;
   }
   if (options.help) {
-    console.log(usage6);
+    console.log(usage7);
     return;
   }
   const browser = findBrowser(options.browser);
@@ -6143,25 +6599,25 @@ Run with --help for usage.`);
     process.exitCode = 1;
     return;
   }
-  const out = resolve8(options.out);
+  const out = resolve9(options.out);
   mkdirSync(out, { recursive: true });
-  const work = mkdtempSync(join12(out, "shot-"));
-  const state = join12(work, "state");
+  const work = mkdtempSync(join13(out, "shot-"));
+  const state = join13(work, "state");
   mkdirSync(state);
-  copyFileSync(resolve8(options.data), join12(state, "shot-factory.json"));
+  copyFileSync(resolve9(options.data), join13(state, "shot-factory.json"));
   const server = startServer(state);
   let failed = false;
   try {
     const url = await server.url;
     for (const width of options.widths) {
-      const png = join12(out, `dashboard-${width}.png`);
+      const png = join13(out, `dashboard-${width}.png`);
       rmSync(png, { force: true });
       const run = spawnSync2(browser, [
         "--headless=new",
         "--no-sandbox",
         "--disable-gpu",
         "--hide-scrollbars",
-        `--user-data-dir=${join12(work, "profile")}`,
+        `--user-data-dir=${join13(work, "profile")}`,
         `--window-size=${width},${options.height}`,
         "--virtual-time-budget=8000",
         `--screenshot=${png}`,
@@ -6184,7 +6640,7 @@ ${(run.stderr || "").trim().split(`
   if (failed)
     process.exitCode = 1;
 }
-var here, browsers, usage6 = `Screenshot the factory dashboard to PNG files.
+var here, browsers, usage7 = `Screenshot the factory dashboard to PNG files.
 
 Usage: node factory.mjs shot [--widths 1280,390] [--height 900] [--data FILE] [--out DIR] [--browser PATH]
 
@@ -6212,10 +6668,10 @@ var init_shot = __esm(() => {
 // plugins/factory/skills/lifecycle/pr-watch.ts
 var exports_pr_watch = {};
 __export(exports_pr_watch, {
-  main: () => main10
+  main: () => main11
 });
 import { execFile as execFile3, spawn as spawn3 } from "node:child_process";
-import { parseArgs as parseArgs10, promisify as promisify3 } from "node:util";
+import { parseArgs as parseArgs11, promisify as promisify3 } from "node:util";
 function usageError(message) {
   process.stderr.write(`pr-watch: ${message}
 ${USAGE}
@@ -6234,7 +6690,7 @@ function parseOptions(argv) {
     }
     return n;
   };
-  const { tokens } = parseArgs10({
+  const { tokens } = parseArgs11({
     args: argv,
     strict: false,
     allowPositionals: true,
@@ -6309,7 +6765,7 @@ function retryAt(text) {
   const seconds = after ? Number(after[1]) : reset ? Number(reset[1]) - Date.now() / 1000 : RETRY_AFTER;
   return new Date(Date.now() + Math.max(seconds, 1) * 1000).toISOString();
 }
-async function resolve9({ pr, repo }) {
+async function resolve10({ pr, repo }) {
   const args = ["pr", "view", ...pr ? [pr] : [], ...repo ? ["--repo", repo] : [], "--json", "number,url"];
   const { number, url } = JSON.parse(await gh(args));
   const { hostname, pathname } = new URL(url);
@@ -6528,7 +6984,7 @@ async function watch2(opts) {
     for (;; ) {
       let fetched = null;
       try {
-        target ??= await resolve9(opts);
+        target ??= await resolve10(opts);
         if (listener === undefined) {
           listener = target.host === "github.com" ? new Listener(target.url, EVENTS_BY_MODE[opts.mode]) : null;
           await listener?.until(() => listener.attached, Math.min(deadline - Date.now(), SAFETY_CHECK));
@@ -6578,7 +7034,7 @@ async function watch2(opts) {
     listener?.stop();
   }
 }
-async function main10(argv) {
+async function main11(argv) {
   const opts = parseOptions(argv);
   try {
     await watch2(opts);
@@ -6917,11 +7373,11 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main11
+  main: () => main12
 });
 import { existsSync as existsSync5, realpathSync as realpathSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename7, dirname as dirname8, join as join13, resolve as resolve10, sep } from "node:path";
+import { basename as basename7, dirname as dirname8, join as join14, resolve as resolve11, sep } from "node:path";
 function unwrapInner(seg) {
   const inner = seg.match(/^rex\b.*?\s--\s+(.+)$/)?.[1] ?? seg.match(/^(?:ba|z)?sh\s+(?:-\w+\s+)*-c\s+(.+)$/)?.[1];
   return inner ? inner.replace(/^['"]|['"]$/g, "") : null;
@@ -6952,20 +7408,20 @@ function real3(path) {
     tail.unshift(head.slice(dirname8(head).length + 1));
     head = dirname8(head);
   }
-  return join13(realpathSync2(head), ...tail);
+  return join14(realpathSync2(head), ...tail);
 }
 function writeRoots() {
   const home = homedir6();
   const roots = [
-    join13(home, ".local/state/copilot-coordinator"),
-    join13(home, ".local/state/copilot-factory"),
-    join13(process.env.COPILOT_HOME || join13(home, ".copilot"), "session-state"),
+    join14(home, ".local/state/copilot-coordinator"),
+    join14(home, ".local/state/copilot-factory"),
+    join14(process.env.COPILOT_HOME || join14(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
-  return roots.flatMap((r) => [resolve10(r), real3(resolve10(r))]);
+  return roots.flatMap((r) => [resolve11(r), real3(resolve11(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve10(process.env.TMPDIR || tmpdir2()) : resolve10(homedir6());
+  return name === "TMPDIR" ? resolve11(process.env.TMPDIR || tmpdir2()) : resolve11(homedir6());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
@@ -6986,7 +7442,7 @@ function denyEscape(raw, suggested) {
     reason: `${raw} leaves the working directory. Use the absolute path ${suggested} instead.`
   };
 }
-function escapeDecision(raw, cwd, curDir = resolve10(cwd)) {
+function escapeDecision(raw, cwd, curDir = resolve11(cwd)) {
   const parentMatch = raw.match(PARENT_SEG);
   if (!parentMatch || parentMatch.index === undefined)
     return null;
@@ -6995,14 +7451,14 @@ function escapeDecision(raw, cwd, curDir = resolve10(cwd)) {
     if (m.index !== undefined && m.index > parentMatch.index) {
       const base = varBase(m[1] || m[2]);
       const rest = raw.slice(m.index + m[0].length).replace(/^\/+/, "");
-      return denyEscape(raw, rest ? resolve10(base, rest) : base);
+      return denyEscape(raw, rest ? resolve11(base, rest) : base);
     }
   }
-  const root = resolve10(cwd);
+  const root = resolve11(cwd);
   const realRoot = real3(root);
   const expanded = expandLeadingVar(raw);
-  const fromCwd = resolve10(root, expanded);
-  const fromCur = resolve10(curDir, expanded);
+  const fromCwd = resolve11(root, expanded);
+  const fromCur = resolve11(curDir, expanded);
   if (isInsideRoot(fromCwd, root, realRoot) && isInsideRoot(fromCur, root, realRoot))
     return null;
   return denyEscape(raw, fromCur);
@@ -7040,7 +7496,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve10(homedir6());
+      state.curDir = resolve11(homedir6());
       return null;
     }
     if (target === "-")
@@ -7048,7 +7504,7 @@ function checkSegment(seg, cwd, state) {
     const hit = escapeDecision(target, cwd, state.curDir);
     if (hit)
       return hit;
-    state.curDir = resolve10(state.curDir, expandLeadingVar(target));
+    state.curDir = resolve11(state.curDir, expandLeadingVar(target));
     return null;
   }
   const isFactoryCli = (cmd === "node" || cmd === "bun") && words.find((w, idx) => idx > 0 && !w.startsWith("-"))?.endsWith("factory.mjs");
@@ -7110,7 +7566,7 @@ function checkSegment(seg, cwd, state) {
   }
   return null;
 }
-function bashEscape(script, cwd, startDir = resolve10(cwd)) {
+function bashEscape(script, cwd, startDir = resolve11(cwd)) {
   const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
@@ -7154,7 +7610,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve10(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
+  return rawTargets(tool, args).map((p) => resolve11(cwd, p.replace(/^~(?=$|\/)/, homedir6())));
 }
 function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -7195,7 +7651,7 @@ function decide({ toolName = "", toolArgs, cwd = process.cwd() }, coordinator) {
   }
   return null;
 }
-function main11(_argv) {
+function main12(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -7257,7 +7713,7 @@ var init_guard = __esm(() => {
     bash: new Set(["-c"]),
     zsh: new Set(["-c"])
   };
-  FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message"]);
+  FACTORY_TEXT_FLAGS = new Set(["--note", "--comment", "--reason", "--summary", "--prompt", "--title", "--detail", "--message", "--purpose"]);
   TWO_ARG_SKIP_FLAGS = {
     jq: new Set(["--arg", "--argjson"])
   };
@@ -7295,12 +7751,12 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main12
+  main: () => main13
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join14 } from "node:path";
+import { join as join15 } from "node:path";
 function hasTimestamp(value) {
   return typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.length > 0;
 }
@@ -7413,14 +7869,14 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main12(_argv) {
+async function main13(_argv) {
   try {
     await run4();
   } catch {}
 }
-var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join14(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join15(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
-  return join14(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
+  return join15(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
@@ -7430,13 +7886,13 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main13
+  main: () => main14
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
 import { readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
 import { rm as rm4 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname9, extname as extname6, join as join15 } from "node:path";
+import { basename as basename8, dirname as dirname9, extname as extname6, join as join16 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 function block(reason) {
   process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, maxReason) })}
@@ -7496,7 +7952,7 @@ async function blockOnce(statePath, session, keys, reason) {
   const hash = blockHash(session, keys);
   if (readHash(statePath) === hash)
     return;
-  await import_write_file_atomic5.default(statePath, `${hash}
+  await import_write_file_atomic6.default(statePath, `${hash}
 `, { mode: 384 });
   block(reason);
 }
@@ -7519,10 +7975,10 @@ async function run5() {
   if (await waiterPid(resolved) === null) {
     if (await recentWaiterExit(resolved))
       return;
-    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join15(lifecycle, "factory.mjs")} broker wait ${file} --since CURSOR --exclude-source coordinator --exclude-source attention --exclude-source improve --exclude-source stops --due\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor\`. Then end the turn.`);
+    await blockOnce(statePath, session, ["no-waiter"], `No broker waiter is armed and the run is not finished. Arm the waiter now. Run \`node ${join16(lifecycle, "factory.mjs")} broker wait ${file} --coordinator --since CURSOR\` as async bash with the latest cursor. If you have no cursor, run \`factory.mjs broker cursor ${file}\`. Then end the turn.`);
     return;
   }
-  const sweep = spawnSync3(process.execPath, [join15(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
+  const sweep = spawnSync3(process.execPath, [join16(lifecycle, "factory.mjs"), "reconcile", file], { encoding: "utf8", timeout: 15000 });
   if (sweep.status !== 0)
     return;
   const { findings } = JSON.parse(sweep.stdout);
@@ -7533,16 +7989,16 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main13(_argv) {
+async function main14(_argv) {
   try {
     await run5();
   } catch {}
 }
-var import_write_file_atomic5, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join15(dirname9(file), `${basename8(file, extname6(file))}-stop-hook.hash`);
+var import_write_file_atomic6, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join16(dirname9(file), `${basename8(file, extname6(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
-  import_write_file_atomic5 = __toESM(require_lib(), 1);
+  import_write_file_atomic6 = __toESM(require_lib(), 1);
   lifecycle = dirname9(fileURLToPath4(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);
@@ -7553,7 +8009,7 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main14,
+  main: () => main15,
   parseGhPrCommand: () => parseGhPrCommand
 });
 import { execFileSync as execFileSync5 } from "node:child_process";
@@ -7789,7 +8245,7 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main14(_argv) {
+async function main15(_argv) {
   try {
     await run6();
   } catch {}
@@ -7837,6 +8293,7 @@ var init_pr_title = __esm(() => {
 // plugins/factory/skills/lifecycle/factory.ts
 var commands2 = {
   write: () => Promise.resolve().then(() => (init_tasks(), exports_tasks)),
+  owner: () => Promise.resolve().then(() => (init_owner(), exports_owner)),
   broker: () => Promise.resolve().then(() => (init_broker(), exports_broker)),
   reconcile: () => Promise.resolve().then(() => (init_reconcile(), exports_reconcile)),
   serve: () => Promise.resolve().then(() => (init_serve(), exports_serve)),
@@ -7853,12 +8310,14 @@ var hooks = {
   stop: () => Promise.resolve().then(() => (init_stop_hook(), exports_stop_hook)),
   "pr-title": () => Promise.resolve().then(() => (init_pr_title(), exports_pr_title))
 };
-var usage7 = `Run a factory command.
+var usage8 = `Run a factory command.
 
 Usage: node factory.mjs COMMAND [ARGS]
 
 Commands:
   write FILE [OPTIONS]      Create or update a factory.json file (node factory.mjs write --help)
+  owner claim|release|status
+                            Claim, release, or inspect the factory owner lock
   broker wait|emit|cursor|armed
                             Wait for events, emit them, read the cursor, check the waiter
   reconcile FILE            Sweep a factory file and print findings
@@ -7875,10 +8334,10 @@ Commands:
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main15(argv) {
+async function main16(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
-    (name === undefined ? console.error : console.log)(usage7);
+    (name === undefined ? console.error : console.log)(usage8);
     process.exitCode = name === undefined ? 2 : 0;
     return;
   }
@@ -7899,10 +8358,10 @@ async function main15(argv) {
   if (!load) {
     console.error(`Unknown command "${name}".
 
-${usage7}`);
+${usage8}`);
     process.exitCode = 2;
     return;
   }
   await (await load()).main(rest);
 }
-await main15(process.argv.slice(2));
+await main16(process.argv.slice(2));

@@ -6,6 +6,7 @@ type Command = () => Promise<{ main: Main }>;
 
 const commands: Record<string, Command> = {
   write: () => import("./tasks.ts"),
+  owner: () => import("./owner.ts"),
   broker: () => import("./broker.ts"),
   reconcile: () => import("./reconcile.ts"),
   serve: () => import("./serve.ts"),
@@ -30,6 +31,8 @@ Usage: node factory.mjs COMMAND [ARGS]
 
 Commands:
   write FILE [OPTIONS]      Create or update a factory.json file (node factory.mjs write --help)
+  owner claim|release|status
+                            Claim, release, or inspect the factory owner lock
   broker wait|emit|cursor|armed
                             Wait for events, emit them, read the cursor, check the waiter
   reconcile FILE            Sweep a factory file and print findings
