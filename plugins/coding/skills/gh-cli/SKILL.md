@@ -58,30 +58,42 @@ gh api repos/OWNER/REPO/actions/jobs/JOB_ID/logs
 - Auto-merge enabled and merge-queue entry are not merged states. Confirm
   completed merges with `gh pr view NUMBER -R OWNER/REPO --json headRefOid,state,mergedAt,mergeStateStatus,reviewDecision,autoMergeRequest`.
 
-## Custom `gh wait` extension
+## Pull request event stream (`gh event listen`)
 
-Check that `gh wait` is installed (`gh wait --help`) before use. It checks on
-start, then every 30 seconds, and prints nothing while waiting. Run one watcher
-per target as with CI watchers.
+`gh event listen` is a preview feature available only on enabled `github.com`
+accounts. Run one listener per target as with CI watchers, and keep
+`gh pr checks --required --watch --fail-fast` for required CI.
 
-- **Targeting:** There is no `-R` flag. Pass a full PR URL or set
-  `GH_REPO=OWNER/REPO` for another repository.
-- **Snapshots:** PR mode (`gh wait NUMBER`) compares snapshots, not an event
-  stream. Check current PR state before starting: prior changes do not wake it,
-  and it can miss changes reverted between polls. It reads all review pages.
-- **Default-branch baseline:** With no argument on the default branch, `gh wait`
-  waits for the remote head to differ from local `HEAD` at startup (including
-  ahead or diverged states). It does not fetch, pull, or update the checkout;
-  update local `HEAD` before starting another wait. Detached `HEAD` requires an
-  explicit PR.
-- **`--merge`:** `gh wait --merge [PR]` ignores other changes, succeeds only
-  when the PR is merged (including already merged), and fails if closed without
-  merging. With no argument it targets the current branch's PR, even on the
-  default branch.
-- **Output and exit codes:** Prints one tab-separated `EVENT<TAB>URL` line
-  (`changed`, `merged`, `closed`, or `commits`). Without `--merge`, already
-  merged or closed PRs return at once. Exits `0` on an event, `1` on
-  operational or API/auth/network failure, and `2` on invalid usage.
-- **After `changed`:** Read the PR before acting. `changed` covers metadata,
-  head/base, draft, and review updates; it does not imply a push, review, or
-  approval, and it does not replace required-check watching.
+Resolve a PR number or the current branch to a full URL first:
+
+```bash
+PR_URL="$(gh pr view [PR] --json url --jq .url)"
+```
+
+Watch PR head, review, and state changes covered by the stream:
+
+```bash
+gh event listen --follow --resource "$PR_URL" \
+  --event com.github.pull_request.head.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1
+```
+
+Watch for merge confirmation (state changes only):
+
+```bash
+gh event listen --follow --resource "$PR_URL" \
+  --event com.github.pull_request.state.changed.v1
+```
+
+- **State reads:** Read the PR with `gh pr view "$PR_URL"` once stderr reports
+  attachment (and on reattachment) and on each wake. Event delivery is a wake
+  signal, not a state verdict. Stop on `MERGED` or `CLOSED` (`CLOSED` is an
+  unsuccessful merge).
+- **Stream semantics:** Stdout emits thin CloudEvent JSONL. Without `--follow`,
+  the command exits after one event; `--follow` keeps streaming until stopped or
+  `--timeout` expires (exit `8`). Events can duplicate, and there is no replay
+  for changes that happened before attachment or while disconnected.
+- **Scope:** Only subscribed PR events wake the listener. There is no
+  default-branch commit wait or arbitrary metadata-change event.
+- **Errors or unsupported stream:** Report why `gh event listen` failed, do one
+  state read with `gh pr view`, and rely only on an already authorized future
+  pass. Do not start a new polling loop.

@@ -63,7 +63,7 @@ If you use `session_store_sql`, obey these rules:
    | Spend | `usage.cost`, tokens, low `cache_read_tokens` | Make a brief narrower; set smaller worker caps; use fewer review models |
    | Speed | `wall_minutes` and `turns` per resolved task | Remove a step; start workers sooner |
    | Idle time | `idle.minutes`, `over_10_minutes`, `longest_minutes` | Use a shorter wait or no wait; use the waiter instead of manual checks |
-   | Polling | `commands.sleep`, `commands.status_reads` high; `gh_wait` and `watch` low | Use `/pr auto` or `/pr agentmerge` for PR implementation workers, `factory.mjs pr-watch --role review` for review workers (`gh_wait` counts shell waits), or `gh pr checks --watch --fail-fast` for a one-off check |
+   | Polling | `commands.sleep`, `commands.status_reads` high; `gh_wait` and `watch` low | Use `/pr auto` or `/pr agentmerge` for PR implementation workers, `factory.mjs pr-watch --role review` for review workers (`gh_wait` counts `gh event listen`, `factory.mjs pr-watch`, and legacy `gh wait` calls), or `gh pr checks --watch --fail-fast` for a one-off check |
    | Questions to the user | `tools.ask_user.calls`, `user_messages` in worker sessions | Give the worker a default answer, or decide in the brief |
    | Failures | `tools.<name>.failures` | Correct the tool profile or the brief; a tool that fails every call is a config bug |
    | User waits | `attention.requested` per `role`, and the median time to the `attention.resolved` for the same `session`, in the events log `<owner.repo>-factory-events.jsonl` beside the factory file | Give the worker a default answer, or allow the tool in its profile |

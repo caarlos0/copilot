@@ -457,10 +457,13 @@ confirms the PR is merged and the final result is verified. Implementation
 panes remain open before PR creation too. An idle prompt, completed review,
 created PR, passing CI, or enabled auto-merge is not a release condition.
 Retain blocked panes, including PRs closed without merge, and record the next
-action. `review -k` may stop on closure; this does not authorize cleanup. A
-failed `gh wait --merge` is not proof of merge: read the terminal PR state once,
-then save the closure or operational error. Do not wait again on a closed PR.
-Waiting never grants merge authority. Explicit user cancellation or cleanup
+action. `review -k` may stop on closure; this does not authorize cleanup. For
+owned merge waits, follow `com.github.pull_request.state.changed.v1` with
+`gh event listen --follow --resource "$PR_URL" --event com.github.pull_request.state.changed.v1`
+and confirm the final state with `gh pr view` after attachment and on each wake.
+A failed or timed-out listener is not proof of merge: read the terminal PR state
+once, then save the closure or operational error. Do not wait again on a closed
+PR. Waiting never grants merge authority. Explicit user cancellation or cleanup
 can release a retained pane without a merge. Stop only owned waits before
 closing an identity-verified, idle pane. Keep unresolved tasks and evidence.
 

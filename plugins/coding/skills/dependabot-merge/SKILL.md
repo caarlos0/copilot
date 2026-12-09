@@ -402,8 +402,12 @@ queued, so inspect each state. Do not retry an uncertain mutation without
 checking GitHub first. Diagnostics go to stderr.
 
 Record `queued` separately from `merged`, and do not resubmit it. When a run
-owns monitoring, use `gh wait --merge URL` and confirm the final state before
-reporting it as merged. Otherwise report queued as unfinished work.
+owns monitoring, watch state changes with
+`gh event listen --follow --resource "$PR_URL" --event com.github.pull_request.state.changed.v1`.
+After attachment (and reattachment) and on each wake, confirm `state` and
+`mergedAt` with `gh pr view "$PR_URL" --json state,mergedAt`; draft/ready and
+reopen events are not merges. Stop when `state` is `MERGED` or `CLOSED`.
+Otherwise report queued as unfinished work.
 
 `Base branch was modified` means the bot replaced the pull request while you
 worked. Dependabot closes the old one with "Looks like these dependencies are

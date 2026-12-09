@@ -291,18 +291,20 @@ Only when asked to keep reviewing new pushes:
 Publish each reviewed head before waiting again, including a head with no new
 findings. "Monitoring continues" is not a substitute for a posted review.
 
-1. After posting, retain the exact head SHA reviewed and check the current PR
-   once for work already pushed. Review a new head immediately. Otherwise run
-   `gh wait <pr>` for the next observed change. It starts a new snapshot, not a
-   comparison against the reviewed SHA; earlier changes do not wake it. Follow
-   `gh-cli` for repository targeting, output, and exit behavior.
-2. Use the longest supported wait. If the command moves to the background, wait
-   for its completion notification. Never poll with Git, `gh`, or sleeps between
-   notifications.
-3. On `changed`, read the PR. Edits and reviews also wake the command; do not
-   post a duplicate code review when the head is unchanged. For a new head,
-   review only changes since the last reviewed SHA, with enough surrounding
-   context to verify them. Resolve threads whose findings were addressed, post
-   the new review, retain the new SHA, and wait again.
-4. Stop on `merged` or `closed`, both successful events. Report nonzero watcher
-   exits as errors rather than treating them as closure.
+1. After posting, retain the exact head SHA reviewed and resolve `PR_URL` via
+   `gh pr view <pr> --json url --jq .url`. Start:
+   `gh event listen --follow --resource "$PR_URL" --event com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1`.
+   Once stderr reports attachment (and on reattachment), read the PR with
+   `gh pr view "$PR_URL" --json headRefOid,state` and compare `headRefOid` to
+   the last reviewed SHA so pushes before attachment are not missed. Follow
+   `gh-cli` for stream behavior and fallbacks.
+2. Run the listener in an attached async shell and wait for its output or exit.
+   Never poll with Git, `gh`, or sleeps between wakes.
+3. On each wake, read `headRefOid` and `state` with `gh pr view "$PR_URL"`.
+   Events can duplicate and non-push state changes also wake the listener; do not
+   post a duplicate review when `headRefOid` matches the last reviewed SHA. For
+   a new head, review only changes since the last reviewed SHA, with enough
+   surrounding context to verify them. Resolve threads whose findings were
+   addressed, post the new review, retain the new SHA, and keep listening.
+4. Stop when `gh pr view` confirms `MERGED` or `CLOSED`. Treat timeouts (exit
+   `8`) and other nonzero listener exits as timeout/error outcomes, not closure.

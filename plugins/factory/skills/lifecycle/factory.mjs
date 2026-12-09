@@ -8830,7 +8830,7 @@ var init_session_metrics = __esm(() => {
   chunkBytes = 512 * 1024;
   commandPatterns = {
     sleep: /\bsleep\s+\d/,
-    gh_wait: /\bgh\s+wait\b|\bfactory\.mjs\s+pr-watch\b/,
+    gh_wait: /\bgh\s+(?:wait|event\s+listen)\b|\bfactory\.mjs\s+pr-watch\b/,
     watch: /--watch\b|\bgh\s+run\s+watch\b/
   };
   statusRead = /\bgh\s+(?:pr\s+(?:view|checks)|run\s+(?:view|list))\b/;

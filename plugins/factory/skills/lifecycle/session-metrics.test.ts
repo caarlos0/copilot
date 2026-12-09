@@ -216,3 +216,20 @@ test("measureFile handles lines, CRLF, and UTF-8 split across 512 KiB chunk boun
   assert.equal(metrics.ended_at, "2026-05-01T12:00:20.000Z");
   assert.equal(metrics.started_before_window, true);
 });
+
+test("gh_wait counts gh event listen, pr-watch, and legacy gh wait, but not other gh event subcommands", async (t) => {
+  const f = await fixture(t);
+  const lines = [
+    ...bash(1, "a", "gh event listen --follow --resource https://github.com/o/r/pull/1"),
+    ...bash(2, "b", "gh   event\tlisten --timeout 60 --resource https://github.com/o/r/pull/1"),
+    ...bash(3, "c", "gh wait 5"),
+    ...bash(4, "d", "node /skills/lifecycle/factory.mjs pr-watch 5 --merge"),
+    ...bash(5, "e", "gh event subscription list"),
+    ...bash(6, "f", "gh event --help"),
+  ];
+  await writeFile(join(f.directory, first, "events.jsonl"), `${lines.join("\n")}\n`);
+  const result = f.run(first);
+  assert.equal(result.status, 0, result.stderr);
+  const [session] = JSON.parse(result.stdout).sessions;
+  assert.equal(session.commands.gh_wait, 4);
+});
