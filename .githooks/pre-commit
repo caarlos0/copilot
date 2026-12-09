@@ -5,7 +5,7 @@ set -eu
 
 staged=$(git diff --cached --name-only --no-renames)
 all=false
-if printf '%s\n' "$staged" | grep -Eq '^scripts/build\.ts$'; then
+if printf '%s\n' "$staged" | grep -Eq '^(\.bun-version|scripts/(build|bun-version)\.ts)$'; then
   all=true
 fi
 
@@ -18,7 +18,7 @@ for package in plugins/*/package.json; do
 
   if ! command -v bun >/dev/null 2>&1; then
     echo "pre-commit: bun is not installed, so $plugin cannot be rebuilt." >&2
-    echo "Install the Bun version in .github/workflows/test.yml, or commit with --no-verify." >&2
+    echo "Install the Bun version in .bun-version, or commit with --no-verify." >&2
     exit 1
   fi
   if [ ! -d "$plugin/node_modules" ]; then
@@ -26,8 +26,8 @@ for package in plugins/*/package.json; do
     exit 1
   fi
   # The build reads the working tree. Unstaged edits would enter the staged bundle.
-  if ! git diff --quiet -- "$plugin" scripts/build.ts ':(exclude,glob)**/*.mjs'; then
-    echo "pre-commit: $plugin has unstaged changes, so its bundles would not match the staged sources." >&2
+  if ! git diff --quiet -- "$plugin" .bun-version scripts/build.ts scripts/bun-version.ts ':(exclude,glob)**/*.mjs'; then
+    echo "pre-commit: $plugin or shared build inputs have unstaged changes, so its bundles would not match the staged sources." >&2
     echo "Stage or discard them, or commit with --no-verify." >&2
     exit 1
   fi

@@ -16,12 +16,19 @@ function fixture(t: TestContext) {
   const bin = join(root, "bin");
   mkdirSync(join(repo, ".githooks"), { recursive: true });
   mkdirSync(join(repo, "plugins/demo/node_modules"), { recursive: true });
+  mkdirSync(join(repo, "plugins/other/node_modules"), { recursive: true });
+  mkdirSync(join(repo, "scripts"), { recursive: true });
   mkdirSync(bin);
   copyFileSync(hook, join(repo, ".githooks/pre-commit"));
   chmodSync(join(repo, ".githooks/pre-commit"), 0o755);
+  writeFileSync(join(repo, ".bun-version"), "1.4.5\n");
+  writeFileSync(join(repo, "scripts/build.ts"), "// build\n");
+  writeFileSync(join(repo, "scripts/bun-version.ts"), "// version\n");
   writeFileSync(join(repo, "plugins/demo/package.json"), "{}\n");
   writeFileSync(join(repo, "plugins/demo/a.ts"), "export const a = 1;\n");
   writeFileSync(join(repo, "plugins/demo/a.test.ts"), "// test\n");
+  writeFileSync(join(repo, "plugins/other/package.json"), "{}\n");
+  writeFileSync(join(repo, "plugins/other/a.ts"), "export const other = 1;\n");
   writeFileSync(join(repo, "README.md"), "hello\n");
   writeFileSync(
     join(bin, "bun"),
@@ -80,6 +87,7 @@ test("a missing Bun fails the commit with a message", (t) => {
   const commit = git("commit", "-m", "feat: change a");
   assert.notEqual(commit.status, 0);
   assert.match(commit.err, /bun is not installed/);
+  assert.match(commit.err, /\.bun-version/);
   assert.equal(git("rev-list", "--count", "HEAD").out.trim(), "1");
 });
 
@@ -92,4 +100,32 @@ test("unstaged source changes fail the commit", (t) => {
   assert.notEqual(commit.status, 0);
   assert.match(commit.err, /unstaged changes/);
   assert.equal(calls(), "");
+});
+
+test("staged shared build inputs rebuild every plugin", (t) => {
+  for (const shared of [".bun-version", "scripts/bun-version.ts"]) {
+    const { repo, git, calls } = fixture(t);
+    writeFileSync(join(repo, shared), "updated\n");
+    git("add", shared);
+    const commit = git("commit", "-m", `chore: update ${shared}`);
+    assert.equal(commit.status, 0, commit.err);
+    assert.equal(calls(), "run --cwd plugins/demo build\nrun --cwd plugins/other build\n");
+    assert.equal(
+      git("show", "--name-only", "--format=", "HEAD").out.trim().split("\n").sort().join(","),
+      [shared, "plugins/demo/a.mjs", "plugins/other/a.mjs"].sort().join(","),
+    );
+  }
+});
+
+test("unstaged edits to shared build inputs fail a staged plugin commit", (t) => {
+  for (const shared of [".bun-version", "scripts/bun-version.ts"]) {
+    const { repo, git, calls } = fixture(t);
+    writeFileSync(join(repo, "plugins/demo/a.ts"), "export const a = 6;\n");
+    git("add", "plugins/demo/a.ts");
+    writeFileSync(join(repo, shared), "dirty\n");
+    const commit = git("commit", "-m", "feat: change a");
+    assert.notEqual(commit.status, 0);
+    assert.match(commit.err, /unstaged changes/);
+    assert.equal(calls(), "");
+  }
 });
