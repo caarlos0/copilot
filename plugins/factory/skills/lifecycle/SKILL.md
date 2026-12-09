@@ -1902,14 +1902,11 @@ skill and run it from that directory:
 node factory.mjs serve
 ```
 
-It binds to `127.0.0.1` on port 8766 and prints its URL. `--help` lists
-the options. By default it lists the factories of both state directories.
-`--directory PATH` uses only that directory. Do not stop another process to take
-a port. Share the printed HTTP URL, not a `file://` link. Do not
-open the browser for the user.
-
-Use `--host ADDR` only when the user asks to reach the dashboard from another
-device. The server then requires a token and prints how to use it.
+It binds to `127.0.0.1` on port 8766 (this machine only) and prints its URL.
+`--help` lists the options. By default it lists the factories of both state
+directories. `--directory PATH` uses only that directory. Do not stop another
+process to take a port. Share the printed HTTP URL, not a `file://` link. Do
+not open the browser for the user.
 
 The page shows the flow with a task count per state, task lists, the read-only
 "Find work" panel, the "Waiting for you" list (an `ask_user` question has one button per option; the user's click, never the coordinator, types it into the pane; a proposed `improve` change has Accept and Decline buttons that record `improve.decided`), Create task (`ga`, one text field with image paste and drop; full text and attachment paths go to `details.request` and `details.attachments`), Move and Unblock, settings (`gs`), a Cmd+K / `go` palette, and an `r` refresh key. It rereads the file every 30 seconds and shows saved state, not

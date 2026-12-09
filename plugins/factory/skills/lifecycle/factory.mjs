@@ -9173,10 +9173,10 @@ __export(exports_serve, {
   main: () => main11,
   startServer: () => startServer
 });
-import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash as createHash2, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { access, constants as fsConstants, lstat as lstat3, mkdir as mkdir4, readFile as readFile11, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
-import { homedir as homedir5, networkInterfaces } from "node:os";
+import { homedir as homedir5 } from "node:os";
 import { dirname as dirname9, extname as extname7, join as join15, resolve as resolve10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { parseArgs as parseArgs11 } from "node:util";
@@ -9234,23 +9234,6 @@ async function mapLimit2(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
   return results;
 }
-function lanAddresses() {
-  return Object.values(networkInterfaces()).flat().filter((entry) => entry && entry.family === "IPv4" && !entry.internal).map((entry) => entry.address);
-}
-async function persistedToken(path) {
-  try {
-    const saved = (await readFile11(path, "utf8")).trim();
-    if (tokenPattern.test(saved))
-      return saved;
-  } catch (error) {
-    if (errorCode4(error) !== "ENOENT")
-      throw error;
-  }
-  const token = randomBytes(24).toString("base64url");
-  await import_write_file_atomic7.default(path, `${token}
-`, { mode: 384 });
-  return token;
-}
 async function serve(argv) {
   let options;
   try {
@@ -9259,17 +9242,11 @@ async function serve(argv) {
       options: {
         help: { type: "boolean", short: "h" },
         directory: { type: "string" },
-        port: { type: "string", default: "8766" },
-        host: { type: "string", default: "127.0.0.1" },
-        token: { type: "string" }
+        port: { type: "string", default: "8766" }
       }
     }).values;
     if (!/^\d+$/.test(options.port) || Number(options.port) > 65535) {
       throw new Error("--port must be an integer from 0 to 65535.");
-    }
-    options.host = options.host.toLowerCase();
-    if (options.token !== undefined && !tokenPattern.test(options.token)) {
-      throw new Error("--token must be at least 16 characters from A-Z a-z 0-9 . _ ~ -");
     }
   } catch (error) {
     console.error(`${errorMessage2(error)}
@@ -9278,25 +9255,16 @@ Run with --help for usage.`);
     return;
   }
   if (options.help) {
-    console.log(`Serve the factory dashboard on 127.0.0.1 (no token) or on --host (token required).
+    console.log(`Serve the factory dashboard on 127.0.0.1.
 
-Usage: node factory.mjs serve [--directory PATH] [--port PORT] [--host ADDR] [--token TOKEN]
-       bun factory.mjs serve [--directory PATH] [--port PORT] [--host ADDR] [--token TOKEN]
+Usage: node factory.mjs serve [--directory PATH] [--port PORT]
+       bun factory.mjs serve [--directory PATH] [--port PORT]
 
   --directory PATH  Use only this state directory. Default: both
                     ~/.local/state/copilot-factory and the legacy
                     ~/.local/state/copilot-coordinator, if they exist.
                     The new directory wins when a name is in both.
   --port PORT       Port to listen on (default: 8766; 0 chooses a free port)
-  --host ADDR       Address to bind (default: 127.0.0.1). A non-loopback address,
-                    such as 0.0.0.0, makes every request need an access token.
-                    The page uses plain HTTP, so the token travels in clear text.
-                    Use only a trusted network.
-  --token TOKEN     Access token for a non-loopback --host (at least 16 characters
-                    from A-Z a-z 0-9 . _ ~ -). Default: a random token. The server
-                    saves it (mode 0600) as dashboard-token in the state directory
-                    and uses it again at the next start. The server does not save a
-                    --token value. A loopback host ignores the token.
   -h, --help        Show this help
 
 Open the printed HTTP URL. The page lists every <owner.repo>-factory.json in the directories.
@@ -9305,15 +9273,7 @@ An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
   }
   const started = await startServer(options);
-  if (!started.requireToken) {
-    console.log(`http://127.0.0.1:${started.port}/`);
-  } else {
-    const addresses = isWildcard(options.host) ? lanAddresses() : [options.host];
-    for (const addr of addresses.length ? addresses : ["127.0.0.1"]) {
-      console.log(`http://${bracket(addr)}:${started.port}/?token=${started.token}`);
-    }
-    console.log("The page uses plain HTTP. The token travels in clear text on this network. Use only a trusted network.");
-  }
+  console.log(started.url);
   process.on("SIGINT", () => started.server.close(() => {
     process.exitCode = 130;
   }));
@@ -10294,106 +10254,13 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     }
     return write(file, values);
   }
-  const requireToken = !isLoopback(options.host);
-  const token = requireToken ? options.token ?? await persistedToken(join15(directories[0].directory, "dashboard-token")) : undefined;
   function allowedHosts(port) {
-    const hosts = new Set;
-    const add = (addr) => {
-      hosts.add(`${bracket(addr)}:${port}`);
-      if (port === 80)
-        hosts.add(bracket(addr));
-    };
-    if (isWildcard(options.host)) {
-      add("127.0.0.1");
-      add("localhost");
-      add("::1");
-      for (const addr of lanAddresses())
-        add(addr);
-    } else {
-      add(options.host);
-      if (isLoopback(options.host))
-        add("localhost");
+    const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+    if (port === 80) {
+      hosts.add("127.0.0.1");
+      hosts.add("localhost");
     }
     return hosts;
-  }
-  function cookieToken(header) {
-    for (const part of (header ?? "").split(";")) {
-      const at = part.indexOf("=");
-      if (at !== -1 && part.slice(0, at).trim() === "token") {
-        try {
-          return decodeURIComponent(part.slice(at + 1).trim());
-        } catch {
-          return null;
-        }
-      }
-    }
-    return null;
-  }
-  const bearerToken = (header) => /^Bearer (.+)$/.exec(header ?? "")?.[1] ?? null;
-  function checkToken(request, response, url) {
-    if (!requireToken)
-      return false;
-    const queryToken = url.searchParams.get("token");
-    if (queryToken !== null) {
-      if (!sameToken(queryToken, token))
-        throw new HttpError(401, "Missing or invalid access token.");
-      if (request.method !== "GET")
-        return false;
-      url.searchParams.delete("token");
-      response.writeHead(302, {
-        "Set-Cookie": sessionCookie,
-        Location: url.pathname + url.search
-      });
-      response.end();
-      return true;
-    }
-    if (!sameToken(cookieToken(request.headers.cookie) ?? bearerToken(request.headers.authorization), token)) {
-      throw new HttpError(401, "Missing or invalid access token.");
-    }
-    return false;
-  }
-  const sessionCookie = `token=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 30}`;
-  const escapeHTML = (value) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
-  const isPage = (request, url) => request.method === "GET" && /text\/html/.test(request.headers.accept ?? "") && ["/", "/dashboard.html", "/login"].includes(url.pathname);
-  function safeNext(value) {
-    if (typeof value !== "string" || !/^\/(?![/\\])[^\s\\]*$/.test(value))
-      return "/";
-    const target = new URL(value, "http://login.invalid");
-    return target.origin === "http://login.invalid" ? target.pathname + target.search : "/";
-  }
-  function loginPage(response, next, wrong) {
-    send(response, 401, `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Factory dashboard login</title>
-<style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font:16px system-ui,sans-serif;background:#111;color:#eee}
-form{width:min(22rem,100% - 2rem);display:flex;flex-direction:column;gap:1rem}
-input,button{font:inherit;font-size:16px;padding:.9rem;border-radius:.5rem;border:1px solid #555;box-sizing:border-box;width:100%}
-input{background:#222;color:inherit}
-button{background:#3b82f6;border-color:#3b82f6;color:#fff;font-weight:600;cursor:pointer}
-p{margin:0;color:#f87171}
-</style></head><body>
-<form method="post" action="/login">
-<h1>Factory dashboard</h1>${wrong ? `
-<p role="alert">Wrong token</p>` : ""}
-<input type="password" name="token" placeholder="Access token" autocomplete="current-password" autofocus required>
-<input type="hidden" name="next" value="${escapeHTML(next)}">
-<button type="submit">Log in</button>
-</form></body></html>
-`, "text/html; charset=utf-8", {
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
-    });
-  }
-  async function login(request, response) {
-    const form = new URLSearchParams(await readBody(request, "application/x-www-form-urlencoded"));
-    const next = safeNext(form.get("next"));
-    if (!sameToken(form.get("token"), token)) {
-      await new Promise((done) => setTimeout(done, 500));
-      return loginPage(response, next, true);
-    }
-    response.writeHead(303, { "Set-Cookie": sessionCookie, Location: next, "Cache-Control": "no-store" });
-    response.end();
   }
   const postRoutes = {
     "/api/tasks": [201, createTask],
@@ -10413,18 +10280,6 @@ p{margin:0;color:#f87171}
         throw new HttpError(403, "Use the printed URL.");
       }
       const url = new URL(request.url, `http://127.0.0.1:${port}`);
-      if (requireToken && request.method === "POST" && url.pathname === "/login")
-        return await login(request, response);
-      try {
-        if (checkToken(request, response, url))
-          return;
-      } catch (error) {
-        if (error.status !== 401 || !isPage(request, url))
-          throw error;
-        const queryToken = url.searchParams.has("token");
-        url.searchParams.delete("token");
-        return loginPage(response, url.pathname === "/login" ? "/" : safeNext(url.pathname + url.search), queryToken);
-      }
       const postRoute = request.method === "POST" ? postRoutes[url.pathname] : undefined;
       if (postRoute) {
         send(response, postRoute[0], await postRoute[1](request, url.searchParams.get("file")));
@@ -10461,7 +10316,7 @@ p{margin:0;color:#f87171}
   });
   await new Promise((ready, reject) => {
     server.once("error", reject);
-    server.listen(Number(options.port), options.host, () => ready(undefined));
+    server.listen(Number(options.port), "127.0.0.1", () => ready(undefined));
   });
   const port = server.address().port;
   server.on("close", () => {
@@ -10472,9 +10327,7 @@ p{margin:0;color:#f87171}
   return {
     server,
     port,
-    url: `http://${bracket(options.host)}:${port}/`,
-    token,
-    requireToken,
+    url: `http://127.0.0.1:${port}/`,
     stats,
     close: () => new Promise((resolve) => server.close(() => resolve()))
   };
@@ -10485,7 +10338,7 @@ function main11(argv) {
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic7, factoryFile2, maxBody = 16384, tokenPattern, pendingAttachmentName, attachmentExtensions, errorCode4 = (error) => error.code, errorMessage2 = (error) => error.message, bracket = (host) => host.includes(":") ? `[${host}]` : host, isWildcard = (host) => host === "0.0.0.0" || host === "::", isLoopback = (host) => host === "localhost" || host === "::1" || /^127\./.test(host), digest = (value) => createHash2("sha256").update(value).digest(), sameToken = (value, expected) => typeof value === "string" && timingSafeEqual(digest(value), digest(expected)), HttpError;
+var import_write_file_atomic7, factoryFile2, maxBody = 16384, pendingAttachmentName, attachmentExtensions, errorCode4 = (error) => error.code, errorMessage2 = (error) => error.message, HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
@@ -10501,7 +10354,6 @@ var init_serve = __esm(() => {
   init_state_dir();
   import_write_file_atomic7 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
-  tokenPattern = /^[\w.~-]{16,}$/;
   pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
   attachmentExtensions = {
     "image/png": ".png",

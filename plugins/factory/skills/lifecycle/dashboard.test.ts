@@ -4459,7 +4459,7 @@ test("snapshot cache serves unchanged 304 and repeat 200 (identity and gzip) wit
     }
   }
   await writeFile(join(directory, factoryFile), JSON.stringify(cleanFactory));
-  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  const srv = await startServer({ directory, port: "0" });
   t.after(async () => {
     await srv.close();
     if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
@@ -4534,7 +4534,7 @@ test("snapshot cache invalidates on atomic factory, broker, proposal, stop, atte
   const eventsPath = join(directory, "owner.repo-factory-events.jsonl");
   await writeFile(target, JSON.stringify(baseFactory));
 
-  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" }, { now: () => clock });
+  const srv = await startServer({ directory, port: "0" }, { now: () => clock });
   t.after(async () => {
     await srv.close();
     if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
@@ -4734,7 +4734,7 @@ test("snapshot cache expires at exact stop 30-day, attention 24-hour, and backwa
     }),
   ].join("\n") + "\n");
 
-  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" }, { now: () => clock });
+  const srv = await startServer({ directory, port: "0" }, { now: () => clock });
   t.after(async () => {
     await srv.close();
     if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
@@ -4785,7 +4785,7 @@ test("snapshot cache expires at exact stop 30-day, attention 24-hour, and backwa
   assert.equal(srv.stats.builds, buildsBeforeBackwards + 1);
 });
 
-test("snapshot cache discards mid-build mutations and never bypasses Host/auth even with matching ETag", async (t) => {
+test("snapshot cache discards mid-build mutations and never bypasses Host check even with matching ETag", async (t) => {
   const { startServer } = await import("./serve.ts");
   const directory = await mkdtemp(join(tmpdir(), "factory-cache-race-"));
   const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-race-sess-"));
@@ -4805,9 +4805,8 @@ test("snapshot cache discards mid-build mutations and never bypasses Host/auth e
   await writeFile(target, JSON.stringify(cleanFactory));
 
   let mutateOnce = true;
-  const token = "test-cache-auth-token-1234";
   const srv = await startServer(
-    { directory, port: "0", host: "127.0.0.1", token },
+    { directory, port: "0" },
     {
       onBeforeCommitSnapshot: async () => {
         if (!mutateOnce) return;
@@ -4820,11 +4819,8 @@ test("snapshot cache discards mid-build mutations and never bypasses Host/auth e
       },
     },
   );
-  // Also start a token-requiring server on 0.0.0.0 to test auth enforcement with matching ETag.
-  const authSrv = await startServer({ directory, port: "0", host: "0.0.0.0", token });
   t.after(async () => {
     await srv.close();
-    await authSrv.close();
     if (prevSessionState === undefined) delete process.env.FACTORY_SESSION_STATE;
     else process.env.FACTORY_SESSION_STATE = prevSessionState;
     await rm(directory, { recursive: true, force: true });
@@ -4851,17 +4847,7 @@ test("snapshot cache discards mid-build mutations and never bypasses Host/auth e
   assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag2 } })).status, 304);
   assert.equal(srv.stats.cacheHits, 1);
 
-  // Auth and Host checks still reject even when sending a matching ETag!
-  const authUrl = `http://127.0.0.1:${authSrv.port}/`;
-  const authed = await get(authUrl, path, { headers: { Authorization: `Bearer ${token}` } });
-  assert.equal(authed.status, 200);
-  const authTag = authed.headers.get("etag")!;
-  const authed304 = await get(authUrl, path, { headers: { Authorization: `Bearer ${token}`, "If-None-Match": authTag } });
-  assert.equal(authed304.status, 304);
-
-  const unauthWithTag = await get(authUrl, path, { headers: { "If-None-Match": authTag } });
-  assert.equal(unauthWithTag.status, 401);
-
+  // Host check still rejects even when sending a matching ETag.
   const badHostStatus = await new Promise<number>((resolve) => {
     const fakeReq = {
       method: "GET",
@@ -4896,7 +4882,7 @@ test("brief discovery tracks file-only mutations, fallback order, and non-regula
   await writeFile(join(outside, "secret.md"), "secret\n");
   await writeFile(join(outside, "issue-3.md"), "outside-brief\n");
 
-  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  const srv = await startServer({ directory, port: "0" });
   t.after(async () => {
     await srv.close();
     await rm(directory, { recursive: true, force: true });
@@ -5034,7 +5020,7 @@ test("brief discovery falls back for mixed-case and non-ASCII sibling entries", 
   const mixedName = "Owner.Repo-issue-9-implementation-brief.md";
   await writeFile(join(directory, mixedName), "# Mixed case\n");
 
-  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  const srv = await startServer({ directory, port: "0" });
   t.after(async () => {
     await srv.close();
     await rm(directory, { recursive: true, force: true });
@@ -5051,6 +5037,46 @@ test("brief discovery falls back for mixed-case and non-ASCII sibling entries", 
   } else {
     assert.equal(body.briefs["issue-9"]?.implementation, undefined);
   }
+});
+
+test("serve --help omits --host and --token and rejects them with exit code 2", async (t) => {
+  const cli = join(import.meta.dirname, "factory.mjs");
+  const help = spawnSync(process.execPath, [cli, "serve", "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /127\.0\.0\.1/);
+  assert.doesNotMatch(help.stdout, /--host|--token|dashboard-token/);
+
+  const directory = await mkdtemp(join(tmpdir(), "factory-serve-flags-"));
+  t.after(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+  for (const extra of [["--host", "0.0.0.0"], ["--host", "127.0.0.1"], ["--token", "0123456789abcdef"]]) {
+    const res = spawnSync(process.execPath, [cli, "serve", "--directory", directory, "--port", "0", ...extra], { encoding: "utf8" });
+    assert.equal(res.status, 2, `Expected exit 2 for ${extra.join(" ")}`);
+    assert.equal(res.stdout, "", `Expected no listener URL for ${extra.join(" ")}`);
+    assert.match(res.stderr, /Run with --help for usage\./);
+  }
+});
+
+test("serve binds to 127.0.0.1 without token auth, cookies, login route, or dashboard-token file", async (t) => {
+  const { url, directory } = await server(t);
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+
+  const page = await get(url, "/");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("set-cookie"), null);
+
+  const loginGet = await get(url, "/login", { headers: { Accept: "text/html" } });
+  assert.equal(loginGet.status, 404);
+  const loginPost = await get(url, "/login", {
+    method: "POST",
+    headers: { Origin: new URL(url).origin, "Content-Type": "application/x-www-form-urlencoded" },
+    body: "token=0123456789abcdef",
+  });
+  assert.equal(loginPost.status, 405);
+
+  const files = await readdir(directory);
+  assert.ok(!files.includes("dashboard-token"), "serve must not create a dashboard-token file.");
 });
 
 
