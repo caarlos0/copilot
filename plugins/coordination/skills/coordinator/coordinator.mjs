@@ -1266,16 +1266,19 @@ No packages are required. Invalid arguments exit 2; startup failures exit 1.`);
     }
     return target;
   }
-  async function loadBoard(file) {
-    if (!file || !/\.json$/i.test(file))
-      throw new HttpError(400, "Select a JSON handoff.");
+  async function readBoard(file, prefixValidation = false) {
     const data = JSON.parse(await readFile2(await localFile(file), "utf8"));
     try {
       validate(data);
     } catch (error) {
-      throw new HttpError(400, `${file}: ${errorMessage2(error)}`);
+      throw new HttpError(400, prefixValidation ? `${file}: ${errorMessage2(error)}` : errorMessage2(error));
     }
     return data;
+  }
+  async function loadBoard(file) {
+    if (!file || !/\.json$/i.test(file))
+      throw new HttpError(400, "Select a JSON handoff.");
+    return readBoard(file, true);
   }
   async function listBoards() {
     const boards = [];
@@ -1285,8 +1288,7 @@ No packages are required. Invalid arguments exit 2; startup failures exit 1.`);
       if (!entry.isFile() && !entry.isSymbolicLink() || !/-(handoff|reviewer|implementer|coordinator)\.json$/i.test(file) || file.startsWith("."))
         continue;
       try {
-        const data = JSON.parse(await readFile2(await localFile(file), "utf8"));
-        validate(data);
+        const data = await readBoard(file);
         boards.push({
           file,
           path: join(directory, file),
