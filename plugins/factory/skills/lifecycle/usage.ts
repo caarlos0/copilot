@@ -460,11 +460,3 @@ export async function factoryUsageWithProof(
     proof: { cacheable: allCacheable, files, refreshAt } satisfies UsageProof,
   };
 }
-
-export async function factoryUsage(
-  data: { project?: string; updated_at?: string; tasks: (TaskInput & { id: string })[]; rules?: RuleInput[] },
-  directory: string,
-  options?: FactoryUsageOptions,
-) {
-  return (await factoryUsageWithProof(data, directory, options)).usage;
-}

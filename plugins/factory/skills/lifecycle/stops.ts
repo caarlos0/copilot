@@ -1,9 +1,6 @@
 import { createHash } from "node:crypto";
-import { emit, readEventLog, resolveFactory, stopCauses, stopClasses, type BrokerEvent } from "./broker.ts";
+import { emit, readEventLog, resolveFactory, type BrokerEvent } from "./broker.ts";
 import type { Factory, WorkerRole } from "./factory-data.ts";
-
-export const causes = stopCauses;
-export const classes = stopClasses;
 
 export type Stop = {
   stop_id: string;
@@ -126,10 +123,6 @@ export async function dismissStop(file: string, id: string) {
 export async function stopStatus(file: string, id: string) {
   const { stops, dismissed } = await readStopEvents(await resolveFactory(file));
   return { recorded: stops.has(id), dismissed: dismissed.has(id) };
-}
-
-export async function isStopDismissed(file: string, id: string) {
-  return (await stopStatus(file, id)).dismissed;
 }
 
 function isResolvedByFactory(

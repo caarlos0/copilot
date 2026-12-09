@@ -103,8 +103,8 @@ const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0
 const worker = (n: number) => ({ session: uuid(n) });
 const history = [{ state: "initial", at: "2026-05-01T10:00:00Z" }, { state: "implementation", at: "2026-05-01T10:30:00Z" }];
 
-test("factoryUsage keeps task order and matches taskUsage for shared and missing sessions", async (t) => {
-  const { factoryUsage, taskUsage } = await import("./usage.ts");
+test("factoryUsageWithProof keeps task order and matches taskUsage for shared and missing sessions", async (t) => {
+  const { factoryUsageWithProof, taskUsage } = await import("./usage.ts");
   const logs: Record<string, string[]> = {};
   for (let n = 1; n <= 9; n++) logs[uuid(n)] = [event(0, "session.start"), record("m", n * 1_000_000_000, n, 1), event(n, "assistant.turn_end")];
   const directory = await sessions(t, logs);
@@ -114,7 +114,7 @@ test("factoryUsage keeps task order and matches taskUsage for shared and missing
     { id: "t-x", state: "implementation", history, workers: { implementation: worker(99), review: null } },
     { id: "t-5", state: "implementation", history, workers: { implementation: worker(5), review: worker(4), producer: worker(6) } },
   ] };
-  const usage = await factoryUsage(data, directory);
+  const { usage } = await factoryUsageWithProof(data, directory);
   assert.deepEqual(Object.keys(usage), ["t-9", "t-1", "t-x", "t-5"]);
   for (const item of data.tasks) assert.deepEqual(usage[item.id], await taskUsage(item, directory));
   assert.equal(usage["t-9"].workers.implementation!.credits, 9);
@@ -123,7 +123,7 @@ test("factoryUsage keeps task order and matches taskUsage for shared and missing
 });
 
 test("the usage cache is capped and a large run still returns every result", async (t) => {
-  const { cacheSize, factoryUsage } = await import("./usage.ts");
+  const { cacheSize, factoryUsageWithProof } = await import("./usage.ts");
   const count = 1100;
   const directory = await sessions(t, {});
   for (let n = 1; n <= count; n++) {
@@ -133,14 +133,14 @@ test("the usage cache is capped and a large run still returns every result", asy
   const tasks = Array.from({ length: count }, (_, i) => ({
     id: `t-${i}`, state: "implementation", history, workers: { implementation: worker(10_001 + i) },
   }));
-  const usage = await factoryUsage({ tasks }, directory);
+  const { usage } = await factoryUsageWithProof({ tasks }, directory);
   assert.equal(Object.keys(usage).length, count, "Eviction never drops a result of the current call.");
   assert.ok(Object.values(usage).every((item) => item.workers.implementation!.credits === 1));
   assert.ok(cacheSize() <= 1024, `cache holds ${cacheSize()} entries`);
 });
 
-test("factoryUsage resolves missing sessions read-only with strict identity, time bounds, and pending-dir cache refresh", async (t) => {
-  const { factoryUsage } = await import("./usage.ts");
+test("factoryUsageWithProof resolves missing sessions read-only with strict identity, time bounds, and pending-dir cache refresh", async (t) => {
+  const { factoryUsageWithProof } = await import("./usage.ts");
   const { yamlField } = await import("./sessions.ts");
   assert.equal(yamlField("name: 'Investigate #1: don''t panic'\n", "name"), "Investigate #1: don't panic");
   assert.equal(yamlField('name: "Investigate #1: \\"quoted\\""\n', "name"), 'Investigate #1: "quoted"');
@@ -214,7 +214,7 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
     ],
   };
 
-  const before = await factoryUsage(data, directory, { registry, scanCacheMs: 60_000 });
+  const { usage: before } = await factoryUsageWithProof(data, directory, { registry, scanCacheMs: 60_000 });
   assert.deepEqual(before["issue-1"].workers.investigation?.models, ["claude-opus-5.5"]);
   assert.equal(before["issue-1"].workers.implementation, null, "Coordinator session uuid(504) in registry is excluded.");
   assert.equal(before["issue-99"].workers.investigation, null, "Closed worker upper bound blocks later same-name session.");
@@ -222,7 +222,7 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
 
   // Now workspace.yaml appears inside the already-existing directory uuid(503) while cacheMs is still active.
   await writeSession(uuid(503), { cwd: worktree, repository: "owner/repo", created: now - 20_000 }, "claude-sonnet-5.5", 3_000_000_000);
-  const after = await factoryUsage(data, directory, { registry, scanCacheMs: 60_000 });
+  const { usage: after } = await factoryUsageWithProof(data, directory, { registry, scanCacheMs: 60_000 });
   assert.deepEqual(after["issue-1"].workers.implementation?.models, ["claude-sonnet-5.5"]);
 
   // A corrupt registry disables inferred attribution without breaking explicitly recorded sessions.
@@ -234,11 +234,11 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
     history,
     workers: { implementation: { session: uuid(503) } },
   };
-  const degraded = await factoryUsage({ project: "owner/repo", tasks: [...data.tasks, explicitTask] }, directory, { registry: badRegistry });
+  const { usage: degraded } = await factoryUsageWithProof({ project: "owner/repo", tasks: [...data.tasks, explicitTask] }, directory, { registry: badRegistry });
   assert.equal(degraded["issue-1"].workers.investigation, null, "Inferred attribution stops on unreadable registry.");
   assert.deepEqual(degraded["issue-explicit"].workers.implementation?.models, ["claude-sonnet-5.5"], "Explicit sessions still report usage.");
 
-  // Superseded registry session stays excluded in factoryUsage; frozen ambiguous worker protects its candidate;
+  // Superseded registry session stays excluded in factoryUsageWithProof; frozen ambiguous worker protects its candidate;
   // closed worker without closed_at or following history step declines inference even when updated_at advances.
   const wtGuard = join(regDir, "wt-guard");
   await mkdir(wtGuard, { recursive: true });
@@ -246,7 +246,7 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
   await writeSession(uuid(506), { cwd: wtGuard, repository: "owner/repo", created: now - 20_000 }, "claude-sonnet-5.5", 1_000_000_000);
   const guardRegistry = join(regDir, "guard-sessions.jsonl");
   await writeFile(guardRegistry, `${JSON.stringify({ id: uuid(505), role: "implementation", task: "relaunch-task", at: new Date(now - 15_000).toISOString() })}\n`);
-  const guarded = await factoryUsage({
+  const { usage: guarded } = await factoryUsageWithProof({
     project: "owner/repo",
     updated_at: new Date(now + 200_000).toISOString(),
     tasks: [
@@ -286,7 +286,7 @@ test("factoryUsage resolves missing sessions read-only with strict identity, tim
   await writeSession(uuid(507), { cwd: wtSolo, repository: "owner/repo", created: now - 25_000 }, "claude-sonnet-5.5", 1_000_000_000);
   const soloRegistry = join(regDir, "solo-sessions.jsonl");
   await writeFile(soloRegistry, `${JSON.stringify({ id: uuid(507), role: "implementation", task: "solo-task", at: new Date(now - 15_000).toISOString() })}\n`);
-  const solo = await factoryUsage({
+  const { usage: solo } = await factoryUsageWithProof({
     project: "owner/repo",
     tasks: [{
       id: "solo-task",

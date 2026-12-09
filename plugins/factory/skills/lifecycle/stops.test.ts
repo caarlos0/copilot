@@ -3,9 +3,9 @@ import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { eventsFile } from "./broker.ts";
+import { eventsFile, stopCauses, stopClasses } from "./broker.ts";
 import { groupStops, type Factory } from "./factory-data.ts";
-import { causeTaskId, causeTaskValues, causes, classes, clip, detectStops, dismissStop, isStopDismissed, recordStop, scanStops, stopId } from "./stops.ts";
+import { causeTaskId, causeTaskValues, clip, detectStops, dismissStop, recordStop, scanStops, stopId, stopStatus } from "./stops.ts";
 import type { Stop } from "./stops.ts";
 
 async function fixture(t: TestContext) {
@@ -48,7 +48,7 @@ test("recordStop appends one stop.recorded event per stop_id", async (t) => {
 
 test("recordStop refuses a cause or a class that is not in the lists", async (t) => {
   const file = await fixture(t);
-  assert.ok(causes.includes("emit-refused") && classes.includes("none"));
+  assert.ok(stopCauses.includes("emit-refused") && stopClasses.includes("none"));
   await assert.rejects(recordStop(file, stop("k", { cause: "tired" })), /cause must be one of/);
   await assert.rejects(recordStop(file, stop("k", { class: "someone" })), /class must be one of/);
   await assert.rejects(readFile(eventsFile(file), "utf8"), { code: "ENOENT" });
@@ -190,8 +190,8 @@ test("dismissStop records stop.dismissed once, hides the stop from scanStops, an
   assert.equal(await dismissStop(file, "missing"), null);
   assert.deepEqual(await dismissStop(file, first.stop_id), { dismissed: true, recorded: true });
   assert.deepEqual(await dismissStop(file, first.stop_id), { dismissed: true, recorded: false });
-  assert.equal(await isStopDismissed(file, first.stop_id), true);
-  assert.equal(await isStopDismissed(file, second.stop_id), false);
+  assert.equal((await stopStatus(file, first.stop_id)).dismissed, true);
+  assert.equal((await stopStatus(file, second.stop_id)).dismissed, false);
 
   assert.deepEqual(await recordStop(file, first), { recorded: false }, "A dismissed stop is already recorded and is not appended again.");
   const scanned = await scanStops(file, world([]));
