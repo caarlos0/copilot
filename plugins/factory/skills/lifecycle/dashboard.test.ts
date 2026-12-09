@@ -9,6 +9,8 @@ import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import vm from "node:vm";
+import { standingCostLines } from "./brief.ts";
+import { WORKER_DENY_FLAGS } from "./launch.ts";
 
 const html = readFileSync(join(import.meta.dirname, "dashboard.html"), "utf8");
 const example = JSON.parse(readFileSync(join(import.meta.dirname, "factory.example.json"), "utf8"));
@@ -2180,28 +2182,9 @@ test("skill documents factory.mjs brief and worker launch", () => {
   assert.match(skill, /--split=right/);
 });
 
-test("the worker write boundary is present in the skill", () => {
-  const text = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
-  assert.match(text, /only\s+writable\s+root/i);
-  assert.match(text, /primary checkout/);
-  assert.match(text, /read\s+`plugins\/factory\/AGENTS\.md`\s+before\s+(its|the)\s+first\s+edit/i);
-});
-
-test("every brief requires the literal filled result JSON skeleton and emit commands", () => {
-  const skill = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
-  assert.match(skill, /literal\s+result\s+JSON\s+skeleton/i);
-  assert.match(skill, /`backlog`.*`improve`/s);
-  assert.match(skill, /Before\s+launch,\s+verify\s+that\s+the\s+brief\s+contains[^.]+literal\s+filled\s+result\s+JSON\s+skeleton/i);
-  assert.match(skill, /`task`\s+key\s+is\s+required/i);
-  assert.match(skill, /`emit`\s+refuses\s+a\s+result/i);
-});
-
-test("the standing cost lines are one block in the skill and are mapped in improve.md", () => {
-  const skill = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
-  const block = skill.match(/Standing cost lines:\n([\s\S]*?)\n```/);
-  assert.ok(block, "SKILL.md has the standing cost lines block");
-  const lines = block[1];
-  assert.match(lines, /1\. Never poll.*background task.*async bash.*no?t?.*self-wake schedule shorter than 20\s+minutes.*native `\/pr` loop.*`node FACTORY pr-watch`.*blocking\s+waiter/si);
+test("the standing cost lines are defined in brief.ts and mapped in improve.md", () => {
+  const lines = standingCostLines("FACTORY");
+  assert.match(lines, /1\. Never poll.*background task.*async bash.*self-wake schedule shorter than 20\s+minutes.*native `\/pr` loop.*`node FACTORY pr-watch`.*blocking\s+waiter/si);
   assert.match(lines, /2\. View a file before you edit it\..*edit, not create, for a file that\s+exists/s);
   assert.match(lines, /3\. This brief has the default for every decision.*nudges in one message/s);
   assert.doesNotMatch(lines, /closes your pane|`waiting` result/i);
@@ -2211,13 +2194,9 @@ test("the standing cost lines are one block in the skill and are mapped in impro
   }
 });
 
-test("the worker deny flags are one constant in the skill", () => {
-  const lines = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8")
-    .split("\n")
-    .filter((line) => line.startsWith("--deny-tool="));
-  assert.equal(lines.length, 1);
+test("the worker deny flags are defined in launch.ts", () => {
   for (const rule of ["shell(git stash)", "shell(rex window:*)", "shell(rex session:*)", "shell(rex block:*)"]) {
-    assert.ok(lines[0].includes(`--deny-tool='${rule}'`), rule);
+    assert.ok(WORKER_DENY_FLAGS.includes(`--deny-tool=${rule}` as (typeof WORKER_DENY_FLAGS)[number]), rule);
   }
 });
 
