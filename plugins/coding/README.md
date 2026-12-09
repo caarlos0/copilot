@@ -29,7 +29,7 @@ Start one with `copilot --agent coding:<name>`.
 
 | Group | Skills |
 | --- | --- |
-| Review and quality | `review`, `simplifier`, `writing-tests`, `change-impact-auditor`, `context-audit` |
+| Review and quality | `engineering`, `review`, `simplifier`, `writing-tests`, `change-impact-auditor`, `context-audit` |
 | Languages | `go-conventions`, `go-doc`, `rust-specialist`, `apple-developer` |
 | Performance | `go-performance`, `rust-performance`, `python-performance`, `typescript-performance` |
 | Debugging | `runtime-process-debugging` |
