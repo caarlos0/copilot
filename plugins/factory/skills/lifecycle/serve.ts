@@ -882,17 +882,14 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     return Buffer.concat(chunks);
   }
 
-  // Reads a same-origin POST body of the given content type, at most 16 KiB.
-  async function readBody(request: IncomingMessage, type: string) {
+  // Reads a same-origin JSON POST body, at most 16 KiB.
+  async function readJSONBody(request: IncomingMessage): Promise<any> {
     checkSameOrigin(request);
-    if (request.headers["content-type"]?.split(";")[0].trim() !== type) {
-      throw new HttpError(415, `State changes require ${type}.`);
+    if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
+      throw new HttpError(415, "State changes require application/json.");
     }
-    return (await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8");
+    return JSON.parse((await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8"));
   }
-
-  const readJSONBody = async (request: IncomingMessage): Promise<any> =>
-    JSON.parse(await readBody(request, "application/json"));
 
   const wakeCooldownMs = 15_000;
   const wakeRetryBaseMs = 2_000;

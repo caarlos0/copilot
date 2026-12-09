@@ -9899,14 +9899,13 @@ async function startServer(options, hooks = {}) {
       throw new HttpError(413, `${label} is too large.`);
     return Buffer.concat(chunks);
   }
-  async function readBody(request, type) {
+  async function readJSONBody(request) {
     checkSameOrigin(request);
-    if (request.headers["content-type"]?.split(";")[0].trim() !== type) {
-      throw new HttpError(415, `State changes require ${type}.`);
+    if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
+      throw new HttpError(415, "State changes require application/json.");
     }
-    return (await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8");
+    return JSON.parse((await readBinaryBody(request, maxBody, "State change (maximum 16 KiB)")).toString("utf8"));
   }
-  const readJSONBody = async (request) => JSON.parse(await readBody(request, "application/json"));
   const wakeCooldownMs = 15000;
   const wakeRetryBaseMs = 2000;
   const wakeRetryMaxMs = 15000;
