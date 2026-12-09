@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -161,4 +161,59 @@ test("the dashboard lists a state directory created after it started", async (t)
   assert.deepEqual((await list()).sort(), ["legacy.repo-factory.json", factoryFile]);
   const served = await fetch(new URL(`/api/factory?file=${factoryFile}`, url));
   assert.equal((await served.json()).project, "new/repo");
+});
+
+test("brief discovery follows dual-root precedence for regular files, dangling links, and disallowed entries", async (t) => {
+  const directory = await home(t, "copilot-coordinator", "copilot-factory");
+  const legacy = state(directory, "copilot-coordinator");
+  const current = state(directory, "copilot-factory");
+  const outside = await mkdtemp(join(tmpdir(), "factory-dual-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, "secret.md"), "secret\n");
+
+  const data = JSON.parse(example);
+  const task9 = data.tasks.find((item: { id: string }) => item.id === "issue-9");
+  task9.workers = {
+    investigation: { status: "closed", mode: "one-shot", brief: "both-roots.md", result: "owner.repo-issue-9-investigation-result.json" },
+    implementation: { status: "closed", brief: "dangling-first.md", result: "owner.repo-issue-9-implementation-result.json" },
+    review: { status: "closed", brief: "disallowed-link.md", result: "owner.repo-issue-9-review-result.json" },
+  };
+  const task3 = data.tasks.find((item: { id: string }) => item.id === "issue-3");
+  task3.workers = {
+    implementation: { status: "closed", brief: "disallowed-dir.md", result: "owner.repo-issue-3-implementation-result.json" },
+  };
+  await writeFile(join(current, factoryFile), JSON.stringify(data));
+
+  // Same name in both roots -> current wins.
+  await writeFile(join(legacy, "both-roots.md"), "legacy copy\n");
+  await writeFile(join(current, "both-roots.md"), "current copy\n");
+
+  // Dangling symlink in current + regular file in legacy -> legacy wins.
+  await symlink(join(current, "missing-target.md"), join(current, "dangling-first.md"));
+  await writeFile(join(legacy, "dangling-first.md"), "legacy fallback\n");
+
+  // External symlink in current + regular file in legacy -> disallowed earlier match blocks legacy.
+  await symlink(join(outside, "secret.md"), join(current, "disallowed-link.md"));
+  await writeFile(join(legacy, "disallowed-link.md"), "legacy blocked\n");
+
+  // Directory in current + regular file in legacy -> disallowed earlier match blocks legacy.
+  await mkdir(join(current, "disallowed-dir.md"));
+  await writeFile(join(legacy, "disallowed-dir.md"), "legacy blocked dir\n");
+
+  const url = await dashboard(t, directory);
+  const served = await fetch(new URL(`/api/factory?file=${factoryFile}`, url));
+  assert.equal(served.status, 200);
+  const body = await served.json();
+  assert.deepEqual(body.briefs, {
+    "issue-9": {
+      investigation: "both-roots.md",
+      implementation: "dangling-first.md",
+    },
+  });
+
+  const artifact = (name: string) => fetch(new URL(`/api/artifact?file=${factoryFile}&name=${encodeURIComponent(name)}`, url));
+  assert.equal(await (await artifact("both-roots.md")).text(), "current copy\n");
+  assert.equal(await (await artifact("dangling-first.md")).text(), "legacy fallback\n");
+  assert.equal((await artifact("disallowed-link.md")).status, 403);
+  assert.equal((await artifact("disallowed-dir.md")).status, 403);
 });

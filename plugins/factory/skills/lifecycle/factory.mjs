@@ -9156,7 +9156,7 @@ __export(exports_serve, {
 });
 import { createHash as createHash2, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { lstat as lstat3, mkdir as mkdir4, readFile as readFile11, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
+import { access, constants as fsConstants, lstat as lstat3, mkdir as mkdir4, readFile as readFile11, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
 import { homedir as homedir5, networkInterfaces } from "node:os";
 import { dirname as dirname9, extname as extname7, join as join15, resolve as resolve10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -9198,8 +9198,7 @@ async function lstatDirStamp(path) {
   try {
     return formatStatStamp(await lstat3(path, { bigint: true }));
   } catch (error) {
-    const code = errorCode4(error);
-    if (code === "ENOENT" || code === "ENOTDIR")
+    if (errorCode4(error) === "ENOENT")
       return "missing";
     throw error;
   }
@@ -9450,23 +9449,42 @@ async function startServer(options, hooks = {}) {
   }
   const currentBriefRootsKey = () => directories.map(({ configured, directory }) => `${configured}\x00${directory}`).join(`
 `);
-  async function indexBriefDir(dirPath) {
-    let info;
+  const nonAscii = /[^\x00-\x7f]/;
+  const briefDirCache = new Map;
+  async function indexBriefDir(configured, directory, folder) {
+    const dirPath = folder ? join15(configured, folder) : configured;
+    const expected = folder ? join15(directory, folder) : directory;
+    const miss = (status, stamp = "") => {
+      briefDirCache.delete(expected);
+      return { dirPath: expected, stamp, status, entries: new Map, lower: new Set, hasNonAscii: false };
+    };
+    let stamp = "";
     try {
-      info = await lstat3(dirPath, { bigint: true });
-    } catch (error) {
-      const code = errorCode4(error);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        return { dirPath, stamp: "missing", status: "missing", entries: new Map };
+      if (folder) {
+        const info = await lstat3(dirPath, { bigint: true });
+        stamp = formatStatStamp(info);
+        if (info.isSymbolicLink() || !info.isDirectory())
+          return miss("fallback", stamp);
       }
-      return { dirPath, stamp: "", status: "fallback", entries: new Map };
+      if (await realpath4(dirPath) !== expected)
+        return miss("fallback", stamp);
+      if (!folder) {
+        const info = await stat8(dirPath, { bigint: true });
+        stamp = formatStatStamp(info);
+        if (!info.isDirectory())
+          return miss("fallback", stamp);
+      }
+      await access(dirPath, fsConstants.X_OK);
+    } catch (error) {
+      return errorCode4(error) === "ENOENT" ? miss("missing", "missing") : miss("fallback", stamp);
     }
-    const stamp = formatStatStamp(info);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      return { dirPath, stamp, status: "fallback", entries: new Map };
-    }
+    const cached = briefDirCache.get(expected);
+    if (cached && cached.stamp === stamp)
+      return cached;
     try {
       const entries = new Map;
+      const lower = new Set;
+      let hasNonAscii = false;
       for (const dirent of await readdir5(dirPath, { withFileTypes: true })) {
         if (dirent.isFile())
           entries.set(dirent.name, "file");
@@ -9474,18 +9492,32 @@ async function startServer(options, hooks = {}) {
           entries.set(dirent.name, "dir");
         else
           entries.set(dirent.name, "other");
+        lower.add(dirent.name.toLowerCase());
+        if (!hasNonAscii && nonAscii.test(dirent.name))
+          hasNonAscii = true;
       }
-      return { dirPath, stamp, status: "ok", entries };
-    } catch {
-      return { dirPath, stamp, status: "fallback", entries: new Map };
+      const indexed = { dirPath: expected, stamp, status: "ok", entries, lower, hasNonAscii };
+      briefDirCache.set(expected, indexed);
+      return indexed;
+    } catch (error) {
+      return errorCode4(error) === "ENOENT" ? miss("missing", "missing") : miss("fallback", stamp);
     }
   }
   async function buildBriefIndex() {
     const rootsKey = currentBriefRootsKey();
-    const roots = await Promise.all(directories.map(async ({ directory }) => [
-      await indexBriefDir(directory),
-      await indexBriefDir(join15(directory, "briefs"))
-    ]));
+    const active = new Set;
+    const roots = await Promise.all(directories.map(async ({ configured, directory }) => {
+      active.add(directory);
+      active.add(join15(directory, "briefs"));
+      return [
+        await indexBriefDir(configured, directory, ""),
+        await indexBriefDir(configured, directory, "briefs")
+      ];
+    }));
+    for (const key of briefDirCache.keys()) {
+      if (!active.has(key))
+        briefDirCache.delete(key);
+    }
     const dirStamps = [];
     for (const [rootDir, briefsDir] of roots) {
       dirStamps.push([rootDir.dirPath, rootDir.stamp], [briefsDir.dirPath, briefsDir.stamp]);
@@ -9495,46 +9527,33 @@ async function startServer(options, hooks = {}) {
   async function taskBriefsWithIndex(file, data, index) {
     const checked = new Map;
     let allCacheable = index.roots.every(([rootDir, briefsDir]) => rootDir.status !== "fallback" && briefsDir.status !== "fallback");
-    const probe = async (name) => {
-      const memo = checked.get(name);
-      if (memo)
-        return memo.exists;
+    const classify = (name) => {
       try {
         briefName(name);
       } catch {
-        checked.set(name, { exists: false, cacheable: true });
         return false;
       }
       const isSub = name.startsWith("briefs/");
       const base = isSub ? name.slice("briefs/".length) : name;
       const folderIndex = isSub ? 1 : 0;
+      let lower;
       for (const root of index.roots) {
         const dir = root[folderIndex];
-        if (dir.status === "fallback") {
-          allCacheable = false;
-          const exists = await existingBrief(name);
-          checked.set(name, { exists, cacheable: false });
-          return exists;
-        }
+        if (dir.status === "fallback")
+          return "fallback";
         if (dir.status === "missing")
           continue;
         const kind = dir.entries.get(base);
-        if (kind === undefined)
-          continue;
-        if (kind === "file") {
-          checked.set(name, { exists: true, cacheable: true });
+        if (kind === "file")
           return true;
-        }
-        if (kind === "dir") {
-          checked.set(name, { exists: false, cacheable: true });
+        if (kind === "dir")
           return false;
-        }
-        allCacheable = false;
-        const exists = await existingBrief(name);
-        checked.set(name, { exists, cacheable: false });
-        return exists;
+        if (kind === "other")
+          return "fallback";
+        lower ??= base.toLowerCase();
+        if (dir.lower.has(lower) || dir.hasNonAscii)
+          return "fallback";
       }
-      checked.set(name, { exists: false, cacheable: true });
       return false;
     };
     const briefs = {};
@@ -9543,7 +9562,18 @@ async function startServer(options, hooks = {}) {
       roles.push(["task", [taskBriefName(task)]]);
       for (const [role, names] of roles) {
         for (const name of names) {
-          if (await probe(name)) {
+          let exists = checked.get(name);
+          if (exists === undefined) {
+            const verdict = classify(name);
+            if (verdict === "fallback") {
+              allCacheable = false;
+              exists = await existingBrief(name);
+            } else {
+              exists = verdict;
+            }
+            checked.set(name, exists);
+          }
+          if (exists) {
             (briefs[task.id] ??= {})[role] = name;
             break;
           }

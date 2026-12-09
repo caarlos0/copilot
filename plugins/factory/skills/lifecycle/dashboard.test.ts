@@ -4878,5 +4878,180 @@ test("snapshot cache discards mid-build mutations and never bypasses Host/auth e
   assert.equal(badHostStatus, 403);
 });
 
+test("brief discovery tracks file-only mutations, fallback order, and non-regular or swapped entries", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-briefs-mut-"));
+  const outside = await mkdtemp(join(tmpdir(), "factory-briefs-outside-"));
+  const linkDir = await mkdtemp(join(tmpdir(), "factory-briefs-link-"));
+
+  const data = structuredClone(example);
+  const task3 = data.tasks.find((item: Json) => item.id === "issue-3");
+  task3.workers = {};
+  const task9 = data.tasks.find((item: Json) => item.id === "issue-9");
+  task9.workers = {
+    investigation: { status: "closed", mode: "one-shot", brief: "custom-recorded.txt", result: "owner.repo-issue-9-investigation-result.json" },
+    implementation: { status: "closed", result: "owner.repo-issue-9-implementation-result.json" },
+  };
+  await writeFile(join(directory, factoryFile), JSON.stringify(data));
+  await writeFile(join(outside, "secret.md"), "secret\n");
+  await writeFile(join(outside, "issue-3.md"), "outside-brief\n");
+
+  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  t.after(async () => {
+    await srv.close();
+    await rm(directory, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+    await rm(linkDir, { recursive: true, force: true });
+  });
+
+  const path = `/api/factory?file=${factoryFile}`;
+  const poll = (tag?: string) => get(srv.url, path, tag ? { headers: { "If-None-Match": tag } } : {});
+  const artifact = (name: string) => get(srv.url, `/api/artifact?file=${encodeURIComponent(factoryFile)}&name=${encodeURIComponent(name)}`);
+
+  // Cold missing briefs/ -> empty briefs map and 304 on unchanged poll.
+  let res = await poll();
+  assert.equal(res.status, 200);
+  let tag = res.headers.get("etag")!;
+  assert.deepEqual((await res.json()).briefs, {});
+  assert.equal((await poll(tag)).status, 304);
+
+  // Create briefs/ and task briefs: workerless task gets task key, workers fall back to briefs/.
+  await mkdir(join(directory, "briefs"));
+  await writeFile(join(directory, "briefs", "issue-3.md"), "# Task 3\n");
+  await writeFile(join(directory, "briefs", "issue-9.md"), "# Task 9\n");
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.notEqual(res.headers.get("etag"), tag);
+  tag = res.headers.get("etag")!;
+  assert.deepEqual((await res.json()).briefs, {
+    "issue-3": { task: "briefs/issue-3.md" },
+    "issue-9": { investigation: "briefs/issue-9.md", implementation: "briefs/issue-9.md", task: "briefs/issue-9.md" },
+  });
+  assert.equal((await poll(tag)).status, 304);
+
+  // Add conventional + recorded (non-.md) root briefs: recorded > conventional > briefs/.
+  await writeFile(join(directory, "owner.repo-issue-9-investigation-brief.md"), "# Conv inv\n");
+  await writeFile(join(directory, "custom-recorded.txt"), "# Recorded inv\n");
+  await writeFile(join(directory, "owner.repo-issue-9-implementation-brief.md"), "# Conv impl\n");
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.deepEqual((await res.json()).briefs, {
+    "issue-3": { task: "briefs/issue-3.md" },
+    "issue-9": {
+      investigation: "custom-recorded.txt",
+      implementation: "owner.repo-issue-9-implementation-brief.md",
+      task: "briefs/issue-9.md",
+    },
+  });
+
+  // Remove recorded brief -> falls back to conventional; remove briefs/ -> disappears; recreate briefs/ -> returns.
+  await rm(join(directory, "custom-recorded.txt"));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.equal((await res.json()).briefs["issue-9"].investigation, "owner.repo-issue-9-investigation-brief.md");
+
+  await rm(join(directory, "briefs"), { recursive: true, force: true });
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.deepEqual((await res.json()).briefs, {
+    "issue-9": {
+      investigation: "owner.repo-issue-9-investigation-brief.md",
+      implementation: "owner.repo-issue-9-implementation-brief.md",
+    },
+  });
+
+  await mkdir(join(directory, "briefs"));
+  await writeFile(join(directory, "briefs", "issue-3.md"), "# Recreated 3\n");
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.equal((await res.json()).briefs["issue-3"].task, "briefs/issue-3.md");
+
+  // Non-regular entry (directory with brief name) is not advertised and artifact refuses 403.
+  await rm(join(directory, "owner.repo-issue-9-investigation-brief.md"));
+  await mkdir(join(directory, "owner.repo-issue-9-investigation-brief.md"));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.equal((await res.json()).briefs["issue-9"].investigation, undefined);
+  assert.equal((await artifact("owner.repo-issue-9-investigation-brief.md")).status, 403);
+
+  // Chained symlink whose external hop changes without altering the indexed folder's stamp.
+  await rm(join(directory, "owner.repo-issue-9-implementation-brief.md"));
+  await writeFile(join(directory, "real-impl.md"), "# Real impl\n");
+  const hop = join(linkDir, "hop.md");
+  await symlink(join(directory, "real-impl.md"), hop);
+  await symlink(hop, join(directory, "owner.repo-issue-9-implementation-brief.md"));
+  res = await poll(tag);
+  assert.equal(res.status, 304);
+  const chained = await (await poll()).json();
+  assert.equal(chained.briefs["issue-9"].implementation, "owner.repo-issue-9-implementation-brief.md");
+  assert.equal(await (await artifact("owner.repo-issue-9-implementation-brief.md")).text(), "# Real impl\n");
+
+  // Retarget external hop to outside secret (indexed directory stamp is untouched): must drop link and refuse artifact.
+  await rm(hop);
+  await symlink(join(outside, "secret.md"), hop);
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  tag = res.headers.get("etag")!;
+  assert.equal((await res.json()).briefs["issue-9"]?.implementation, undefined);
+  assert.equal((await artifact("owner.repo-issue-9-implementation-brief.md")).status, 403);
+
+  // Swapped briefs/ directory (symlink to outside directory): not advertised and artifact refuses 403.
+  await rm(join(directory, "briefs"), { recursive: true, force: true });
+  await symlink(outside, join(directory, "briefs"));
+  res = await poll(tag);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).briefs["issue-3"], undefined);
+  assert.equal((await artifact("briefs/issue-3.md")).status, 403);
+});
+
+test("brief discovery falls back for mixed-case and non-ASCII sibling entries", async (t) => {
+  const { startServer } = await import("./serve.ts");
+  const directory = await mkdtemp(join(tmpdir(), "factory-briefs-case-"));
+  const data = structuredClone(example);
+  const task9 = data.tasks.find((item: Json) => item.id === "issue-9");
+  task9.workers = {
+    implementation: { status: "closed", result: "owner.repo-issue-9-implementation-result.json" },
+  };
+  await writeFile(join(directory, factoryFile), JSON.stringify(data));
+  await writeFile(join(directory, "caf\u00e9.md"), "non-ascii sibling\n");
+
+  const probeName = "CaseProbe.tmp";
+  await writeFile(join(directory, probeName), "x");
+  let caseInsensitive = false;
+  try {
+    await stat(join(directory, probeName.toLowerCase()));
+    caseInsensitive = true;
+  } catch {
+    caseInsensitive = false;
+  }
+  await rm(join(directory, probeName));
+
+  const mixedName = "Owner.Repo-issue-9-implementation-brief.md";
+  await writeFile(join(directory, mixedName), "# Mixed case\n");
+
+  const srv = await startServer({ directory, port: "0", host: "127.0.0.1" });
+  t.after(async () => {
+    await srv.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const res = await get(srv.url, `/api/factory?file=${factoryFile}`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  if (caseInsensitive) {
+    assert.equal(body.briefs["issue-9"].implementation, "owner.repo-issue-9-implementation-brief.md");
+    const art = await get(srv.url, `/api/artifact?file=${encodeURIComponent(factoryFile)}&name=owner.repo-issue-9-implementation-brief.md`);
+    assert.equal(art.status, 200);
+    assert.equal(await art.text(), "# Mixed case\n");
+  } else {
+    assert.equal(body.briefs["issue-9"]?.implementation, undefined);
+  }
+});
+
 
 
