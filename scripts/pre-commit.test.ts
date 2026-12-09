@@ -23,6 +23,7 @@ function fixture(t: TestContext) {
   chmodSync(join(repo, ".githooks/pre-commit"), 0o755);
   writeFileSync(join(repo, ".bun-version"), "1.4.5\n");
   writeFileSync(join(repo, "scripts/build.ts"), "// build\n");
+  writeFileSync(join(repo, "scripts/bundles.ts"), "// bundles\n");
   writeFileSync(join(repo, "scripts/bun-version.ts"), "// version\n");
   writeFileSync(join(repo, "plugins/demo/package.json"), "{}\n");
   writeFileSync(join(repo, "plugins/demo/a.ts"), "export const a = 1;\n");
@@ -103,7 +104,7 @@ test("unstaged source changes fail the commit", (t) => {
 });
 
 test("staged shared build inputs rebuild every plugin", (t) => {
-  for (const shared of [".bun-version", "scripts/bun-version.ts"]) {
+  for (const shared of [".bun-version", "scripts/bundles.ts", "scripts/bun-version.ts"]) {
     const { repo, git, calls } = fixture(t);
     writeFileSync(join(repo, shared), "updated\n");
     git("add", shared);
@@ -118,7 +119,7 @@ test("staged shared build inputs rebuild every plugin", (t) => {
 });
 
 test("unstaged edits to shared build inputs fail a staged plugin commit", (t) => {
-  for (const shared of [".bun-version", "scripts/bun-version.ts"]) {
+  for (const shared of [".bun-version", "scripts/bundles.ts", "scripts/bun-version.ts"]) {
     const { repo, git, calls } = fixture(t);
     writeFileSync(join(repo, "plugins/demo/a.ts"), "export const a = 6;\n");
     git("add", "plugins/demo/a.ts");

@@ -39,3 +39,9 @@ jobs:
             bun run --cwd "plugins/$plugin" build
           done
           git diff --exit-code
+          untracked=$(git ls-files --others --exclude-standard -- ':(glob)plugins/**/*.mjs')
+          if [ -n "$untracked" ]; then
+            echo "Untracked generated .mjs files found:" >&2
+            printf '%s\n' "$untracked" >&2
+            exit 1
+          fi
