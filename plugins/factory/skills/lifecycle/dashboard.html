@@ -225,18 +225,17 @@
       .settings-panel > .field-hint { margin: 0 0 12px; }
       .move-form input { display: block; width: 100%; margin: 6px 0 0; padding: 5px 12px; background: var(--bg); font-weight: 400; }
       #rule-list, #improve-list, #ignored-list { list-style: none; margin: 0; padding: 0; }
-      #producers-note { margin: 16px 24px 0; }
+      #producers-note, #attention-note, #attention-empty, #stops-note, #stops-empty { margin: 16px 24px 0; }
       #producers-note:empty { display: none; }
       #producers-view h3.section { margin: 0; padding: 16px 24px 0; border-top: 1px solid var(--border); }
       #ignored-list li, #ignored-empty { padding: 8px 24px; overflow-wrap: anywhere; }
       #ignored-empty { margin: 0; }
-      #attention-note, #attention-empty { margin: 16px 24px 0; }
       #attention-list { list-style: none; margin: 16px 0 0; padding: 0; border-top: 1px solid var(--border); }
       .attention-text { white-space: pre-wrap; overflow-wrap: anywhere; }
       .attention-options { margin: 8px 0; padding-left: 20px; }
       .attention-answers { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
-      .attention-answer { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .attention-answers p { flex-basis: 100%; margin: 0; }
+      .attention-answer, .stop-action { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .attention-answers p, .stop-group-head p, .stop-actions p { flex-basis: 100%; margin: 0; }
       #attention-badge { display: inline-flex; align-items: center; gap: 6px; color: var(--attention);
         border-color: color-mix(in srgb, var(--attention) 45%, var(--border)); }
       #attention-badge[hidden] { display: none; }
@@ -245,20 +244,16 @@
         border-color: color-mix(in srgb, var(--blocked) 45%, var(--border)); }
       #stops-badge[hidden] { display: none; }
       #stops-badge[aria-pressed="true"] { background: color-mix(in srgb, var(--blocked) 14%, var(--bg)); }
-      #stops-note, #stops-empty { margin: 16px 24px 0; }
       #stops-list { margin: 16px 0 0; border-top: 1px solid var(--border); }
       .stop-group + .stop-group { border-top: 1px solid var(--border); }
       .stop-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px;
         padding: 12px 24px; background: var(--bg-muted); border-bottom: 1px solid var(--border); }
       .stop-group-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 13px; }
       .stop-group-title .counter { margin-left: 0; }
-      .stop-group-head p { flex-basis: 100%; margin: 0; }
       .stop-group-list { list-style: none; margin: 0; padding: 0; }
       .stop-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 0 0; font-size: 12px; }
       .stop-detail { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
       .stop-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
-      .stop-action { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .stop-actions p { flex-basis: 100%; margin: 0; }
       body:has(dialog[open]) { overflow: hidden; }
       .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
         position: sticky; top: 0; z-index: 1; padding: 16px 24px; background: var(--bg-muted);
