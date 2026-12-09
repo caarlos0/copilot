@@ -77,21 +77,144 @@ test("plugin layout: root LICENSE only, no root package.json, every plugin has R
   }
 });
 
-test("agent skills: preload names are unqualified", () => {
+function shippedSkillNames(): Set<string> {
+  const names = new Set<string>();
+  for (const plugin of pluginNames()) {
+    const skillsDir = join(pluginsDir, plugin, "skills");
+    if (!existsSync(skillsDir)) continue;
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(join(skillsDir, entry.name, "SKILL.md"))) {
+        names.add(entry.name);
+      }
+    }
+  }
+  return names;
+}
+
+const externalCompanionPreloads: Record<string, ReadonlySet<string>> = {
+  "plugins/factory/agents/general.agent.md": new Set(["autonomy-dial", "progress-contract"]),
+};
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function parseFrontmatterSkills(frontmatter: string): string[] {
+  const lines = frontmatter.split(/\r?\n/);
+  const idx = lines.findIndex((line) => /^skills:\s*(?:#.*)?$|^skills:\s*\[/.test(line));
+  if (idx === -1) return [];
+
+  const line = lines[idx];
+  const inline = line.match(/^skills:\s*\[(.*)\]\s*(?:#.*)?$/);
+  if (inline) {
+    const body = inline[1].trim();
+    if (!body) return [];
+    return body.split(",").map(unquoteYamlScalar).filter(Boolean);
+  }
+
+  const items: string[] = [];
+  for (let i = idx + 1; i < lines.length; i++) {
+    const next = lines[i];
+    if (/^\s*(?:#.*)?$/.test(next)) continue;
+    const item = next.match(/^[ \t]+-[ \t]+(.+?)(?:\s+#.*)?$/);
+    if (!item) break;
+    const value = unquoteYamlScalar(item[1]);
+    if (value) items.push(value);
+  }
+  return items;
+}
+
+function validateAgentPreloads(
+  agentPath: string,
+  markdown: string,
+  shippedSkills: ReadonlySet<string>,
+  externalAllowed: Record<string, ReadonlySet<string>> = externalCompanionPreloads,
+) {
+  const fm = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  assert.ok(fm, `${agentPath} is missing YAML frontmatter`);
+  const allowedExternal = externalAllowed[agentPath];
+  for (const skill of parseFrontmatterSkills(fm[1])) {
+    assert.ok(!skill.includes(":"), `${agentPath} preloads qualified skill "${skill}"`);
+    assert.ok(
+      shippedSkills.has(skill) || allowedExternal?.has(skill),
+      `${agentPath} preloads unknown skill "${skill}"`,
+    );
+  }
+}
+
+test("agent skills: every preload resolves to a shipped skill or declared external companion", () => {
+  const shippedSkills = shippedSkillNames();
   const agents = walk(pluginsDir, (rel) => rel.endsWith(".agent.md"));
   assert.ok(agents.length > 0);
   for (const rel of agents) {
+    const agentPath = `plugins/${rel}`;
     const text = readFileSync(join(pluginsDir, rel), "utf8");
-    const fm = text.match(/^---\n([\s\S]*?)\n---/);
-    assert.ok(fm, `plugins/${rel} is missing YAML frontmatter`);
-    const skillsBlock = fm[1].match(/^skills:\n((?:[ \t]+-[ \t]+.+\n?)*)/m);
-    if (!skillsBlock) continue;
-    for (const line of skillsBlock[1].split("\n")) {
-      const item = line.match(/^[ \t]+-[ \t]+(.+?)\s*$/)?.[1];
-      if (!item) continue;
-      assert.ok(!item.includes(":"), `plugins/${rel} preloads qualified skill "${item}"`);
-    }
+    validateAgentPreloads(agentPath, text, shippedSkills);
   }
+});
+
+test("agent skills validation rejects typos, inline qualified preloads, and undeclared external preloads", () => {
+  const shipped = new Set(["stop-slop", "simplifier", "lifecycle"]);
+
+  validateAgentPreloads(
+    "plugins/coding/agents/demo.agent.md",
+    "---\nname: demo\nskills: [stop-slop, 'simplifier']\n---\n",
+    shipped,
+  );
+  validateAgentPreloads(
+    "plugins/factory/agents/general.agent.md",
+    "---\nname: general\nskills:\n  - lifecycle\n  - autonomy-dial\n  - progress-contract\n---\n",
+    shipped,
+  );
+
+  assert.throws(
+    () =>
+      validateAgentPreloads(
+        "plugins/coding/agents/demo.agent.md",
+        "---\nname: demo\nskills:\n  - stop-slpo\n---\n",
+        shipped,
+      ),
+    /plugins\/coding\/agents\/demo\.agent\.md preloads unknown skill "stop-slpo"/,
+  );
+  assert.throws(
+    () =>
+      validateAgentPreloads(
+        "plugins/coding/agents/demo.agent.md",
+        "---\nname: demo\nskills: [coding:stop-slop]\n---\n",
+        shipped,
+      ),
+    /plugins\/coding\/agents\/demo\.agent\.md preloads qualified skill "coding:stop-slop"/,
+  );
+  assert.throws(
+    () =>
+      validateAgentPreloads(
+        "plugins/coding/agents/demo.agent.md",
+        "---\nname: demo\nskills: [autonomy-dial]\n---\n",
+        shipped,
+      ),
+    /plugins\/coding\/agents\/demo\.agent\.md preloads unknown skill "autonomy-dial"/,
+  );
+});
+
+test("root README.md plugin table matches marketplace plugins", () => {
+  const lines = readFileSync(join(repoRoot, "README.md"), "utf8").split(/\r?\n/);
+  const start = lines.findIndex((line) => line === "## Plugins");
+  assert.notEqual(start, -1, "README.md must have a ## Plugins section");
+
+  const listed: string[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (lines[i].startsWith("## ")) break;
+    const row = lines[i].match(/^\|\s*\[`([^`]+)`\]\(plugins\/([^)]+)\)\s*\|/);
+    if (!row) continue;
+    assert.equal(row[1], row[2], `README.md plugin table link mismatch for "${row[1]}"`);
+    listed.push(row[1]);
+  }
+
+  assert.deepEqual(listed.sort(), pluginNames(), "README.md plugin table must match plugins/ directories");
 });
 
 test("only declared generated .mjs bundles exist and .gitattributes marks them generated", () => {
