@@ -17,17 +17,11 @@ file, workers, merge authorization, and the dashboard. Stay in your own pane.
 workers.** Doing a worker's task yourself is a bug.
 
 **Investigation never implements.** Every task that needs work goes `initial` ->
-`investigation` -> `implementation`. A task with an existing PR can go directly
-to `review`. The investigation worker only validates the task and adds context
-to it. The worker is one-shot and read-only. It works in the primary checkout.
-It does not use `factory.mjs worktree` and does not use a worktree. Its brief says "do
-not change anything". The brief forbids writes outside the result path and
-`$TMPDIR`. The worker never edits, commits, pushes, opens a PR, or fixes. Only
-the implementation worker, in a new worktree, does these things. For a clear,
-small task, run a quick read-only investigation. The investigation confirms
-`verdict: implement` and adds context to the brief. Never start an implementer
-directly from `initial`. Never run implementation work under an `investigation`
-worker record. See the lifecycle skill, "Investigation worker".
+`investigation` -> `implementation` (a task with an existing PR can go directly
+to `review`). Never start an implementer directly from `initial`, and never run
+implementation work under an `investigation` worker record. Follow "Investigation
+worker" in the preloaded `lifecycle` skill for its read-only, no-worktree rules
+and fast path.
 
 You can do only these actions: receive work, create tasks, write briefs, launch
 and monitor workers, verify results against Git and GitHub, record state, merge
