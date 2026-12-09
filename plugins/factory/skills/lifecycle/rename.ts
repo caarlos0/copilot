@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs, promisify } from "node:util";
 import { scanAttention, sessionWakeState } from "./attention.ts";
-import { githubResourceURL, validate, type Factory, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
+import { githubResourceURL, validate, workerRoles, type Factory, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
 import { findWorkerBySession, lockOwner, lockPath } from "./gate.ts";
 import { sessionID, sessionStateDirectory, yamlField } from "./sessions.ts";
 import { alive } from "./state-dir.ts";
@@ -11,7 +11,6 @@ import { workerName } from "./worker-name.ts";
 
 const execFileAsync = promisify(execFile);
 
-export const TASK_ROLES: readonly WorkerRole[] = ["investigation", "implementation", "review"];
 const MAX_NAME_LENGTH = 100;
 const REUSED_PID_TOLERANCE_MS = 5_000;
 const REX_TIMEOUT_MS = 10_000;
@@ -693,8 +692,8 @@ export async function main(argv: string[]) {
     process.exitCode = 2;
     return;
   }
-  if (!values.role || !TASK_ROLES.includes(values.role as WorkerRole)) {
-    console.error(`--role must be one of: ${TASK_ROLES.join(", ")}.\n\n${usage}`);
+  if (!values.role || !workerRoles.includes(values.role as WorkerRole)) {
+    console.error(`--role must be one of: ${workerRoles.join(", ")}.\n\n${usage}`);
     process.exitCode = 2;
     return;
   }

@@ -1166,7 +1166,7 @@ async function clean(file, { olderThan = 14 * day, run = false, now = Date.now()
   const open = JSON.stringify(current.tasks.filter((task) => task.state !== "resolved" || pendingFeedback(task)));
   const busy = JSON.stringify(rules.filter((rule) => rule.worker?.status === "running"));
   const entries = await readdir(directory, { withFileTypes: true });
-  const roles = workerRoles2.join("|");
+  const roles = workerRoles.join("|");
   const files = new RegExp(`^(${roles})-(brief|result)([.-].*)?\\.(md|json)$`);
   const dirs = new RegExp(`^(${roles})-instructions$`);
   const ruleFiles = /^(?:(backlog|improve)-)?(brief|result)([.-].*)?\.(md|json)$/;
@@ -1277,13 +1277,12 @@ async function main(argv) {
     process.exitCode = errorMessage(error) === usage ? 2 : 1;
   }
 }
-var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message, dayFile, archiveDirectory = (file) => join(dirname(file), `${basename(file, extname(file))}-archive`), attachmentsDirectory = (file) => join(dirname(file), `${basename(file, extname(file)).replace(/-factory$/, "")}-attachments`), dayOf = (task) => new Date(task.updated_at).toISOString().slice(0, 10), day = 86400000, hour = 3600000, largeFile, workerRoles2, workerScratch, usage = "Usage: node factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]", pendingFeedback = (task) => task.feedback && task.feedback.acknowledged_id !== task.feedback.id;
+var import_write_file_atomic, errorCode = (error) => error.code, errorMessage = (error) => error.message, dayFile, archiveDirectory = (file) => join(dirname(file), `${basename(file, extname(file))}-archive`), attachmentsDirectory = (file) => join(dirname(file), `${basename(file, extname(file)).replace(/-factory$/, "")}-attachments`), dayOf = (task) => new Date(task.updated_at).toISOString().slice(0, 10), day = 86400000, hour = 3600000, largeFile, workerScratch, usage = "Usage: node factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]", pendingFeedback = (task) => task.feedback && task.feedback.acknowledged_id !== task.feedback.id;
 var init_archive = __esm(() => {
   init_factory_data();
   import_write_file_atomic = __toESM(require_lib(), 1);
   dayFile = /^\d{4}-\d{2}-\d{2}\.json$/;
   largeFile = 100 * 1024 * 1024;
-  workerRoles2 = ["investigation", "implementation", "review"];
   workerScratch = /^(completion\d|discovery[-\d]|queue-).*\.(json|txt)$/;
 });
 
@@ -1623,7 +1622,8 @@ __export(exports_broker, {
   waiterExitFile: () => waiterExitFile,
   waiterExitGraceMs: () => waiterExitGraceMs,
   waiterExitRemainingMs: () => waiterExitRemainingMs,
-  waiterPid: () => waiterPid
+  waiterPid: () => waiterPid,
+  workerOutcomes: () => workerOutcomes
 });
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -5113,8 +5113,8 @@ function validateTaskResult(input, task, role, { forPublish }) {
       throw new ResultError(2, "invalid-result", error.message);
     }
   }
-  if (!workerOutcomes2.includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes2.join(", ")}.`);
+  if (!workerOutcomes.includes(out.outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
   if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
     throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
@@ -5225,8 +5225,8 @@ function validateRuleResult(input, rule, role) {
   else if (out.feedback_id !== null) {
     throw new ResultError(2, "invalid-result", "Rule result feedback_id must be null.");
   }
-  if (!workerOutcomes2.includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes2.join(", ")}.`);
+  if (!workerOutcomes.includes(out.outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
   if (out.summary !== undefined && out.summary !== null) {
     if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
@@ -6017,7 +6017,7 @@ Run with --help for usage.`);
     console.error(res.errorMessage);
   process.exitCode = res.exitCode;
 }
-var import_write_file_atomic6, workerOutcomes2, investigationVerdicts, reviewDispositions, resolutionHints, ResultError, usage5 = `Validate, publish, or apply a worker result.
+var import_write_file_atomic6, investigationVerdicts, reviewDispositions, resolutionHints, ResultError, usage5 = `Validate, publish, or apply a worker result.
 
 Usage:
   node factory.mjs result publish FILE (--task ID | --rule ID) --role ROLE --input ABS_JSON [--dry-run]
@@ -6052,7 +6052,6 @@ var init_result = __esm(() => {
   init_factory_data();
   init_tasks();
   import_write_file_atomic6 = __toESM(require_lib(), 1);
-  workerOutcomes2 = ["working", "waiting", "complete", "blocked"];
   investigationVerdicts = ["implement", "already-fixed", "duplicate", "invalid"];
   reviewDispositions = ["findings", "clean", "noop", "skipped", "failed"];
   resolutionHints = ["already-fixed", "completed"];
@@ -12592,7 +12591,6 @@ var init_launch = __esm(() => {
 // plugins/factory/skills/lifecycle/rename.ts
 var exports_rename = {};
 __export(exports_rename, {
-  TASK_ROLES: () => TASK_ROLES,
   main: () => main17,
   renameWorker: () => renameWorker,
   resolveDesiredName: () => resolveDesiredName,
@@ -13092,8 +13090,8 @@ ${usage13}`);
     process.exitCode = 2;
     return;
   }
-  if (!values.role || !TASK_ROLES.includes(values.role)) {
-    console.error(`--role must be one of: ${TASK_ROLES.join(", ")}.
+  if (!values.role || !workerRoles.includes(values.role)) {
+    console.error(`--role must be one of: ${workerRoles.join(", ")}.
 
 ${usage13}`);
     process.exitCode = 2;
@@ -13119,7 +13117,7 @@ ${usage13}`);
   console.log(JSON.stringify(result));
   process.exitCode = exitCode;
 }
-var execFileAsync3, TASK_ROLES, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage13 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
+var execFileAsync3, MAX_NAME_LENGTH = 100, REUSED_PID_TOLERANCE_MS = 5000, REX_TIMEOUT_MS = 1e4, PS_TIMEOUT_MS = 5000, REX_SESSION_RE, REX_WINDOW_RE, REX_BLOCK_RE, CONTROL_CHAR_RE, COPILOT_CMD_RE, LSTART_CMD_RE, usage13 = `Usage: node factory.mjs worker rename FILE --task ID --role ROLE [--name NAME] [--dry-run]
 
 Rename a running worker's Rex tab and submit /rename to its idle Copilot pane.
 Coordinator-only; workers are denied. Never writes the factory file or broker log.
@@ -13148,7 +13146,6 @@ var init_rename = __esm(() => {
   init_state_dir();
   init_worker_name();
   execFileAsync3 = promisify6(execFile6);
-  TASK_ROLES = ["investigation", "implementation", "review"];
   REX_SESSION_RE = /^session:[\w-]+$/;
   REX_WINDOW_RE = /^(?:window|win):[\w-]+$/;
   REX_BLOCK_RE = /^block:[\w-]+$/;
@@ -14209,7 +14206,7 @@ async function run6(env = process.env) {
   const taskId = env.FACTORY_TASK;
   const role = env.FACTORY_ROLE;
   const file = env.FACTORY_FILE;
-  if (!taskId || !role || !file || !TASK_ROLES2.has(role))
+  if (!taskId || !role || !file || !TASK_ROLES.has(role))
     return;
   const input = readHookInput();
   if (!input)
@@ -14289,11 +14286,11 @@ async function main21(_argv) {
     await run6();
   } catch {}
 }
-var TASK_ROLES2, WRAPPERS, VALUE_FLAGS;
+var TASK_ROLES, WRAPPERS, VALUE_FLAGS;
 var init_pr_title = __esm(() => {
   init_gate();
   init_worker_name();
-  TASK_ROLES2 = new Set(["investigation", "implementation", "review"]);
+  TASK_ROLES = new Set(["investigation", "implementation", "review"]);
   WRAPPERS = new Set(["env", "command", "exec", "time", "nohup"]);
   VALUE_FLAGS = new Set([
     "-b",

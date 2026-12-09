@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import writeFileAtomic from "write-file-atomic";
-import { archiveFormat, githubResourceURL, validateArchive, type Task } from "./factory-data.ts";
+import { archiveFormat, githubResourceURL, validateArchive, workerRoles, type Task } from "./factory-data.ts";
 
 type Day = { format: string; project: string; day: string; tasks: Task[] };
 type Rule = { id: string; worker?: { status?: string } | null };
@@ -94,7 +94,6 @@ export async function removeArchived(directory: string, project: string, id: str
 const day = 86_400_000;
 const hour = 3_600_000;
 const largeFile = 100 * 1024 * 1024;
-const workerRoles = ["investigation", "implementation", "review"];
 // Scratch files that workers leave beside the factory file; nothing names them, so only age removes them.
 const workerScratch = /^(completion\d|discovery[-\d]|queue-).*\.(json|txt)$/;
 const usage = "Usage: node factory.mjs archive clean FACTORY_FILE [--older-than 14d] [--run]";

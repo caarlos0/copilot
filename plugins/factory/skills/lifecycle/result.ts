@@ -11,6 +11,7 @@ import {
   RefusedError,
   resolveFactory,
   UsageError,
+  workerOutcomes,
   type NewEvent,
 } from "./broker.ts";
 import { ConflictError } from "./conflict.ts";
@@ -35,7 +36,6 @@ import {
 } from "./factory-data.ts";
 import { previewTaskUpdate, update } from "./tasks.ts";
 
-const workerOutcomes = ["working", "waiting", "complete", "blocked"] as const;
 const investigationVerdicts = ["implement", "already-fixed", "duplicate", "invalid"] as const;
 const reviewDispositions = ["findings", "clean", "noop", "skipped", "failed"] as const;
 const resolutionHints = ["already-fixed", "completed"] as const;
