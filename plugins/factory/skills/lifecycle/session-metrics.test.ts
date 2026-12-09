@@ -186,3 +186,33 @@ test("measureFile handles malformed/undated lines, bare CR, multibyte no-LF tail
   assert.equal(metrics.usage.output_tokens, 3);
   assert.equal(metrics.usage.nano_aiu, 1_000_000_000);
 });
+
+test("measureFile handles lines, CRLF, and UTF-8 split across 512 KiB chunk boundaries", async (t) => {
+  const { measureFile } = await import("./session-metrics.ts");
+  const dir = await mkdtemp(join(tmpdir(), "metrics-chunk-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "events.jsonl");
+
+  // Pad first line so "\r" lands at byte 512*1024 - 1 and "\n" lands at 512*1024.
+  const prefix = '{"type":"assistant.message","timestamp":"2026-05-01T12:00:00.000Z","data":{"text":"';
+  const suffix = '"}}';
+  const padLen = 512 * 1024 - 1 - Buffer.byteLength(prefix + suffix);
+  const line1 = `${prefix}${"a".repeat(padLen)}${suffix}\r\n`;
+  assert.equal(Buffer.byteLength(line1), 512 * 1024 + 1);
+
+  // Second line exceeds 512 KiB and places a 4-byte UTF-8 emoji across the next chunk boundary.
+  const line2Prefix = '{"type":"user.message","timestamp":"2026-05-01T12:00:10.000Z","data":{"text":"';
+  const beforeEmoji = 512 * 1024 - 2 - Buffer.byteLength(line2Prefix);
+  const line2 = `${line2Prefix}${"b".repeat(beforeEmoji)}🚀${"c".repeat(2000)}${suffix}\n`;
+  const line3 = '   \n\r\n{"type":"assistant.turn_start","timestamp":"2026-05-01T12:00:20.000Z"}';
+
+  await writeFile(file, line1 + line2 + line3);
+  const metrics = await measureFile(file, Date.parse("2026-05-01T12:00:10.000Z"));
+  assert.equal(metrics.events, 2);
+  assert.equal(metrics.skipped_lines, 1);
+  assert.equal(metrics.user_messages, 1);
+  assert.equal(metrics.turns, 1);
+  assert.equal(metrics.started_at, "2026-05-01T12:00:10.000Z");
+  assert.equal(metrics.ended_at, "2026-05-01T12:00:20.000Z");
+  assert.equal(metrics.started_before_window, true);
+});

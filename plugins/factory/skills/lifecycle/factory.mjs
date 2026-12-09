@@ -8493,10 +8493,9 @@ __export(exports_session_metrics, {
   report: () => report,
   usageWallMinutes: () => usageWallMinutes
 });
-import { createReadStream } from "node:fs";
+import { open as open4 } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { join as join13, resolve as resolve9 } from "node:path";
-import { createInterface } from "node:readline";
 import { parseArgs as parseArgs10 } from "node:util";
 function parseEventLine(line) {
   if (!line)
@@ -8552,7 +8551,7 @@ function applyUsageEvent(acc, event, at) {
 function usageWallMinutes(acc) {
   return acc.first === null ? 0 : minutes(acc.last - acc.first);
 }
-async function measure(lines, from = null) {
+async function measureFile(file, from = null) {
   const tools = {};
   const calls = new Map;
   const commands = { sleep: 0, gh_wait: 0, watch: 0, status_reads: 0 };
@@ -8573,46 +8572,109 @@ async function measure(lines, from = null) {
       idle.over_10_minutes += 1;
     waitingSince = null;
   };
-  for await (const line of lines) {
+  const processLine = (line) => {
     const parsed = parseEventLine(line);
     if (parsed === "empty" || parsed === "undated")
-      continue;
+      return;
     if (parsed === "invalid") {
       skipped += 1;
-      continue;
+      return;
     }
     const { event, at } = parsed;
     began ??= at;
     if (from !== null && at < from)
-      continue;
+      return;
     applyUsageEvent(summary, event, at);
-    const data = event.data ?? {};
-    if (event.type === "user.message") {
-      userMessages += 1;
-      endIdle(at);
-    } else if (event.type === "assistant.turn_start") {
-      turns += 1;
-      endIdle(at);
-    } else if (event.type === "assistant.turn_end") {
-      waitingSince = at;
-    } else if (event.type === "tool.execution_start") {
-      const toolName = data.toolName;
-      calls.set(data.toolCallId, toolName);
-      tools[toolName] ??= { calls: 0, failures: 0 };
-      tools[toolName].calls += 1;
-      const command = data.arguments?.command;
-      if (typeof command === "string") {
-        for (const [name, pattern] of Object.entries(commandPatterns)) {
-          if (pattern.test(command))
-            commands[name] += 1;
+    switch (event.type) {
+      case "user.message":
+        userMessages += 1;
+        endIdle(at);
+        break;
+      case "assistant.turn_start":
+        turns += 1;
+        endIdle(at);
+        break;
+      case "assistant.turn_end":
+        waitingSince = at;
+        break;
+      case "tool.execution_start": {
+        const data = event.data ?? {};
+        const toolName = data.toolName;
+        calls.set(data.toolCallId, toolName);
+        tools[toolName] ??= { calls: 0, failures: 0 };
+        tools[toolName].calls += 1;
+        const command = data.arguments?.command;
+        if (typeof command === "string") {
+          if (commandPatterns.sleep.test(command))
+            commands.sleep += 1;
+          if (commandPatterns.gh_wait.test(command))
+            commands.gh_wait += 1;
+          const isWatch = commandPatterns.watch.test(command);
+          if (isWatch)
+            commands.watch += 1;
+          else if (statusRead.test(command))
+            commands.status_reads += 1;
         }
-        if (statusRead.test(command) && !commandPatterns.watch.test(command))
-          commands.status_reads += 1;
+        break;
       }
-    } else if (event.type === "tool.execution_complete") {
-      if (data.success === false && calls.has(data.toolCallId))
-        tools[calls.get(data.toolCallId)].failures += 1;
+      case "tool.execution_complete": {
+        const data = event.data ?? {};
+        if (data.success === false && calls.has(data.toolCallId)) {
+          tools[calls.get(data.toolCallId)].failures += 1;
+        }
+        break;
+      }
     }
+  };
+  const fh = await open4(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(chunkBytes);
+    const pendingChunks = [];
+    let pendingBytes = 0;
+    for (;; ) {
+      const { bytesRead } = await fh.read(buf, 0, chunkBytes, null);
+      if (bytesRead === 0)
+        break;
+      const chunk = bytesRead === chunkBytes ? buf : buf.subarray(0, bytesRead);
+      let lineStart = 0;
+      let nextCR = chunk.indexOf(13, 0);
+      while (lineStart < bytesRead) {
+        const nextLF = chunk.indexOf(10, lineStart);
+        let delim;
+        if (nextCR !== -1 && (nextLF === -1 || nextCR < nextLF)) {
+          delim = nextCR;
+          nextCR = chunk.indexOf(13, delim + 1);
+        } else if (nextLF !== -1) {
+          delim = nextLF;
+        } else {
+          break;
+        }
+        if (pendingChunks.length === 0) {
+          if (delim > lineStart)
+            processLine(chunk.toString("utf8", lineStart, delim));
+        } else {
+          if (delim > lineStart) {
+            pendingChunks.push(chunk.subarray(lineStart, delim));
+            pendingBytes += delim - lineStart;
+          }
+          processLine(Buffer.concat(pendingChunks, pendingBytes).toString("utf8"));
+          pendingChunks.length = 0;
+          pendingBytes = 0;
+        }
+        lineStart = delim + 1;
+      }
+      if (lineStart < bytesRead) {
+        const rem = Buffer.from(chunk.subarray(lineStart, bytesRead));
+        pendingChunks.push(rem);
+        pendingBytes += rem.length;
+      }
+    }
+    if (pendingBytes > 0) {
+      const tail = pendingChunks.length === 1 ? pendingChunks[0] : Buffer.concat(pendingChunks, pendingBytes);
+      processLine(tail.toString("utf8"));
+    }
+  } finally {
+    await fh.close();
   }
   return {
     events: summary.events,
@@ -8656,10 +8718,6 @@ function sum(sessions) {
   for (const key of ["wall_minutes", "idle_minutes"])
     total[key] = minutes(total[key] * 60000);
   return total;
-}
-async function measureFile(file, from = null) {
-  const input = createReadStream(file, "utf8");
-  return measure(createInterface({ input, crlfDelay: Infinity }), from);
 }
 async function report(entries, directory, activeSince = null) {
   const from = activeSince === null ? null : Date.parse(activeSince);
@@ -8746,10 +8804,11 @@ Run with --help for usage.`);
     process.exitCode = 1;
   }
 }
-var idleOver, minutes = (ms) => Math.round(ms / 600) / 100, commandPatterns, statusRead;
+var idleOver, chunkBytes, minutes = (ms) => Math.round(ms / 600) / 100, commandPatterns, statusRead;
 var init_session_metrics = __esm(() => {
   init_sessions();
   idleOver = 10 * 60000;
+  chunkBytes = 512 * 1024;
   commandPatterns = {
     sleep: /\bsleep\s+\d/,
     gh_wait: /\bgh\s+wait\b|\bfactory\.mjs\s+pr-watch\b/,
@@ -8759,7 +8818,7 @@ var init_session_metrics = __esm(() => {
 });
 
 // plugins/factory/skills/lifecycle/usage.ts
-import { open as open4, stat as stat7 } from "node:fs/promises";
+import { open as open5, stat as stat7 } from "node:fs/promises";
 import { join as join14 } from "node:path";
 function projectUsage(acc) {
   if (acc.events === 0)
@@ -8788,7 +8847,7 @@ function createLogReader(options) {
   const chunkSize = options?.chunkSize ?? defaultChunkSize;
   const defaultNow = options?.now ?? (() => Date.now());
   const statFile = options?.stat ?? stat7;
-  const openFile = options?.open ?? ((path, flags) => open4(path, flags));
+  const openFile = options?.open ?? ((path, flags) => open5(path, flags));
   const cache = new Map;
   const reading = new Map;
   function remember(file, entry) {
