@@ -671,9 +671,9 @@ test("wait refuses to start when stdout goes to a file or /dev/null", async (t) 
   assert.equal(f.run("armed", f.factory).status, 1);
 });
 
-test("--due returns reconcile.due after the injected interval while the run is active", async (t) => {
+test("--due returns reconcile.due after the injected interval while the run is active with active work", async (t) => {
   const f = await fixture(t);
-  await writeFile(f.factory, JSON.stringify({ status: "active", rules: [] }));
+  await writeFile(f.factory, JSON.stringify({ status: "active", rules: [], tasks: [{ id: "t1", state: "implementation" }] }));
   const { waitForEvents } = await import("./broker.ts");
   const started = Date.now();
   const out = await waitForEvents(f.factory, { due: true, reconcile: 150, timeout: 10 });
@@ -688,22 +688,47 @@ test("--due returns reconcile.due after the injected interval while the run is a
   assert.ok(Date.now() - second >= 140);
 });
 
-test("reconcile.due does not fire while paused or without --due, and resumes when active", async (t) => {
+test("reconcile.due does not fire while paused, idle, or without --due, and resumes when active work exists", async (t) => {
   const f = await fixture(t);
-  await writeAtomic(f.factory, JSON.stringify({ status: "paused", rules: [] }));
   const { waitForEvents } = await import("./broker.ts");
-  let out = await waitForEvents(f.factory, { due: true, reconcile: 50, timeout: 0.4 });
+  const activeTask = [{ id: "t1", state: "investigation" }];
+
+  await writeAtomic(f.factory, JSON.stringify({ status: "paused", rules: [], tasks: activeTask }));
+  let out = await waitForEvents(f.factory, { due: true, reconcile: 50, timeout: 0.3 });
   assert.equal(out.timeout, true);
   assert.deepEqual(out.events, []);
 
-  await writeAtomic(f.factory, JSON.stringify({ status: "active", rules: [] }));
-  out = await waitForEvents(f.factory, { due: false, reconcile: 50, timeout: 0.4 });
+  // Active run with no tasks, only resolved tasks, or only blocked tasks without running workers stays silent.
+  for (const idle of [
+    { status: "active", rules: [], tasks: [] },
+    { status: "active", rules: [], tasks: [{ id: "t1", state: "resolved", workers: { implementation: { status: "closed" } } }] },
+    { status: "active", rules: [], tasks: [{ id: "t1", state: "blocked", workers: { investigation: { status: "closed" } } }] },
+  ]) {
+    await writeAtomic(f.factory, JSON.stringify(idle));
+    out = await waitForEvents(f.factory, { due: true, reconcile: 50, timeout: 0.25 });
+    assert.equal(out.timeout, true, JSON.stringify(idle));
+    assert.deepEqual(out.events, [], JSON.stringify(idle));
+  }
+
+  // Running worker on a blocked task or a rule still counts as active work.
+  for (const running of [
+    { status: "active", rules: [], tasks: [{ id: "t1", state: "blocked", workers: { investigation: { status: "running" } } }] },
+    { status: "active", rules: [{ id: "open-issues", enabled: true, worker: { status: "running" } }], tasks: [] },
+  ]) {
+    await writeAtomic(f.factory, JSON.stringify(running));
+    out = await waitForEvents(f.factory, { due: true, reconcile: 60, timeout: 5 });
+    assert.deepEqual(out.events.map(({ type }) => type), ["reconcile.due"], JSON.stringify(running));
+  }
+
+  await writeAtomic(f.factory, JSON.stringify({ status: "active", rules: [], tasks: activeTask }));
+  out = await waitForEvents(f.factory, { due: false, reconcile: 50, timeout: 0.3 });
   assert.equal(out.timeout, true);
 
+  // Transitioning from idle to active work starts the reconcile window and fires.
+  await writeAtomic(f.factory, JSON.stringify({ status: "active", rules: [], tasks: [] }));
   const pending = waitForEvents(f.factory, { due: true, reconcile: 100, timeout: 10 });
-  await writeAtomic(f.factory, JSON.stringify({ status: "paused", rules: [] }));
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  await writeAtomic(f.factory, JSON.stringify({ status: "active", rules: [] }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await writeAtomic(f.factory, JSON.stringify({ status: "active", rules: [], tasks: activeTask }));
   out = await pending;
   assert.deepEqual(out.events.map(({ type }) => type), ["reconcile.due"]);
 });
@@ -841,7 +866,7 @@ test("--coordinator enables due events, --no-due suppresses rule.due and reconci
 
   // Deterministic reconcile.due coverage under coordinator exclusions: enabled when due=true, suppressed when due=false.
   const { coordinatorExcludeSources, waitForEvents } = await import("./broker.ts");
-  await writeAtomic(f.factory, JSON.stringify({ status: "active", tasks: [], rules: [] }));
+  await writeAtomic(f.factory, JSON.stringify({ status: "active", tasks: [{ id: "t1", state: "implementation" }], rules: [] }));
   const recOut = await waitForEvents(f.factory, { exclude: [...coordinatorExcludeSources], due: true, reconcile: 100, timeout: 5 });
   assert.deepEqual(recOut.events.map(({ type, source }) => [type, source]), [["reconcile.due", "broker"]]);
 

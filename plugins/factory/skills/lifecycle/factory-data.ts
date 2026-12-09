@@ -668,6 +668,16 @@ export function nextDue(data: Factory) {
   return times.length ? Math.min(...times) : null;
 }
 
+// True when the factory has non-resolved, non-blocked tasks or any running worker
+// (on a task or a rule). Idle factories skip periodic reconcile.due wakes.
+export function hasActiveWork(data: Factory): boolean {
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  if (tasks.some((task) => task.state !== "resolved" && task.state !== "blocked")) return true;
+  if (tasks.some((task) => Object.values(task.workers ?? {}).some((worker) => worker?.status === "running"))) return true;
+  const rules = Array.isArray(data.rules) ? data.rules : [];
+  return rules.some((rule) => rule.worker?.status === "running");
+}
+
 function validateRule(rule: any) {
   if (!isObject(rule)) throw new Error("Each rule must be a JSON object.");
   text(rule.id, "rule.id");

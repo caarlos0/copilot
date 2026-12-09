@@ -7,7 +7,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import writeFileAtomic from "write-file-atomic";
 import { defaultBranch } from "./default-branch.ts";
-import { dueRules, isObject, nextDue } from "./factory-data.ts";
+import { dueRules, hasActiveWork, isObject, nextDue } from "./factory-data.ts";
 import type { Factory } from "./factory-data.ts";
 import { alive } from "./state-dir.ts";
 
@@ -458,7 +458,7 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
   let dueAt: number | null = null;
   // Each waiter starts its own window, so a wake never fires the tick at once.
   const reconcileTimers: NodeJS.Timeout[] = [];
-  let reconcileAt = Date.now() + reconcile;
+  let reconcileAt: number | null = null;
   let stopped = false;
   try {
     return await new Promise<WaitResult>((complete, fail) => {
@@ -480,9 +480,13 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
         dueTimers = [];
         if (next !== null) after(Math.max(next - Date.now(), 0), () => void check(next), dueTimers);
       };
-      const armReconcile = () => {
+      const clearReconcile = () => {
+        reconcileAt = null;
         for (const timer of reconcileTimers.splice(0)) clearTimeout(timer);
-        const at = reconcileAt;
+      };
+      const armReconcile = (at: number) => {
+        for (const timer of reconcileTimers.splice(0)) clearTimeout(timer);
+        reconcileAt = at;
         after(Math.max(at - Date.now(), 0), () => void check(at), reconcileTimers);
       };
       async function check(now = Date.now()) {
@@ -504,12 +508,15 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
                 events.push({ id: null, at: new Date(now).toISOString(), type: "rule.due", task: null, source: "broker", data: { rules } });
               }
               const tick = Math.max(now, Date.now());
-              if (tick >= reconcileAt) {
-                if (data.status === "active") {
+              if (data.status === "active" && hasActiveWork(data)) {
+                if (reconcileAt === null) {
+                  armReconcile(tick + reconcile);
+                } else if (tick >= reconcileAt) {
                   events.push({ id: null, at: new Date(now).toISOString(), type: "reconcile.due", task: null, source: "broker", data: { every: reconcileEvery } });
+                  armReconcile(tick + reconcile);
                 }
-                reconcileAt = tick + reconcile;
-                armReconcile();
+              } else {
+                clearReconcile();
               }
             }
             if (events.length) finish({ events, cursor: String(cursor) });
@@ -539,7 +546,6 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
         tick(ms);
       }
       if (timeout !== undefined) after(timeout * 1000, () => finish({ events: [], cursor: String(cursor), timeout: true }));
-      if (due) armReconcile();
       console.error("Watching events.");
       void check();
     });
@@ -577,8 +583,10 @@ wait    Waits until an event exists after the cursor, prints {"events":[...],"cu
         If you do not, the next wait returns the event again. Do not use --due while no
         slot is free for the rule.
         --due also returns a synthetic reconcile.due event (data.every = "5m") every 5 minutes
-        after the waiter starts, while the run is active. The window is per waiter, so a wake
-        does not start it at once. After this event, run factory.mjs reconcile and arm the waiter again.
+        after the waiter starts, while the run is active and has active work (a non-resolved,
+        non-blocked task or any running task/rule worker). An idle factory skips it until work
+        appears. The window is per waiter, so a wake does not start it at once. After this event,
+        run factory.mjs reconcile and arm the waiter again.
 emit    Appends one event and prints it. Types: ${Object.keys(eventTypes).join(", ")}.
         Needed data keys: ${Object.entries(eventTypes).map(([type, { data }]) => `${type}: ${data.join(", ")}`).join("; ")}.
         worker.result outcome: ${workerOutcomes.join(", ")}. --source defaults to worker.
