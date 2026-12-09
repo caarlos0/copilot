@@ -1317,12 +1317,6 @@ No packages are required. Invalid arguments exit 2; startup failures exit 1.`);
   const server = createServer(async (request, response) => {
     try {
       const port = server.address().port;
-      const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-      if (port === 80)
-        hosts.push("127.0.0.1", "localhost");
-      if (!hosts.includes(request.headers.host)) {
-        throw new HttpError(403, "Use the printed loopback URL.");
-      }
       if (request.method !== "GET")
         throw new HttpError(405, "Only GET requests are supported.");
       const url = new URL(request.url, `http://127.0.0.1:${port}`);

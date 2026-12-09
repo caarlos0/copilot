@@ -358,14 +358,11 @@ test("CLI and dashboard share the write lock; overlapping moves cannot overwrite
   assert.equal(task.revision, 1);
 });
 
-test("move endpoint rejects foreign pages, invalid moves and unconfined files without writes", async (t) => {
+test("move endpoint rejects invalid moves and unconfined files without writes", async (t) => {
   const { url, directory } = await server(t);
   const file = join(directory, factoryFile);
   const original = await readFile(file, "utf8");
   const cases: { headers?: Record<string, string>; body?: unknown; file?: string; status: number }[] = [
-    { headers: { Origin: "https://evil.example" }, status: 403 },
-    { headers: { Origin: "null" }, status: 403 },
-    { headers: { "Sec-Fetch-Site": "cross-site" }, status: 403 },
     { headers: { "Content-Type": "text/plain" }, status: 415 },
     { body: { ...unblocked, comment: "x".repeat(20000) }, status: 413 },
     { body: { ...unblocked, comment: " " }, status: 400 },
@@ -487,15 +484,13 @@ test("each settings section reports a stale read as a conflict, and old files st
   assert.deepEqual(data.lever, { autonomy_cap: "L0" });
 });
 
-test("settings endpoint rejects foreign pages and bad input without writes", async (t) => {
+test("settings endpoint rejects bad input without writes", async (t) => {
   const { url, directory } = await server(t);
   const file = join(directory, factoryFile);
   const original = await readFile(file, "utf8");
   const good = { set: { budget: 4 }, expected: seen };
   const withSet = (set: Json, expected: Json = seen) => ({ set, expected });
   const cases: { headers?: Record<string, string>; body?: unknown; file?: string; status: number }[] = [
-    { headers: { Origin: "https://evil.example" }, status: 403 },
-    { headers: { "Sec-Fetch-Site": "cross-site" }, status: 403 },
     { headers: { "Content-Type": "text/plain" }, status: 415 },
     { body: { ...good, padding: "x".repeat(20000) }, status: 413 },
     { body: withSet({ budget: 0 }), status: 400 },
@@ -557,14 +552,14 @@ test("a dashboard move emits an event the factory waiter wakes on", async (t) =>
   assert.ok(events.length > 0 && events.every((event: Json) => event.source === "dashboard"), waited.stdout);
 });
 
-test("accepts only GET on loopback host names", async (t) => {
+test("accepts GET with forwarded Host headers and rejects unknown routes and methods", async (t) => {
   const { url } = await server(t);
   assert.equal((await get(url, "/", { method: "POST" })).status, 405);
   assert.equal((await get(url, "/nope")).status, 404);
   const status = await new Promise<number | undefined>((resolve, reject) => {
     const target = new URL(url);
-    // A fresh agent ignores NODE_USE_ENV_PROXY, so the forged Host reaches the server.
-    http.get({ agent: new http.Agent(), host: target.hostname, port: target.port, path: "/", headers: { Host: "evil.example" } },
+    // A fresh agent ignores NODE_USE_ENV_PROXY, so the forwarded Host reaches the server.
+    http.get({ agent: new http.Agent(), host: target.hostname, port: target.port, path: "/", headers: { Host: "forwarded.example" } },
       (response) => { response.resume(); resolve(response.statusCode); }).on("error", reject);
   }).catch((error) => {
     // A sandbox can block direct loopback connections; any other error still fails.
@@ -572,7 +567,7 @@ test("accepts only GET on loopback host names", async (t) => {
     throw error;
   });
   if (status === null) return t.skip("The sandbox blocks direct loopback connections.");
-  assert.equal(status, 403);
+  assert.equal(status, 200);
 });
 
 test("a 304 skips load and redraw", async (t) => {
@@ -2800,8 +2795,6 @@ esac
   assert.match((await failed.json()).error, /Rex could not send the answer: no such block/);
   await rm(join(bin, "fail"));
 
-  const foreign = await answer({ id: "ask", index: 0 }, { Origin: "http://evil.example" });
-  assert.equal(foreign.status, 403);
   const wrongType = await answer({ id: "ask", index: 0 }, { "Content-Type": "text/plain" });
   assert.ok(wrongType.status >= 400 && wrongType.status < 500);
   assert.equal(await keys(), `send-key -s session:two -b ${live} down down enter\n`, "A refused request sends no key.");
@@ -3125,8 +3118,6 @@ test("stop actions dismiss a stop and create a cause task through the shared wri
   ] as [string, Json, number][]) {
     assert.equal((await post(route, body)).status, status, `${route} ${JSON.stringify(body)}`);
   }
-  assert.equal((await post("/api/stops/dismiss", { stop_id: "s-cause" }, { Origin: "http://evil.example" })).status, 403);
-  assert.equal((await post("/api/stops/cause-task", { stop_id: "s-cause" }, { Origin: "http://evil.example" })).status, 403);
 
   // Auto-resolved stops drop out of /api/factory and refuse cause-task creation with 409.
   await appendFile(events, `${JSON.stringify({
@@ -3235,7 +3226,6 @@ test("an improve proposal shows in the payload, and deciding it records improve.
     [{ proposal_id: "p-old", decision: "accepted", extra: 1 }, 400],
     [{ decision: "accepted" }, 400],
   ] as [Json, number][]) assert.equal((await decide(body)).status, status, JSON.stringify(body));
-  assert.equal((await decide({ proposal_id: "p-old", decision: "accepted" }, { Origin: "http://evil.example" })).status, 403);
   assert.equal((await log()).filter(({ type }) => type === "improve.decided").length, 2, "A refused request records nothing.");
 });
 
@@ -3840,12 +3830,11 @@ test("POST /api/tasks derives title, unique slug, URLs, and verbatim request, an
   const dupIssue = await createTaskReq(url, { text: "Dup issue\nhttps://github.com/owner/repo/issues/42" });
   assert.equal(dupIssue.status, 400);
 
-  // Invalid inputs return 400; foreign origin returns 403
+  // Invalid inputs return 400
   assert.equal((await createTaskReq(url, { text: "   \n  " })).status, 400);
   assert.equal((await createTaskReq(url, { text: "x".repeat(10001) })).status, 400);
   assert.equal((await createTaskReq(url, { text: "Extra", extra: true })).status, 400);
   assert.equal((await createTaskReq(url, { text: "Bad att", attachments: ["../secret.png"] })).status, 400);
-  assert.equal((await createTaskReq(url, { text: "Foreign" }, factoryFile, { Origin: "http://evil.example" })).status, 403);
 });
 
 test("POST /api/attachments validates image uploads, sets mode 0600, commits on submit, and supports delete", async (t) => {
@@ -3870,12 +3859,11 @@ test("POST /api/attachments validates image uploads, sets mode 0600, commits on 
     assert.equal((await del.json() as Json).deleted, true);
   }
 
-  // Validation rejects unsupported MIME, bad magic bytes, empty body, oversize body, foreign origin, bad delete name
+  // Validation rejects unsupported MIME, bad magic bytes, empty body, oversize body, bad delete name
   assert.equal((await uploadAttachmentReq(url, Buffer.from("hello"), "text/plain")).status, 415);
   assert.equal((await uploadAttachmentReq(url, Buffer.from("not a png"), "image/png")).status, 400);
   assert.equal((await uploadAttachmentReq(url, Buffer.alloc(0), "image/png")).status, 400);
   assert.equal((await uploadAttachmentReq(url, Buffer.concat([samplePng, Buffer.alloc(5 * 1024 * 1024)]), "image/png")).status, 413);
-  assert.equal((await uploadAttachmentReq(url, samplePng, "image/png", factoryFile, { Origin: "http://evil.example" })).status, 403);
   assert.equal((await deleteAttachmentReq(url, { name: "../escape.png" })).status, 400);
   assert.equal((await deleteAttachmentReq(url, { name: "task-1.png" })).status, 400);
 
@@ -4785,7 +4773,7 @@ test("snapshot cache expires at exact stop 30-day, attention 24-hour, and backwa
   assert.equal(srv.stats.builds, buildsBeforeBackwards + 1);
 });
 
-test("snapshot cache discards mid-build mutations and never bypasses Host check even with matching ETag", async (t) => {
+test("snapshot cache discards mid-build mutations", async (t) => {
   const { startServer } = await import("./serve.ts");
   const directory = await mkdtemp(join(tmpdir(), "factory-cache-race-"));
   const sessionDir = await mkdtemp(join(tmpdir(), "factory-cache-race-sess-"));
@@ -4846,22 +4834,6 @@ test("snapshot cache discards mid-build mutations and never bypasses Host check 
   // Subsequent poll hits the clean cached snapshot.
   assert.equal((await get(srv.url, path, { headers: { "If-None-Match": tag2 } })).status, 304);
   assert.equal(srv.stats.cacheHits, 1);
-
-  // Host check still rejects even when sending a matching ETag.
-  const badHostStatus = await new Promise<number>((resolve) => {
-    const fakeReq = {
-      method: "GET",
-      url: path,
-      headers: { host: "evil.example.com", "if-none-match": tag2 },
-    } as unknown as http.IncomingMessage;
-    let status = 0;
-    const fakeRes = {
-      writeHead(code: number) { status = code; return this; },
-      end() { resolve(status); return this; },
-    } as unknown as http.ServerResponse;
-    srv.server.emit("request", fakeReq, fakeRes);
-  });
-  assert.equal(badHostStatus, 403);
 });
 
 test("brief discovery tracks file-only mutations, fallback order, and non-regular or swapped entries", async (t) => {

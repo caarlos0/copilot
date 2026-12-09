@@ -9873,11 +9873,6 @@ async function startServer(options, hooks = {}) {
       await sendBody(request, response, key, tag, body, undefined, { ETag: tag });
     }
   }
-  function checkSameOrigin(request) {
-    if (request.headers.origin !== `http://${request.headers.host}` || request.headers["sec-fetch-site"] && request.headers["sec-fetch-site"] !== "same-origin") {
-      throw new HttpError(403, "State changes must come from this dashboard.");
-    }
-  }
   async function readBinaryBody(request, limit, label) {
     const drainLimit = Math.max(limit * 2, 1024 * 1024);
     const chunks = [];
@@ -9900,7 +9895,6 @@ async function startServer(options, hooks = {}) {
     return Buffer.concat(chunks);
   }
   async function readJSONBody(request) {
-    checkSameOrigin(request);
     if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
       throw new HttpError(415, "State changes require application/json.");
     }
@@ -10011,7 +10005,6 @@ async function startServer(options, hooks = {}) {
     return updated;
   }
   async function uploadAttachment(request, file) {
-    checkSameOrigin(request);
     const mime = request.headers["content-type"]?.split(";")[0].trim().toLowerCase() ?? "";
     const ext = attachmentExtensions[mime];
     if (!ext) {
@@ -10253,14 +10246,6 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     }
     return write(file, values);
   }
-  function allowedHosts(port) {
-    const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-    if (port === 80) {
-      hosts.add("127.0.0.1");
-      hosts.add("localhost");
-    }
-    return hosts;
-  }
   const postRoutes = {
     "/api/tasks": [201, createTask],
     "/api/attachments": [201, uploadAttachment],
@@ -10275,9 +10260,6 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
   const server = createServer(async (request, response) => {
     try {
       const port = server.address().port;
-      if (!allowedHosts(port).has(request.headers.host)) {
-        throw new HttpError(403, "Use the printed URL.");
-      }
       const url = new URL(request.url, `http://127.0.0.1:${port}`);
       const postRoute = request.method === "POST" ? postRoutes[url.pathname] : undefined;
       if (postRoute) {

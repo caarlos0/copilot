@@ -856,13 +856,6 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     }
   }
 
-  function checkSameOrigin(request: IncomingMessage) {
-    if (request.headers.origin !== `http://${request.headers.host}` ||
-        (request.headers["sec-fetch-site"] && request.headers["sec-fetch-site"] !== "same-origin")) {
-      throw new HttpError(403, "State changes must come from this dashboard.");
-    }
-  }
-
   async function readBinaryBody(request: IncomingMessage, limit: number, label: string) {
     const drainLimit = Math.max(limit * 2, 1024 * 1024);
     const chunks: Buffer[] = [];
@@ -882,9 +875,8 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     return Buffer.concat(chunks);
   }
 
-  // Reads a same-origin JSON POST body, at most 16 KiB.
+  // Reads a JSON POST body, at most 16 KiB.
   async function readJSONBody(request: IncomingMessage): Promise<any> {
-    checkSameOrigin(request);
     if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
       throw new HttpError(415, "State changes require application/json.");
     }
@@ -1003,7 +995,6 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   }
 
   async function uploadAttachment(request: IncomingMessage, file: string | null) {
-    checkSameOrigin(request);
     const mime = request.headers["content-type"]?.split(";")[0].trim().toLowerCase() ?? "";
     const ext = attachmentExtensions[mime];
     if (!ext) {
@@ -1258,17 +1249,6 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     return write(file, values);
   }
 
-  // The allowed Host values are loopback names for this server, never an
-  // arbitrary client-supplied value, to defend against DNS rebinding.
-  function allowedHosts(port: number) {
-    const hosts = new Set<string>([`127.0.0.1:${port}`, `localhost:${port}`]);
-    if (port === 80) {
-      hosts.add("127.0.0.1");
-      hosts.add("localhost");
-    }
-    return hosts;
-  }
-
   const postRoutes: Record<string, [number, (request: IncomingMessage, file: string | null) => Promise<Body>]> = {
     "/api/tasks": [201, createTask],
     "/api/attachments": [201, uploadAttachment],
@@ -1284,9 +1264,6 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   const server = createServer(async (request, response) => {
     try {
       const port = (server.address() as AddressInfo).port;
-      if (!allowedHosts(port).has(request.headers.host as string)) {
-        throw new HttpError(403, "Use the printed URL.");
-      }
       const url = new URL(request.url as string, `http://127.0.0.1:${port}`);
       const postRoute = request.method === "POST" ? postRoutes[url.pathname] : undefined;
       if (postRoute) {
