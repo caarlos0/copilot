@@ -740,6 +740,12 @@ function validateWorker(field, worker) {
   }
   if (worker.summary_at != null)
     timestamp(worker.summary_at, `${field}.summary_at`);
+  if (worker.launched_at !== undefined)
+    timestamp(worker.launched_at, `${field}.launched_at`);
+  if (worker.closed_at !== undefined)
+    timestamp(worker.closed_at, `${field}.closed_at`);
+  if (worker.session_scan !== undefined)
+    oneOf(worker.session_scan, workerSessionScans, `${field}.session_scan`);
 }
 function validateTask(task, seen) {
   if (!isObject(task))
@@ -1027,7 +1033,7 @@ function countByState(tasks) {
     counts[task.state] += 1;
   return counts;
 }
-var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
+var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, workerSessionScans, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
 var init_factory_data = __esm(() => {
   states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"];
   transitions = {
@@ -1045,6 +1051,7 @@ var init_factory_data = __esm(() => {
   workerRoles = ["investigation", "implementation", "review"];
   workerModes = ["one-shot", "continuous"];
   workerStatuses = ["running", "idle", "closed", "unknown"];
+  workerSessionScans = ["ambiguous"];
   ruleKinds = ["search", "backlog", "improve"];
   everyUnits = { m: 60000, h: 3600000, d: 86400000 };
   defaultLimits = { investigation: 3, implementation: 3 };

@@ -934,6 +934,40 @@ test("Rex list error or inconsistent snapshot fails with status error and makes 
   assert.equal(readFileSync(file, "utf8"), before);
 });
 
+test("release refuses malformed worker state before taking any Rex or file action", async (t) => {
+  const dir = makeTempDir(t, "rel-malformed-");
+  const winId = makeRexId("window", 1776000000000);
+  const blkId = makeRexId("block", 1776000000001);
+  const file = writeFactory(dir, {
+    tasks: [{
+      id: "t1",
+      state: "resolved",
+      resolution: "merged",
+      workers: {
+        implementation: {
+          status: "running",
+          window: winId,
+          pane: blkId,
+          launched_at: "not a timestamp",
+        },
+      },
+    }],
+  });
+  const before = readFileSync(file, "utf8");
+  const rex = makeFakeRex({
+    windows: [{ window_id: winId }],
+    blocks: [{ block_id: blkId, window_id: winId }],
+  });
+
+  const res = await runRelease(taskArgs(file, "t1"), idleDeps(rex.client));
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.output.status, "error");
+  assert.match(res.stderr ?? "", /launched_at must be a timestamp with a timezone/);
+  assert.deepEqual(rex.state.closedWindows, []);
+  assert.deepEqual(rex.state.closedBlocks, []);
+  assert.equal(readFileSync(file, "utf8"), before);
+});
+
 test("end-to-end CLI execution via factory.mjs release outputs single JSON object on stdout", (t) => {
   const { worktreePath } = setupGitRepoWithWorktree(t, "feat/e2e");
   const dir = makeTempDir(t, "rel-e2e-");

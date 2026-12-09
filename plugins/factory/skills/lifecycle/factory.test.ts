@@ -1286,6 +1286,55 @@ test("a worker summary is optional, validated, and kept through later worker upd
   }
 });
 
+test("worker launched_at, closed_at, and session_scan are validated for tasks and rules; old workers stay valid", async () => {
+  const { validate } = await import("./factory-data.ts");
+  const validOld = structuredClone(example);
+  for (const task of validOld.tasks) {
+    for (const worker of Object.values(task.workers ?? {}) as any[]) {
+      if (!worker) continue;
+      delete worker.launched_at;
+      delete worker.closed_at;
+      delete worker.session_scan;
+    }
+  }
+  validOld.rules = [{ id: "r1", kind: "backlog", description: "Fill backlog", enabled: true, every: "1h", worker: { status: "idle" } }];
+  validate(validOld);
+
+  const validFull = structuredClone(validOld);
+  validFull.tasks[0].workers.implementation = {
+    status: "closed",
+    launched_at: "2026-05-01T10:00:00Z",
+    closed_at: "2026-05-01T10:30:00+00:00",
+    session_scan: "ambiguous",
+  };
+  validFull.rules[0].worker = {
+    status: "closed",
+    launched_at: "2026-05-01T11:00:00Z",
+    closed_at: "2026-05-01T11:15:00Z",
+    session_scan: "ambiguous",
+  };
+  validate(validFull);
+
+  const badCases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ launched_at: "not a timestamp" }, /launched_at must be a timestamp with a timezone/],
+    [{ launched_at: "2026-05-01T10:00:00" }, /launched_at must be a timestamp with a timezone/],
+    [{ launched_at: null }, /launched_at must be a non-empty string/],
+    [{ closed_at: "not a timestamp" }, /closed_at must be a timestamp with a timezone/],
+    [{ closed_at: 123 }, /closed_at must be a non-empty string/],
+    [{ session_scan: "unknown" }, /session_scan must be one of: ambiguous/],
+    [{ session_scan: null }, /session_scan must be one of: ambiguous/],
+  ];
+  for (const [patch, expected] of badCases) {
+    const taskData = structuredClone(validOld);
+    taskData.tasks[0].workers.implementation = { status: "running", ...patch };
+    assert.throws(() => validate(taskData), expected);
+
+    const ruleData = structuredClone(validOld);
+    ruleData.rules[0].worker = { status: "running", ...patch };
+    assert.throws(() => validate(ruleData), expected);
+  }
+});
+
 test("resolving a task closes its workers unless the write sets a status", async (t) => {
   const f = await started(t);
   f.ok("--task", "issue-1", "--workers", JSON.stringify({

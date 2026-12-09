@@ -17,6 +17,7 @@ const mergeSources = ["lever", "comment", "factory-session"] as const;
 export const workerRoles = ["investigation", "implementation", "review"] as const;
 const workerModes = ["one-shot", "continuous"] as const;
 const workerStatuses = ["running", "idle", "closed", "unknown"] as const;
+const workerSessionScans = ["ambiguous"] as const;
 const ruleKinds = ["search", "backlog", "improve"] as const;
 const everyUnits: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 export const defaultLimits: Limits = { investigation: 3, implementation: 3 };
@@ -37,6 +38,7 @@ export type MergeSource = (typeof mergeSources)[number];
 export type WorkerRole = (typeof workerRoles)[number];
 export type WorkerMode = (typeof workerModes)[number];
 export type WorkerStatus = (typeof workerStatuses)[number];
+export type WorkerSessionScan = (typeof workerSessionScans)[number];
 export type RuleKind = (typeof ruleKinds)[number];
 export type LeverSpend = (typeof leverSpends)[number];
 export type LeverAutonomyCap = (typeof leverAutonomyCaps)[number];
@@ -55,7 +57,7 @@ export type Worker = {
   summary_at?: string | null;
   launched_at?: string;
   closed_at?: string;
-  session_scan?: string;
+  session_scan?: WorkerSessionScan;
 };
 export type BlockerOption = { label: string; state?: State; recommended?: boolean };
 export type Blocker = {
@@ -513,6 +515,9 @@ function validateWorker(field: string, worker: any) {
     }
   }
   if (worker.summary_at != null) timestamp(worker.summary_at, `${field}.summary_at`);
+  if (worker.launched_at !== undefined) timestamp(worker.launched_at, `${field}.launched_at`);
+  if (worker.closed_at !== undefined) timestamp(worker.closed_at, `${field}.closed_at`);
+  if (worker.session_scan !== undefined) oneOf(worker.session_scan, workerSessionScans, `${field}.session_scan`);
 }
 
 function validateTask(task: any, seen: Seen) {
