@@ -8,7 +8,6 @@ export interface BundleSpec {
   readonly minify?: boolean;
   readonly licenses?: readonly string[];
   readonly browserSafe?: boolean;
-  readonly maxBytes?: number;
 }
 
 // Only the entries listed here become generated .mjs bundles.
@@ -24,18 +23,6 @@ export const bundles: readonly BundleSpec[] = [
   {
     plugin: "plugins/factory",
     entry: "plugins/factory/skills/lifecycle/factory.ts",
-    target: "node",
-  },
-  {
-    plugin: "plugins/coordination",
-    entry: "plugins/coordination/skills/coordinator/board-data.ts",
-    target: "node",
-    browserSafe: true,
-    maxBytes: 20 * 1024,
-  },
-  {
-    plugin: "plugins/coordination",
-    entry: "plugins/coordination/skills/coordinator/coordinator.ts",
     target: "node",
   },
 ];

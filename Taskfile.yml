@@ -15,15 +15,9 @@ tasks:
     desc: Rebuild the generated bundles of every plugin
     cmds:
       - task: build:factory
-      - task: build:coordination
 
   build:factory:
     dir: plugins/factory
-    cmds:
-      - bun run build
-
-  build:coordination:
-    dir: plugins/coordination
     cmds:
       - bun run build
 
@@ -31,15 +25,9 @@ tasks:
     desc: Typecheck every plugin
     cmds:
       - task: typecheck:factory
-      - task: typecheck:coordination
 
   typecheck:factory:
     dir: plugins/factory
-    cmds:
-      - bun run typecheck
-
-  typecheck:coordination:
-    dir: plugins/coordination
     cmds:
       - bun run typecheck
 
@@ -66,12 +54,6 @@ tasks:
     cmds:
       - task: release
         vars: {PLUGIN: terminals}
-
-  release:coordination:
-    desc: Release the coordination plugin
-    cmds:
-      - task: release
-        vars: {PLUGIN: coordination}
 
   release:home:
     desc: Release the home plugin

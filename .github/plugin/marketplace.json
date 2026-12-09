@@ -25,11 +25,6 @@
       "version": "0.2.4"
     },
     {
-      "name": "coordination",
-      "source": "./plugins/coordination",
-      "version": "0.7.4"
-    },
-    {
       "name": "factory",
       "source": "./plugins/factory",
       "version": "0.26.4"

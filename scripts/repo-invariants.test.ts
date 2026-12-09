@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { bundleOutput, bundles, generatedBanner } from "./bundles.ts";
@@ -242,8 +242,10 @@ test("only declared generated .mjs bundles exist and .gitattributes marks them g
 
 test("TypeScript plugins: no process.argv[1] guards, no cross-plugin imports, no unused dependencies", () => {
   const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  const tsPlugins = pluginNames().filter((name) => existsSync(join(pluginsDir, name, "package.json")));
+  assert.ok(tsPlugins.length > 0, "expected at least one TypeScript plugin");
 
-  for (const plugin of ["factory", "coordination"]) {
+  for (const plugin of tsPlugins) {
     const pluginRoot = join(pluginsDir, plugin);
     const tsFiles = walk(pluginRoot, (rel) => rel.endsWith(".ts"));
     const nonTestFiles = tsFiles.filter((rel) => !rel.endsWith(".test.ts"));
@@ -285,7 +287,7 @@ test("TypeScript plugins: no process.argv[1] guards, no cross-plugin imports, no
   }
 });
 
-test("browser bundles have no node: imports and respect declared size budgets", () => {
+test("browser bundles have no node: imports", () => {
   const browserBundles = bundles.filter((bundle) => bundle.browserSafe);
   assert.ok(browserBundles.length > 0, "scripts/bundles.ts must declare browserSafe bundles");
 
@@ -293,13 +295,6 @@ test("browser bundles have no node: imports and respect declared size budgets", 
     const rel = bundleOutput(bundle.entry);
     const text = readFileSync(join(repoRoot, rel), "utf8");
     assert.doesNotMatch(text, /\b(?:from|import|require\()\s*["']node:/, `${rel} must not import node: built-ins`);
-  }
-
-  for (const bundle of bundles) {
-    if (bundle.maxBytes === undefined) continue;
-    const rel = bundleOutput(bundle.entry);
-    const bytes = statSync(join(repoRoot, rel)).size;
-    assert.ok(bytes < bundle.maxBytes, `${rel} is ${bytes} bytes (limit: ${bundle.maxBytes})`);
   }
 });
 

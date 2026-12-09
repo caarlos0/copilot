@@ -13,7 +13,6 @@ Each plugin is small and does one job. Install only the ones you need.
 | [`coding`](plugins/coding) | Agents and skills for development, review, performance, and maintenance |
 | [`security`](plugins/security) | Agents for secure design, vulnerability hunting, and report triage |
 | [`terminals`](plugins/terminals) | Skills for command-line and terminal UI design |
-| [`coordination`](plugins/coordination) | Coordinators that run workers in Rex panes, with a task board |
 | [`factory`](plugins/factory) | A task lifecycle with GitHub issues, Rex workers, and a dashboard |
 | [`fitness`](plugins/fitness) | A personal trainer that reads your Hevy log |
 | [`home`](plugins/home) | An agent for household electricity, solar, and battery planning |
@@ -49,7 +48,7 @@ plugin needs them.
 
 - `coding` uses the skills of `terminals` for command-line and TUI work.
 - `security` agents use the skills of `coding`.
-- `coordination` and `factory` need Rex, and they start `coding` workers.
+- `factory` needs Rex and starts `coding` workers.
 - `factory` also needs [github/lever](https://github.com/github/lever):
 
   ```sh
@@ -77,12 +76,11 @@ copilot --plugin-dir /path/to/copilot/plugins/coding
 Use a new session after each edit. Do not load an installed copy of the same
 plugin at the same time.
 
-Run the tests from the repository root. `factory` and `coordination` need the
-Bun version in `.bun-version` first:
+Run the tests from the repository root. `factory` needs the Bun version in
+`.bun-version` first:
 
 ```sh
 bun install --cwd plugins/factory --frozen-lockfile
-bun install --cwd plugins/coordination --frozen-lockfile
 node --test plugins scripts
 ```
 
