@@ -63,7 +63,7 @@ If you use `session_store_sql`, obey these rules:
    | Spend | `usage.cost`, tokens, low `cache_read_tokens` | Make a brief narrower; set smaller worker caps; use fewer review models |
    | Speed | `wall_minutes` and `turns` per resolved task | Remove a step; start workers sooner |
    | Idle time | `idle.minutes`, `over_10_minutes`, `longest_minutes` | Use a shorter wait or no wait; use the waiter instead of manual checks |
-   | Polling | `commands.sleep`, `commands.status_reads` high; `gh_wait` and `watch` low | Use `factory.mjs pr-watch` (`gh_wait` counts it); use `gh pr checks --watch --fail-fast` for a one-off check |
+   | Polling | `commands.sleep`, `commands.status_reads` high; `gh_wait` and `watch` low | Use `/pr auto` or `/pr agentmerge` for PR implementation workers, `factory.mjs pr-watch --role review` for review workers (`gh_wait` counts shell waits), or `gh pr checks --watch --fail-fast` for a one-off check |
    | Questions to the user | `tools.ask_user.calls`, `user_messages` in worker sessions | Give the worker a default answer, or decide in the brief |
    | Failures | `tools.<name>.failures` | Correct the tool profile or the brief; a tool that fails every call is a config bug |
    | User waits | `attention.requested` per `role`, and the median time to the `attention.resolved` for the same `session`, in the events log `<owner.repo>-factory-events.jsonl` beside the factory file | Give the worker a default answer, or allow the tool in its profile |
@@ -77,7 +77,7 @@ If you use `session_store_sql`, obey these rules:
 
    | Signal | Standing line |
    | --- | --- |
-   | `commands.sleep`, `commands.status_reads`, `tools.manage_schedule.calls` | Never poll, and always wait in a background task (async bash, `mode: "async"`): no sync waits, no foreground waits, no sleep loops, no self-wake under 20 minutes; wait with `factory.mjs pr-watch` or the blocking waiter |
+   | `commands.sleep`, `commands.status_reads`, `tools.manage_schedule.calls` | Never poll, and always wait in a background task (async bash, `mode: "async"`): no sync waits, no foreground waits, no sleep loops, no self-wake under 20 minutes; on a PR task use the native `/pr` loop (`/pr auto` or `/pr agentmerge`, or `factory.mjs pr-watch` as fallback), or the blocking waiter |
    | `tools.create.failures`, `tools.edit.failures` | View a file before editing it; edit, not create, for a file that exists |
    | `user_messages` per worker (steering) | The brief has the default for every decision; the factory batches its nudges into one message |
 
@@ -167,7 +167,7 @@ If you use `session_store_sql`, obey these rules:
   "format": "factory-improve/v1",
   "window": { "from": "2026-05-01T00:00:00Z", "to": "2026-05-08T00:00:00Z", "sessions": 6 },
   "previous": {
-    "change": "Use factory.mjs pr-watch in implementation briefs",
+    "change": "Use /pr auto or /pr agentmerge in PR implementation briefs",
     "decision": "applied",
     "metric": "commands.status_reads per review session",
     "before": 14,
@@ -176,7 +176,7 @@ If you use `session_store_sql`, obey these rules:
   },
   "change": {
     "kind": "process",
-    "summary": "Tell implementation workers to wait with factory.mjs pr-watch instead of sleeping.",
+    "summary": "Tell PR implementation workers to use /pr auto (or /pr agentmerge when authorized) instead of sleeping.",
     "apply": "Add one line to the implementation brief.",
     "evidence": [
       { "metric": "commands.sleep", "value": 21, "sessions": ["11111111-1111-4111-8111-111111111111"] }

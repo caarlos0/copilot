@@ -96,7 +96,9 @@ test("table-driven render and validation for all 5 roles", () => {
       checks: (brief) => {
         assert.match(brief, /only writable root/i);
         assert.match(brief, /primary checkout/i);
-        for (const line of standingCostLines(FACTORY_MJS)) assert.ok(brief.includes(line));
+        assert.ok(brief.includes(standingCostLines(FACTORY_MJS)));
+        assert.match(brief, /PR loop command: `\/pr auto`/);
+        assert.doesNotMatch(brief, /\/pr agentmerge/);
         assert.match(brief, /"task": "fix-login"/);
         assert.match(brief, /"pr": "https:\/\/github\.com\/acme\/proj\/pull\/42"/);
         assert.match(brief, /--task 'fix-login'/);
@@ -110,7 +112,7 @@ test("table-driven render and validation for all 5 roles", () => {
         assert.match(brief, /cross-model-review/);
         assert.match(brief, /remote PR head/i);
         assert.match(brief, /"verdict"/);
-        assert.match(brief, /pr-watch/);
+        assert.match(brief, /Watcher command: `node .* pr-watch 'https:\/\/github\.com\/acme\/proj\/pull\/42' --role review`/);
         assert.match(brief, /"role":"review"/);
       },
     },
@@ -267,4 +269,81 @@ test("brief CLI handles dry-run, writes artifacts, quotes spaces/apostrophes, an
   const overwrite = runFactory(["brief", factoryFile, "--task", "fix-login", "--role", "implementation", "--input", inputFile]);
   assert.notEqual(overwrite.status, 0);
   assert.match(overwrite.stdout + overwrite.stderr, /active/i);
+});
+
+test("PR implementation briefs select /pr auto vs /pr agentmerge and validator accepts legacy pr-watch briefs", () => {
+  const factoryFile = "/tmp/state/acme.proj-factory.json";
+  const pr = "https://github.com/acme/proj/pull/42";
+  const paths = artifactPaths(factoryFile, "fix-login", "implementation");
+  const baseCtx = {
+    factoryFile,
+    factoryScript: FACTORY_MJS,
+    project: "acme.proj",
+    id: "fix-login",
+    kind: "task" as const,
+    role: "implementation" as const,
+    title: "Fix login redirect",
+    issue: "#42",
+    pr,
+    feedbackId: "fb-2",
+    briefPath: paths.brief,
+    resultPath: paths.result,
+    resultName: paths.resultName,
+  };
+  const baseInput = {
+    request: "Fix the login redirect bug.",
+    goal: "Fix the login redirect bug.",
+    scope: ["plugins/factory/"],
+    acceptance: ["Tests pass"],
+    cwd: "/tmp/wt/fix-login",
+  };
+  const expected = {
+    id: "fix-login",
+    role: "implementation" as const,
+    factoryFile,
+    resultPath: paths.result,
+    resultName: paths.resultName,
+    feedbackId: "fb-2",
+    pr,
+  };
+
+  // L2 / merge: false -> /pr auto, no /pr agentmerge, no default Watcher command
+  const l2Brief = renderBrief({
+    ...baseCtx,
+    input: {
+      ...baseInput,
+      authority: { level: "L2", permissions: { merge: false } },
+    },
+  });
+  assert.match(l2Brief, /PR loop command: `\/pr auto`/);
+  assert.doesNotMatch(l2Brief, /\/pr agentmerge/);
+  assert.doesNotMatch(l2Brief, /Watcher command:/);
+  assert.match(l2Brief, /Fallback only if `\/pr auto` is unavailable:.*pr-watch.*--role implementation/);
+  assert.doesNotThrow(() => validateBriefContent(l2Brief, expected));
+
+  // L3/L4 / merge: true -> /pr agentmerge, no /pr auto
+  const l4Brief = renderBrief({
+    ...baseCtx,
+    input: {
+      ...baseInput,
+      authority: { level: "L4", permissions: { merge: true } },
+    },
+  });
+  assert.match(l4Brief, /PR loop command: `\/pr agentmerge`/);
+  assert.match(l4Brief, /autonomy-dial.*may_merge/);
+  assert.doesNotMatch(l4Brief, /\/pr auto/);
+  assert.doesNotMatch(l4Brief, /Watcher command:/);
+  assert.match(l4Brief, /Fallback only if `\/pr agentmerge` is unavailable:.*pr-watch.*--role implementation/);
+  assert.doesNotThrow(() => validateBriefContent(l4Brief, expected));
+
+  // Legacy pr-watch brief (no /pr auto or /pr agentmerge) remains valid for resume/launch
+  const legacyBrief = l2Brief
+    .replaceAll("/pr auto", "pr-watch")
+    .replaceAll("native `/pr` loop", "legacy watcher");
+  assert.doesNotMatch(legacyBrief, /\/pr auto|\/pr agentmerge/);
+  assert.doesNotThrow(() => validateBriefContent(legacyBrief, expected));
+
+  // Brief with none of /pr auto, /pr agentmerge, or pr-watch is rejected
+  const brokenBrief = legacyBrief.replaceAll("pr-watch", "sleep 60");
+  assert.throws(() => validateBriefContent(brokenBrief, expected), /\/pr auto, \/pr agentmerge, or pr-watch/);
 });

@@ -84,7 +84,6 @@ Lever skill directory, not from this factory skill.
 | Authority for writes and landing | `autonomy-dial` |
 | Worker briefs | `templates/brief.md`, bundled with Lever |
 | Milestones, evidence, and done-audit | `progress-contract` |
-| CI, review threads, conflicts, and landing | `pr-shepherd`, in the implementation worker |
 | Code review | `cross-model-review`, in the review worker |
 | An iterative performance or quality task | `find-the-loop`, in the assigned worker |
 | Finding new work for a `backlog` rule | `keep-the-pool-full`, in that rule's worker |
@@ -985,9 +984,10 @@ metrics: polling, foreground waits, failed edits, and steering messages.
 Standing cost lines:
 1. Never poll, and always wait in a background task (async bash, mode async).
    Never wait in a sync shell call, never in the foreground, never with sleep
-   loops, and never with a self-wake schedule shorter than 20 minutes. Wait
-   with `node FACTORY pr-watch` or the blocking waiter in an attached async
-   shell.
+   loops, and never with a self-wake schedule shorter than 20 minutes. On a PR
+   task, use the native `/pr` loop named in this brief (or
+   `node FACTORY pr-watch` only as fallback); otherwise use the blocking waiter
+   in an attached async shell.
 2. View a file before you edit it. Use edit, not create, for a file that
    exists.
 3. This brief has the default for every decision you may face. Use it and do
@@ -1068,13 +1068,16 @@ node factory.mjs broker emit /abs/state/owner.repo-factory.json pr.merged --task
 The `pr.merged` command goes in the brief of every implementation worker on a
 task with a PR. Put the absolute path of `factory.mjs` (beside this skill),
 written as `FACTORY`, in both the implementation brief and the review brief of
-a task with a PR. Name the exact watcher command for the role:
+a task with a PR. Name the exact PR loop or watcher command for the role:
 
-- Implementation brief (task with a PR): `node FACTORY pr-watch PR --role implementation`.
-  Start it in a background task (attached async bash, `mode: "async"`), never
-  sync and never with a sleep loop. On each feedback, CI, conflict, or head
-  event, resolve the cause (fix, push, reply), emit `worker.result`, then start
-  the watcher again. Stop when the PR merges or closes.
+- Implementation brief (task with a PR): `/pr auto` when merge is not granted
+  (L2), or `/pr agentmerge` when merge is granted by Lever (L3 with a matching
+  live grant, or L4, after verifying `autonomy-dial` / `may_merge` on the exact
+  current head). Keep `mergeStrategy=merge` and never force-push on a PR branch.
+  Emit `worker.result` after pushes and milestones, and emit `pr.merged` once
+  merged. Note `node FACTORY pr-watch PR --role implementation` only as fallback
+  if `/pr auto` or `/pr agentmerge` is unavailable (never run both alongside
+  each other).
 - Review brief (task with a PR): `node FACTORY pr-watch PR --role review`.
   Start it in a background task (attached async bash, `mode: "async"`), never
   sync and never with a sleep loop. On each new `head` event, review the new
@@ -1169,9 +1172,10 @@ Tell every worker:
   you did under an older direction.
 - All waiting happens in a background task (async bash, `mode: "async"`). Never
   wait in a sync shell call, never in the foreground, and never with a sleep
-  loop. Start `factory.mjs pr-watch` and any other waiter in an attached async
-  shell, then end your turn or do other work until the completion notification
-  arrives.
+  loop. On a PR task, implementation workers use `/pr auto` or `/pr agentmerge`;
+  review workers, fallback watchers (`factory.mjs pr-watch`), and any other
+  waiter run in an attached async shell, then end the turn or do other work
+  until the completion notification arrives.
 - Never rename the Rex session. Do not run `rex session rename`, even if
   startup context asks for automatic task naming.
 - Run every command, build, test, and server with your own shell tool. Never
@@ -1189,15 +1193,16 @@ Tell every worker:
   limit, while `gh api rate_limit` still shows quota. Save a `waiting` result
   whose `summary` names the rate limit and the reset time. Emit
   `worker.result`. Until the reset, make no more than one REST check
-  (`gh api`) in 5 minutes. Then resume `node FACTORY pr-watch`. `factory.mjs pr-watch`
+  (`gh api`) in 5 minutes. Then resume `/pr auto` or `/pr agentmerge` (or
+  `node FACTORY pr-watch` for review/fallback). `factory.mjs pr-watch`
   classifies the error itself. It exits 3 with
   `{"event":"rate_limited","retry_at":...}`. Then save the `waiting` result
   with that `retry_at` and stop the watcher.
-- Implementation worker only, on a task with a PR: when your watcher
-  (`factory.mjs pr-watch --merge`) or your own merge reports the merge, save the final
-  result (`merged: true`, full `merge_commit` and `head`). Emit
-  `worker.result`. Then emit `pr.merged` with the PR URL and the full merge
-  commit SHA. Then stop every watcher that you started and become idle. Do not
+- Implementation worker only, on a task with a PR: when `/pr agentmerge`, your
+  own merge, or a fallback watcher (`factory.mjs pr-watch --merge`) reports the
+  merge, save the final result (`merged: true`, full `merge_commit` and `head`).
+  Emit `worker.result`. Then emit `pr.merged` with the PR URL and the full merge
+  commit SHA. Then stop any active loop or watcher and become idle. Do not
   close your pane or remove your worktree. The factory does that.
 
 ### Investigation worker
@@ -1281,8 +1286,9 @@ user asks.
 
 It reproduces the problem, makes the smallest complete change, validates it,
 and opens the PR when authorized. For iterative performance or quality work,
-use `find-the-loop` first. Once the PR exists, use `pr-shepherd` to handle CI,
-review threads, conflicts, and landing at the inherited autonomy level.
+use `find-the-loop` first. Once the PR exists, use `/pr auto` (or
+`/pr agentmerge` when merge is granted) to handle CI, review threads,
+conflicts, and landing at the inherited autonomy level.
 Follow the factory's rebase policy when it updates from the base. For a task
 without a PR, run `git rebase main` (never merge main) before every report, so
 the branch is a fast-forward of the default branch. For a task with a PR, run
@@ -1293,32 +1299,29 @@ and makes the small fix. Or it reports the problem, so the coordinator creates
 a new task.
 It writes `blocked` only for a user decision or an outside action.
 
-Watch the PR with `factory.mjs pr-watch` (the absolute path of `factory.mjs` is in your brief).
-Always start it in a background task (attached async bash, `mode: "async"`):
-`node FACTORY pr-watch PR --role implementation`. Never wait in a sync shell
-call, never in the foreground, and never with sleep loops.
-It makes one GraphQL call per tick and covers PR changes and required checks
-(fail-fast). It prints one JSON line on the first event and then exits. The
-event is one of: `merged`,
-`closed`, `checks` (`checks.state` is `failed`, `cancelled`, or `passed`),
-`head`, `review`, `conflict`, `draft`, `base`, `timeout`, `rate_limited`, or
-`error`. Exit 0 is an event, exit 1 is an error, and exit 3 is a rate limit. The
-next tick retries a transient gh failure (502, 503, 504, connection reset,
-timeout, EOF). Only the 5th failure in a row prints `error`. On github.com the
-watcher wakes on `gh event listen` (preview) instead of the interval. It polls
-if that fails, and keeps waiting through events that need no action. `passed`
-means that every reported required check succeeded.
-Confirm with `gh pr checks --required` once before you land. While a merge is
-pending, `--merge` reports only `merged` or `closed`.
-Run this loop unattended: on each feedback, CI failure, conflict, or head event,
-resolve the cause yourself (fix, push, reply), emit `worker.result`, then start
+On a task with a PR, use Copilot's native PR loop instead of polling or running
+a separate GitHub watcher:
+- At L2 (no merge grant): run `/pr auto` to handle CI, review feedback, and
+  conflicts on the PR branch until green without merging. Emit `worker.result`
+  after pushes and milestones, and hand off when green.
+- At L3 with a matching live grant, or at L4: verify Lever authority
+  (`autonomy-dial` / `may_merge` on the exact current head), then run
+  `/pr agentmerge` to handle CI, review feedback, conflicts, and landing. Emit
+  `worker.result` on pushes and `pr.merged` once merged.
+Keep `mergeStrategy=merge` and never force-push on a PR branch. Do not also
+create an automation or a scheduled poller.
+Only if `/pr auto` or `/pr agentmerge` is unavailable, fall back to
 `node FACTORY pr-watch PR --role implementation` in an attached async bash shell
-again. Stop the watcher when the PR merges or closes. Do not also create an
-automation or a scheduled poller.
-If a watcher fails with a rate-limit error, follow the rate-limit rule in
-"Brief the workers". When a task includes a code review, check its result on
-the current head before you land. A clean model review never replaces GitHub's
-required reviews or checks.
+(`mode: "async"`), never in a sync shell call, never in the foreground, and
+never with sleep loops; never run both alongside each other. `pr-watch` prints
+one JSON line on the first event (`merged`, `closed`, `checks`, `head`,
+`review`, `conflict`, `draft`, `base`, `timeout`, `rate_limited`, or `error`;
+exit 0 is an event, exit 1 is an error, exit 3 is a rate limit) and `--merge`
+reports only `merged` or `closed` while a merge is pending.
+If the loop or fallback watcher hits a rate-limit error, follow the rate-limit
+rule in "Brief the workers". When a task includes a code review, check its
+result on the current head before you land. A clean model review never replaces
+GitHub's required reviews or checks.
 
 The implementation worker is the sole landing writer. It stays active until
 the PR merges, closes, or needs a user decision. It saves a result when the PR
@@ -1720,8 +1723,9 @@ Rules:
    acknowledgement. Do not create a wake/write loop.
 9. A lane whose result is `waiting` for a rate limit is not stuck and not
    blocked. On the next wake, reconcile it. After its reset time passes,
-   re-arm the lane: tell the worker to resume `node FACTORY pr-watch` (`rex send`
-   reaches idle workers only). Do not start a timed loop to check the reset.
+   re-arm the lane: tell the worker to resume `/pr auto` or `/pr agentmerge`
+   (or `node FACTORY pr-watch` for review/fallback; `rex send` reaches idle
+   workers only). Do not start a timed loop to check the reset.
 
 Events do not prove that a worker is alive. If a worker crashed before it emitted,
 no worker event wakes you. `reconcile.due` (every 5 minutes) and rule `every`
@@ -1732,7 +1736,7 @@ remain pending until its next start.
 
 ## Merge
 
-Use `autonomy-dial` and `pr-shepherd`, not a separate per-head approval
+Use `autonomy-dial` and `/pr agentmerge`, not a separate per-head approval
 command. Before every merge, enqueue, or auto-merge request, the implementation
 worker re-resolves the applicable grant, expiry, path caps, and freeze. Then it
 runs `may_merge` on the exact current head. Required checks, required reviews,
@@ -1795,7 +1799,10 @@ a grant is revoked, expires, or no longer passes the gate. Legacy `comment`
 and `factory-session` records remain readable but give no authority. Resolve
 them through Lever on recovery. A blocked or incomplete gate means no merge.
 
-The factory never lands from its own pane and never sends `/pr agentmerge`.
+The factory never lands from its own pane and never sends `/pr agentmerge` for
+an unauthorized task. An authorized implementation worker (L3 with a matching
+live grant, or L4) may run `/pr agentmerge` only after verifying `may_merge` on
+the exact current head.
 An accepted queue or auto-merge request is not a completed merge. When GitHub
 confirms the merge and the final result is verified, write the `resolved` state
 with outcome `merged` before the done-audit or pane release.

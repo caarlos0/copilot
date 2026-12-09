@@ -32,9 +32,10 @@ export function standingCostLines(factoryScript: string) {
   return `Standing cost lines:
 1. Never poll, and always wait in a background task (async bash, mode async).
    Never wait in a sync shell call, never in the foreground, never with sleep
-   loops, and never with a self-wake schedule shorter than 20 minutes. Wait
-   with \`node ${factoryScript} pr-watch\` or the blocking waiter in an attached async
-   shell.
+   loops, and never with a self-wake schedule shorter than 20 minutes. On a PR
+   task, use the native \`/pr\` loop named in this brief (or
+   \`node ${factoryScript} pr-watch\` only as fallback); otherwise use the blocking
+   waiter in an attached async shell.
 2. View a file before you edit it. Use edit, not create, for a file that
    exists.
 3. This brief has the default for every decision you may face. Use it and do
@@ -535,7 +536,9 @@ export function renderBrief(ctx: RenderContext) {
       "",
       "## Implementation rules",
       "- Update your branch from main before you report. Do it again each time the factory tells you that main moved. If the task has no PR, run `git rebase main` (never merge main). If the task has a PR, run `git merge main` and push, never rebase and never force-push.",
-      "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)",
+      permissions.merge
+        ? "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never force-push, mark ready or request reviewers; merge only after verifying Lever authority (`autonomy-dial` / `may_merge`). (A task without a PR has no push: commit locally.)"
+        : "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)",
       "- Never use `git stash`: all worktrees share the stash list. To compare against the base, use a scratch worktree or `git diff > $TMPDIR/x.patch`.",
       "- Tests that run git in a temp repo must ignore the global git config (`GIT_CONFIG_GLOBAL=/dev/null`, signing, hooks, templates).",
       ...(input.ui_change
@@ -546,16 +549,34 @@ export function renderBrief(ctx: RenderContext) {
     );
   }
 
-  if (pr && (role === "implementation" || role === "review")) {
-    const watchCmd = `node ${shellQuote(factoryScript)} pr-watch ${shellQuote(pr)} --role ${role}`;
+  if (pr && role === "implementation") {
+    const watchCmd = `node ${shellQuote(factoryScript)} pr-watch ${shellQuote(pr)} --role implementation`;
+    const prLoop = permissions.merge ? "/pr agentmerge" : "/pr auto";
+    lines.push(
+      "",
+      "## PR monitoring",
+      ...(permissions.merge
+        ? [
+            "- PR loop command: `/pr agentmerge` (verify Lever authority with `autonomy-dial` / `may_merge` on the exact current head first).",
+            "- Run `/pr agentmerge` to handle CI, review feedback, conflicts, and landing on the PR branch. Keep `mergeStrategy=merge` and never force-push on a PR branch.",
+            "- Emit `worker.result` after pushes and milestones. Once the PR merges, save the final result (`merged: true`, full `merge_commit` and `head`), emit `worker.result`, emit `pr.merged`, stop any active loop or watcher, and become idle.",
+          ]
+        : [
+            "- PR loop command: `/pr auto` (do not merge; merge is not granted).",
+            "- Run `/pr auto` to handle CI, review feedback, and conflicts on the PR branch until green. Keep `mergeStrategy=merge` and never force-push on a PR branch.",
+            "- Emit `worker.result` after pushes and milestones, and hand off when green. Stop when the PR merges or closes. On an external merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop any active loop or watcher, and become idle.",
+          ]),
+      `- Fallback only if \`${prLoop}\` is unavailable: run \`${watchCmd}\` in an attached async bash shell (\`mode: "async"\`). Never run both alongside each other.`,
+      "- On a GitHub rate-limit error (or fallback watcher exit 3), do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.",
+    );
+  } else if (pr && role === "review") {
+    const watchCmd = `node ${shellQuote(factoryScript)} pr-watch ${shellQuote(pr)} --role review`;
     lines.push(
       "",
       "## PR monitoring",
       `- Watcher command: \`${watchCmd}\``,
       "- Start the watcher in a background task (attached async bash, `mode: \"async\"`). Never wait in a sync shell call, never in the foreground, and never with sleep loops.",
-      role === "implementation"
-        ? "- On each feedback, CI, conflict, or head event, resolve the cause (fix, push, reply), emit `worker.result`, then start the watcher again. Stop when the PR merges or closes. On merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop watchers, and become idle."
-        : "- On each new `head` event, review the new head, save the result, emit `worker.result`, then start the watcher again. Stop when the PR merges or closes.",
+      "- On each new `head` event, review the new head, save the result, emit `worker.result`, then start the watcher again. Stop when the PR merges or closes.",
       "- On a GitHub rate-limit error (or watcher exit 3), do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.",
     );
   } else if (monitoring.length) {
@@ -678,8 +699,12 @@ export function validateBriefContent(
     if (!content.includes("Standing cost lines:") || !content.includes("View a file before you edit it.")) {
       throw new RefusalError("Implementation brief must include the verbatim Standing cost lines.");
     }
-    if (expected.pr && (!content.includes("pr.merged") || !content.includes("pr-watch"))) {
-      throw new RefusalError("Implementation brief for a PR task must include pr.merged and pr-watch commands.");
+    if (
+      expected.pr
+      && (!content.includes("pr.merged")
+        || (!content.includes("/pr auto") && !content.includes("/pr agentmerge") && !content.includes("pr-watch")))
+    ) {
+      throw new RefusalError("Implementation brief for a PR task must include pr.merged and /pr auto, /pr agentmerge, or pr-watch.");
     }
   }
   if (expected.role === "review" && expected.pr && !content.includes("pr-watch")) {
