@@ -37,7 +37,8 @@ Start one with `copilot --agent coding:<name>`.
 | Writing | `gh-doc-author`, `dashboard`, `stop-slop` |
 
 Ask Copilot to use a skill by name, or run `/coding:review` or
-`/coding:simplifier`.
+`/coding:simplifier`. `maintainer-briefing` is slash-command only: run
+`/coding:maintainer-briefing`.
 
 ## Notes
 

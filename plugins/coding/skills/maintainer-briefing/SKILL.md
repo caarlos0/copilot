@@ -1,7 +1,8 @@
 ---
 name: maintainer-briefing
 description: Write a prioritized briefing of a repo's issues, PRs, CI, and blockers.
-user_invocable: true
+user-invocable: true
+disable-model-invocation: true
 ---
 
 # Maintainer Briefing
