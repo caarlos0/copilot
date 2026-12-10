@@ -81,7 +81,7 @@ Run the tests from the repository root. `factory` needs the Bun version in
 
 ```sh
 bun install --cwd plugins/factory --frozen-lockfile
-node --test plugins scripts
+node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
 ```
 
 Run `task setup` once in each clone. It enables the pre-commit hook that

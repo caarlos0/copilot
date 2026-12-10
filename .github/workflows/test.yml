@@ -27,7 +27,7 @@ jobs:
           bun-version-file: .bun-version
       - run: bun install --cwd plugins/factory --frozen-lockfile
       - run: bun run --cwd plugins/factory typecheck
-      - run: node --test plugins scripts
+      - run: node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
       - run: |
           bun run --cwd plugins/factory build
           git diff --exit-code
