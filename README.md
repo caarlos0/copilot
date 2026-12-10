@@ -96,9 +96,10 @@ From a clean `main` branch, with Task, svu, and jq installed:
 task release:coding
 ```
 
-Use `task release:<plugin>` for any plugin. The task picks the next version
-with `svu`, updates the manifest and marketplace entry of that plugin, and
-pushes a signed-off release commit and the `<plugin>/v<version>` tag. Other
+Use `task release:<plugin>` for any plugin. The task runs `typecheck` and
+`node --test` before bumping versions or pushing tags. It picks the next
+version with `svu`, updates the manifest and marketplace entry of that plugin,
+and pushes a signed-off release commit and the `<plugin>/v<version>` tag. Other
 plugins keep their versions.
 
 ## License

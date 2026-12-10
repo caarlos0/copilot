@@ -243,31 +243,276 @@ function validateMarkdownFrontmatter(filePath: string, markdown: string, expecte
   parseFrontmatterRequiredString(frontmatter, "description", filePath);
 }
 
-function parseTaskfileTaskNames(taskfileYaml: string): Set<string> {
+function parseYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("'")) {
+    const match = trimmed.match(/^'((?:[^']|'')*)'(?:[ \t]+#.*)?$/);
+    if (match) return match[1].replaceAll("''", "'");
+  }
+  if (trimmed.startsWith('"')) {
+    const match = trimmed.match(/^"((?:[^"\\]|\\.)*)"(?:[ \t]+#.*)?$/);
+    if (match) return match[1].replace(/\\(.)/g, "$1");
+  }
+  return trimmed.replace(/[ \t]+#.*$/, "").trim();
+}
+
+function parseYamlKeyValue(text: string): { key: string; value: string } | null {
+  const match =
+    text.match(/^'([^']+)'[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/) ??
+    text.match(/^"([^"]+)"[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/) ??
+    text.match(/^([A-Za-z0-9_.:-]+)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
+  if (!match) return null;
+  return { key: match[1], value: match[2] ?? "" };
+}
+
+function lineIndent(line: string): number {
+  return line.match(/^[ \t]*/)?.[0].length ?? 0;
+}
+
+function parseYamlBlockScalar(
+  lines: readonly string[],
+  startIndex: number,
+  minIndent: number,
+): { value: string; nextIndex: number } {
+  const blockLines: string[] = [];
+  let i = startIndex;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^[ \t]*$/.test(line)) {
+      blockLines.push("");
+      i++;
+      continue;
+    }
+    if (lineIndent(line) <= minIndent) break;
+    blockLines.push(line);
+    i++;
+  }
+  const nonBlank = blockLines.filter((line) => line.length > 0);
+  const stripIndent = nonBlank.reduce((min, line) => Math.min(min, lineIndent(line)), Infinity);
+  const value = blockLines
+    .map((line) => (line.length === 0 ? "" : line.slice(stripIndent)))
+    .join("\n")
+    .trim();
+  return { value, nextIndex: i };
+}
+
+function parseInlineFlowMap(raw: string): Record<string, string> {
+  const trimmed = raw.trim().replace(/[ \t]+#.*$/, "").trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return {};
+  const body = trimmed.slice(1, -1).trim();
+  if (!body) return {};
+  const out: Record<string, string> = {};
+  for (const part of body.split(",")) {
+    const kv = parseYamlKeyValue(part.trim());
+    if (kv) out[kv.key] = parseYamlScalar(kv.value);
+  }
+  return out;
+}
+
+type TaskCmd =
+  | { kind: "shell"; cmd: string; ignoreError: boolean }
+  | { kind: "task"; task: string; vars: Record<string, string>; ignoreError: boolean };
+
+const taskCmdMappingKeys = new Set([
+  "task",
+  "cmd",
+  "vars",
+  "ignore_error",
+  "silent",
+  "defer",
+  "platforms",
+  "set",
+  "shopt",
+]);
+
+function parseTaskfileTasks(taskfileYaml: string): Map<string, string[]> {
   const lines = taskfileYaml.split(/\r?\n/);
   const tasksIndex = lines.findIndex((line) => /^tasks:[ \t]*(?:#.*)?$/.test(line));
   assert.notEqual(tasksIndex, -1, "Taskfile.yml is missing top-level tasks: mapping");
 
-  const tasks = new Set<string>();
+  const tasks = new Map<string, string[]>();
   let taskIndent: number | undefined;
+  let currentTask: string | undefined;
+  let currentLines: string[] = [];
+
   for (let i = tasksIndex + 1; i < lines.length; i++) {
     const line = lines[i];
-    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
-    const indentMatch = line.match(/^([ \t]+)/);
-    if (!indentMatch) break;
-    const indent = indentMatch[1].length;
+    if (/^[ \t]*(?:#.*)?$/.test(line)) {
+      if (currentTask !== undefined) currentLines.push(line);
+      continue;
+    }
+    const indent = lineIndent(line);
+    if (indent === 0) break;
     if (taskIndent === undefined) {
       taskIndent = indent;
     }
-    if (indent !== taskIndent) continue;
-    const trimmed = line.slice(indent);
-    const keyMatch =
-      trimmed.match(/^'([^']+)'[ \t]*:(?:\s|$)/) ??
-      trimmed.match(/^"([^"]+)"[ \t]*:(?:\s|$)/) ??
-      trimmed.match(/^([A-Za-z0-9_.:-]+)[ \t]*:(?:\s|$)/);
-    if (keyMatch) tasks.add(keyMatch[1]);
+    if (indent === taskIndent) {
+      if (currentTask !== undefined) {
+        tasks.set(currentTask, currentLines);
+      }
+      const kv = parseYamlKeyValue(line.slice(indent));
+      currentTask = kv?.key;
+      currentLines = [];
+    } else if (currentTask !== undefined) {
+      currentLines.push(line);
+    }
+  }
+  if (currentTask !== undefined) {
+    tasks.set(currentTask, currentLines);
   }
   return tasks;
+}
+
+function parseTaskfileTaskNames(taskfileYaml: string): Set<string> {
+  return new Set(parseTaskfileTasks(taskfileYaml).keys());
+}
+
+function parseTaskCmds(taskLines: readonly string[]): TaskCmd[] {
+  let propIndent: number | undefined;
+  let cmdsStart = -1;
+  for (let i = 0; i < taskLines.length; i++) {
+    const line = taskLines[i];
+    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+    const indent = lineIndent(line);
+    if (propIndent === undefined) propIndent = indent;
+    if (indent !== propIndent) continue;
+    const kv = parseYamlKeyValue(line.slice(indent));
+    if (kv?.key === "cmds") {
+      cmdsStart = i + 1;
+      break;
+    }
+  }
+  if (cmdsStart === -1 || propIndent === undefined) return [];
+
+  const cmdsLines: string[] = [];
+  for (let i = cmdsStart; i < taskLines.length; i++) {
+    const line = taskLines[i];
+    if (/^[ \t]*(?:#.*)?$/.test(line)) {
+      cmdsLines.push(line);
+      continue;
+    }
+    if (lineIndent(line) <= propIndent) break;
+    cmdsLines.push(line);
+  }
+
+  let itemIndent: number | undefined;
+  const items: Array<{ firstRest: string; restLines: string[] }> = [];
+  for (const line of cmdsLines) {
+    if (/^[ \t]*(?:#.*)?$/.test(line)) {
+      if (items.length > 0) items[items.length - 1].restLines.push(line);
+      continue;
+    }
+    const indent = lineIndent(line);
+    if (itemIndent === undefined) itemIndent = indent;
+    if (indent === itemIndent) {
+      const trimmed = line.slice(indent);
+      const dashMatch = trimmed.match(/^-(?:[ \t]+(.*)|[ \t]*)$/);
+      if (dashMatch) {
+        items.push({ firstRest: dashMatch[1] ?? "", restLines: [] });
+        continue;
+      }
+    }
+    if (items.length > 0) {
+      items[items.length - 1].restLines.push(line);
+    }
+  }
+
+  const parsed: TaskCmd[] = [];
+  for (const item of items) {
+    const first = item.firstRest.trim();
+    if (/^[|>](?:[+-]|[1-9]|[+-][1-9]|[1-9][+-])?(?:[ \t]+#.*)?$/.test(first)) {
+      const block = parseYamlBlockScalar(item.restLines, 0, itemIndent ?? 0);
+      parsed.push({ kind: "shell", cmd: block.value, ignoreError: false });
+      continue;
+    }
+
+    const firstKv = first ? parseYamlKeyValue(first) : null;
+    const isMapping =
+      first === "" || (firstKv !== null && taskCmdMappingKeys.has(firstKv.key));
+    if (!isMapping) {
+      parsed.push({ kind: "shell", cmd: parseYamlScalar(first), ignoreError: false });
+      continue;
+    }
+
+    let taskName: string | undefined;
+    let cmdText: string | undefined;
+    let ignoreError = false;
+    const vars: Record<string, string> = {};
+
+    const applyField = (
+      kv: { key: string; value: string },
+      nextLines: readonly string[],
+      nextIdx: number,
+      fieldIndent: number,
+    ): number => {
+      if (kv.key === "task") {
+        taskName = parseYamlScalar(kv.value);
+      } else if (kv.key === "cmd") {
+        const val = kv.value.trim();
+        if (/^[|>](?:[+-]|[1-9]|[+-][1-9]|[1-9][+-])?(?:[ \t]+#.*)?$/.test(val)) {
+          const block = parseYamlBlockScalar(nextLines, nextIdx, fieldIndent);
+          cmdText = block.value;
+          return block.nextIndex;
+        }
+        cmdText = parseYamlScalar(kv.value);
+      } else if (kv.key === "ignore_error") {
+        ignoreError = parseYamlScalar(kv.value).toLowerCase() === "true";
+      } else if (kv.key === "vars") {
+        const val = kv.value.trim();
+        if (val.startsWith("{")) {
+          Object.assign(vars, parseInlineFlowMap(val));
+        } else {
+          let j = nextIdx;
+          while (j < nextLines.length) {
+            const sub = nextLines[j];
+            if (/^[ \t]*(?:#.*)?$/.test(sub)) {
+              j++;
+              continue;
+            }
+            if (lineIndent(sub) <= fieldIndent) break;
+            const subKv = parseYamlKeyValue(sub.trim());
+            if (subKv) vars[subKv.key] = parseYamlScalar(subKv.value);
+            j++;
+          }
+          return j;
+        }
+      }
+      return nextIdx;
+    };
+
+    let idx = 0;
+    if (firstKv) {
+      idx = applyField(firstKv, item.restLines, 0, itemIndent ?? 0);
+    }
+
+    let entryIndent: number | undefined;
+    while (idx < item.restLines.length) {
+      const line = item.restLines[idx];
+      if (/^[ \t]*(?:#.*)?$/.test(line)) {
+        idx++;
+        continue;
+      }
+      const indent = lineIndent(line);
+      if (entryIndent === undefined) entryIndent = indent;
+      if (indent !== entryIndent) {
+        idx++;
+        continue;
+      }
+      const kv = parseYamlKeyValue(line.slice(indent));
+      if (!kv) {
+        idx++;
+        continue;
+      }
+      idx = applyField(kv, item.restLines, idx + 1, indent);
+    }
+
+    if (taskName !== undefined) {
+      parsed.push({ kind: "task", task: taskName, vars, ignoreError });
+    } else if (cmdText !== undefined) {
+      parsed.push({ kind: "shell", cmd: cmdText, ignoreError });
+    }
+  }
+  return parsed;
 }
 
 function validateTaskfileReleaseTargets(taskfileYaml: string, plugins: readonly string[]) {
@@ -277,6 +522,153 @@ function validateTaskfileReleaseTargets(taskfileYaml: string, plugins: readonly 
     assert.ok(
       tasks.has(target),
       `Taskfile.yml is missing required task "${target}" for plugin "${plugin}"`,
+    );
+  }
+}
+
+const expectedReleaseTestCmd = "node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'";
+
+function validateTaskfileReleaseGate(taskfileYaml: string, plugins: readonly string[]) {
+  const tasks = parseTaskfileTasks(taskfileYaml);
+  const releaseLines = tasks.get("release");
+  assert.ok(releaseLines, 'Taskfile.yml is missing required task "release"');
+
+  const cmds = parseTaskCmds(releaseLines);
+  const typecheckIdx = cmds.findIndex(
+    (c) => c.kind === "task" && c.task === "typecheck" && !c.ignoreError,
+  );
+  assert.notEqual(
+    typecheckIdx,
+    -1,
+    "Taskfile.yml tasks.release.cmds must invoke task: typecheck without ignore_error",
+  );
+
+  const testIdx = cmds.findIndex(
+    (c) => c.kind === "shell" && c.cmd.trim() === expectedReleaseTestCmd && !c.ignoreError,
+  );
+  assert.notEqual(
+    testIdx,
+    -1,
+    `Taskfile.yml tasks.release.cmds must run "${expectedReleaseTestCmd}" without failure suppression`,
+  );
+
+  const jqIdx = cmds.findIndex(
+    (c) =>
+      c.kind === "shell" &&
+      /\bjq\b/.test(c.cmd) &&
+      (c.cmd.includes("plugin.json") || c.cmd.includes("marketplace.json")),
+  );
+  const gitAddIdx = cmds.findIndex((c) => c.kind === "shell" && /\bgit\s+add\b/.test(c.cmd));
+  const gitCommitIdx = cmds.findIndex((c) => c.kind === "shell" && /\bgit\s+commit\b/.test(c.cmd));
+  const gitTagIdx = cmds.findIndex((c) => c.kind === "shell" && /\bgit\s+tag\b/.test(c.cmd));
+  const gitPushIdx = cmds.findIndex((c) => c.kind === "shell" && /\bgit\s+push\b/.test(c.cmd));
+
+  assert.notEqual(jqIdx, -1, "Taskfile.yml tasks.release.cmds is missing jq version write step");
+  assert.notEqual(gitAddIdx, -1, "Taskfile.yml tasks.release.cmds is missing git add step");
+  assert.notEqual(gitCommitIdx, -1, "Taskfile.yml tasks.release.cmds is missing git commit step");
+  assert.notEqual(gitTagIdx, -1, "Taskfile.yml tasks.release.cmds is missing git tag step");
+  assert.notEqual(gitPushIdx, -1, "Taskfile.yml tasks.release.cmds is missing git push step");
+
+  const firstMutationIdx = Math.min(jqIdx, gitAddIdx, gitCommitIdx, gitTagIdx, gitPushIdx);
+  assert.ok(
+    typecheckIdx < firstMutationIdx,
+    "Taskfile.yml tasks.release.cmds must run task: typecheck before version writes and git release steps",
+  );
+  assert.ok(
+    testIdx < firstMutationIdx,
+    "Taskfile.yml tasks.release.cmds must run node --test before version writes and git release steps",
+  );
+
+  for (const plugin of plugins) {
+    const target = `release:${plugin}`;
+    const targetLines = tasks.get(target);
+    assert.ok(
+      targetLines,
+      `Taskfile.yml is missing required task "${target}" for plugin "${plugin}"`,
+    );
+    const targetCmds = parseTaskCmds(targetLines);
+    const delegates = targetCmds.some(
+      (c) => c.kind === "task" && c.task === "release" && c.vars.PLUGIN === plugin && !c.ignoreError,
+    );
+    assert.ok(
+      delegates,
+      `Taskfile.yml task "${target}" must invoke task: release with vars.PLUGIN === "${plugin}"`,
+    );
+  }
+}
+
+interface DependabotUpdate {
+  packageEcosystem?: string;
+  directory?: string;
+}
+
+function parseDependabotUpdates(dependabotYaml: string): DependabotUpdate[] {
+  const lines = dependabotYaml.split(/\r?\n/);
+  const updatesIndex = lines.findIndex((line) => /^updates:[ \t]*(?:#.*)?$/.test(line));
+  assert.notEqual(updatesIndex, -1, ".github/dependabot.yml is missing top-level updates: list");
+
+  const sectionLines: string[] = [];
+  for (let i = updatesIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+    if (lineIndent(line) === 0) break;
+    sectionLines.push(line);
+  }
+
+  let itemIndent: number | undefined;
+  const entries: DependabotUpdate[] = [];
+  let current: DependabotUpdate | undefined;
+  let entryKeyIndent: number | undefined;
+
+  const recordField = (target: DependabotUpdate, kv: { key: string; value: string }) => {
+    if (kv.key === "package-ecosystem") {
+      target.packageEcosystem = parseYamlScalar(kv.value);
+    } else if (kv.key === "directory") {
+      target.directory = parseYamlScalar(kv.value);
+    }
+  };
+
+  for (const line of sectionLines) {
+    const indent = lineIndent(line);
+    if (itemIndent === undefined) itemIndent = indent;
+
+    if (indent === itemIndent) {
+      const trimmed = line.slice(indent);
+      const dashMatch = trimmed.match(/^-(?:[ \t]+(.*)|[ \t]*)$/);
+      if (!dashMatch) break;
+      current = {};
+      entries.push(current);
+      entryKeyIndent = undefined;
+
+      const rest = (dashMatch[1] ?? "").trim();
+      if (rest && !rest.startsWith("#")) {
+        const kv = parseYamlKeyValue(rest);
+        if (kv) recordField(current, kv);
+      }
+      continue;
+    }
+
+    if (!current || indent < itemIndent) continue;
+    if (entryKeyIndent === undefined) entryKeyIndent = indent;
+    if (indent !== entryKeyIndent) continue;
+
+    const kv = parseYamlKeyValue(line.slice(indent));
+    if (kv) recordField(current, kv);
+  }
+
+  return entries;
+}
+
+function validateDependabotBunPlugins(dependabotYaml: string, bunPlugins: readonly string[]) {
+  const updates = parseDependabotUpdates(dependabotYaml);
+  for (const plugin of bunPlugins) {
+    const expectedDir = `/plugins/${plugin}`;
+    const covered = updates.some(
+      (entry) => entry.packageEcosystem === "bun" && entry.directory === expectedDir,
+    );
+    assert.ok(
+      covered,
+      `.github/dependabot.yml is missing an updates entry with package-ecosystem: bun and directory: ${expectedDir}`,
     );
   }
 }
@@ -546,6 +938,158 @@ test("Taskfile release validation ignores comments, command text, and unrelated 
   assert.throws(
     () => validateTaskfileReleaseTargets(commentedAndNested, ["alpha"]),
     /missing required task "release:alpha" for plugin "alpha"/,
+  );
+});
+
+test("Taskfile.yml release gates typecheck and tests before mutating versions or pushing tags", () => {
+  const taskfile = readFileSync(join(repoRoot, "Taskfile.yml"), "utf8");
+  validateTaskfileReleaseGate(taskfile, pluginNames());
+});
+
+test("Taskfile release gate validation rejects missing, reordered, commented, or suppressed gates", () => {
+  const baseWrapper = `version: "3"\n\ntasks:\n  release:alpha:\n    cmds:\n      - task: release\n        vars: {PLUGIN: alpha}\n  release:\n    internal: true\n    cmds:\n`;
+  const mutationTail = [
+    "      - |",
+    "        set -eu",
+    "        jq --arg version \"$version\" '.version = $version' plugins/{{.PLUGIN}}/plugin.json > tmp",
+    "      - git add plugins/{{.PLUGIN}}/plugin.json .github/plugin/marketplace.json",
+    "      - 'git commit -s -m \"release({{.PLUGIN}}): {{.TAG}}\"'",
+    "      - git tag -a \"{{.TAG}}\" -m \"{{.TAG}}\"",
+    "      - git push --atomic origin main \"refs/tags/{{.TAG}}\"",
+    "",
+  ].join("\n");
+
+  const valid =
+    baseWrapper +
+    "      - task: typecheck\n" +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
+    mutationTail;
+  validateTaskfileReleaseGate(valid, ["alpha"]);
+
+  const missingTypecheck =
+    baseWrapper +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
+    mutationTail;
+  assert.throws(
+    () => validateTaskfileReleaseGate(missingTypecheck, ["alpha"]),
+    /must invoke task: typecheck/,
+  );
+
+  const missingTests =
+    baseWrapper +
+    "      - task: typecheck\n" +
+    mutationTail;
+  assert.throws(
+    () => validateTaskfileReleaseGate(missingTests, ["alpha"]),
+    /must run "node --test 'plugins\/\*\*\/\*\.test\.ts' 'scripts\/\*\*\/\*\.test\.ts'"/,
+  );
+
+  const suppressedTests =
+    baseWrapper +
+    "      - task: typecheck\n" +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts' || true\n" +
+    mutationTail;
+  assert.throws(
+    () => validateTaskfileReleaseGate(suppressedTests, ["alpha"]),
+    /without failure suppression/,
+  );
+
+  const ignoreErrorTypecheck =
+    baseWrapper +
+    "      - task: typecheck\n" +
+    "        ignore_error: true\n" +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
+    mutationTail;
+  assert.throws(
+    () => validateTaskfileReleaseGate(ignoreErrorTypecheck, ["alpha"]),
+    /without ignore_error/,
+  );
+
+  const reorderedAfterVersionWrite =
+    baseWrapper +
+    "      - task: typecheck\n" +
+    "      - |\n" +
+    "        set -eu\n" +
+    "        jq --arg version \"$version\" '.version = $version' plugins/{{.PLUGIN}}/plugin.json > tmp\n" +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
+    "      - git add plugins/{{.PLUGIN}}/plugin.json .github/plugin/marketplace.json\n" +
+    "      - 'git commit -s -m \"release({{.PLUGIN}}): {{.TAG}}\"'\n" +
+    "      - git tag -a \"{{.TAG}}\" -m \"{{.TAG}}\"\n" +
+    "      - git push --atomic origin main \"refs/tags/{{.TAG}}\"\n";
+  assert.throws(
+    () => validateTaskfileReleaseGate(reorderedAfterVersionWrite, ["alpha"]),
+    /must run node --test before version writes and git release steps/,
+  );
+
+  const commentedOutGate =
+    baseWrapper +
+    "      # - task: typecheck\n" +
+    "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
+    mutationTail;
+  assert.throws(
+    () => validateTaskfileReleaseGate(commentedOutGate, ["alpha"]),
+    /must invoke task: typecheck/,
+  );
+
+  const wrongWrapperVar = `version: "3"\n\ntasks:\n  release:alpha:\n    cmds:\n      - task: release\n        vars: {PLUGIN: beta}\n  release:\n    internal: true\n    cmds:\n      - task: typecheck\n      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n${mutationTail}`;
+  assert.throws(
+    () => validateTaskfileReleaseGate(wrongWrapperVar, ["alpha"]),
+    /task "release:alpha" must invoke task: release with vars\.PLUGIN === "alpha"/,
+  );
+});
+
+test(".github/dependabot.yml covers every Bun plugin", () => {
+  const dependabot = readFileSync(join(repoRoot, ".github/dependabot.yml"), "utf8");
+  const bunPlugins = pluginNames().filter((name) => existsSync(join(pluginsDir, name, "package.json")));
+  assert.ok(bunPlugins.length > 0, "expected at least one Bun plugin");
+  validateDependabotBunPlugins(dependabot, bunPlugins);
+});
+
+test("Dependabot Bun plugin coverage rejects missing plugins, wrong ecosystems, split keys, and wrong paths", () => {
+  const valid = [
+    "version: 2",
+    "updates:",
+    "  # comment before entry",
+    '  - package-ecosystem: "bun" # inline comment',
+    "    directory: '/plugins/factory'",
+    "    schedule:",
+    "      interval: monthly",
+    "    groups:",
+    "      nested:",
+    "        directory: /ignored/nested",
+    "",
+  ].join("\n");
+  validateDependabotBunPlugins(valid, ["factory"]);
+
+  assert.throws(
+    () => validateDependabotBunPlugins(valid, ["factory", "billing"]),
+    /\.github\/dependabot\.yml is missing an updates entry with package-ecosystem: bun and directory: \/plugins\/billing/,
+  );
+
+  const wrongEcosystem = `version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /plugins/factory\n`;
+  assert.throws(
+    () => validateDependabotBunPlugins(wrongEcosystem, ["factory"]),
+    /\.github\/dependabot\.yml is missing an updates entry with package-ecosystem: bun and directory: \/plugins\/factory/,
+  );
+
+  const splitKeys = [
+    "version: 2",
+    "updates:",
+    "  - package-ecosystem: bun",
+    "    directory: /plugins/other",
+    "  - package-ecosystem: npm",
+    "    directory: /plugins/factory",
+    "",
+  ].join("\n");
+  assert.throws(
+    () => validateDependabotBunPlugins(splitKeys, ["factory"]),
+    /\.github\/dependabot\.yml is missing an updates entry with package-ecosystem: bun and directory: \/plugins\/factory/,
+  );
+
+  const wrongPath = `version: 2\nupdates:\n  - package-ecosystem: bun\n    directory: plugins/factory\n`;
+  assert.throws(
+    () => validateDependabotBunPlugins(wrongPath, ["factory"]),
+    /\.github\/dependabot\.yml is missing an updates entry with package-ecosystem: bun and directory: \/plugins\/factory/,
   );
 });
 

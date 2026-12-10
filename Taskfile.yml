@@ -14,7 +14,12 @@ tasks:
   build:
     desc: Rebuild the generated bundles of every plugin
     cmds:
-      - task: build:factory
+      - |
+        set -eu
+        for pkg in plugins/*/package.json; do
+          [ -f "$pkg" ] || continue
+          bun run --cwd "${pkg%/package.json}" build
+        done
 
   build:factory:
     dir: plugins/factory
@@ -24,7 +29,12 @@ tasks:
   typecheck:
     desc: Typecheck every plugin
     cmds:
-      - task: typecheck:factory
+      - |
+        set -eu
+        for pkg in plugins/*/package.json; do
+          [ -f "$pkg" ] || continue
+          bun run --cwd "${pkg%/package.json}" typecheck
+        done
 
   typecheck:factory:
     dir: plugins/factory
@@ -84,6 +94,8 @@ tasks:
       - sh: test -z "$(git status --porcelain)"
         msg: "Commit or stash changes before releasing."
     cmds:
+      - task: typecheck
+      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
       - |
         set -eu
         if [ -f "plugins/{{.PLUGIN}}/package.json" ]; then
