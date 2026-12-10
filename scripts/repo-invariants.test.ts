@@ -1227,3 +1227,648 @@ test("plugin README coverage accepts qualified names and rejects partial substri
     /plugins\/coding\/README\.md is missing identifier "review"/,
   );
 });
+
+type TsTokenKind = "ident" | "string" | "punct" | "other";
+type TsToken = { kind: TsTokenKind; text: string; value?: string; line: number; col: number };
+
+const REGEX_PREV_PUNCT = new Set([
+  "(", "[", "{", ",", ";", ":", "?", "=", "!", "&", "|", "^", "~", "+", "-", "*", "%", "<", ">", "=>",
+]);
+const REGEX_PREV_KEYWORDS = new Set([
+  "return", "throw", "case", "in", "of", "typeof", "void", "delete", "await", "yield", "new", "else", "do",
+]);
+
+function isIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isIdentPart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isIdentStart(ch) || (code >= 48 && code <= 57);
+}
+
+function tokenizeTs(source: string): TsToken[] {
+  const tokens: TsToken[] = [];
+  const templateBraceDepths: number[] = [];
+  let i = 0;
+  let line = 1;
+  let col = 1;
+
+  const advance = (count = 1) => {
+    for (let k = 0; k < count && i < source.length; k++) {
+      if (source[i] === "\n") {
+        line++;
+        col = 1;
+      } else {
+        col++;
+      }
+      i++;
+    }
+  };
+
+  const scanTemplateTail = (startLine: number, startCol: number, isHead: boolean) => {
+    let cooked = "";
+    const startIdx = i;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === "\\") {
+        advance();
+        if (i < source.length) {
+          cooked += source[i];
+          advance();
+        }
+        continue;
+      }
+      if (ch === "`") {
+        advance();
+        tokens.push({
+          kind: isHead ? "string" : "other",
+          text: source.slice(startIdx, i),
+          value: isHead ? cooked : undefined,
+          line: startLine,
+          col: startCol,
+        });
+        return;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        advance(2);
+        tokens.push({ kind: "other", text: source.slice(startIdx, i), line: startLine, col: startCol });
+        templateBraceDepths.push(0);
+        return;
+      }
+      cooked += ch;
+      advance();
+    }
+  };
+
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      advance();
+      continue;
+    }
+
+    // Comments
+    if (ch === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") advance();
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      advance(2);
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) advance();
+      advance(2);
+      continue;
+    }
+
+    const startLine = line;
+    const startCol = col;
+
+    // Strings
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const startIdx = i;
+      let value = "";
+      advance();
+      while (i < source.length && source[i] !== quote) {
+        if (source[i] === "\\") {
+          advance();
+          if (i < source.length) {
+            value += source[i];
+            advance();
+          }
+          continue;
+        }
+        value += source[i];
+        advance();
+      }
+      advance();
+      tokens.push({ kind: "string", text: source.slice(startIdx, i), value, line: startLine, col: startCol });
+      continue;
+    }
+
+    // Template literals
+    if (ch === "`") {
+      advance();
+      scanTemplateTail(startLine, startCol, true);
+      continue;
+    }
+
+    // Template expression braces
+    if (ch === "}" && templateBraceDepths.length > 0) {
+      const top = templateBraceDepths[templateBraceDepths.length - 1];
+      if (top === 0) {
+        templateBraceDepths.pop();
+        advance();
+        scanTemplateTail(startLine, startCol, false);
+        continue;
+      }
+      templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
+      advance();
+      tokens.push({ kind: "punct", text: "}", line: startLine, col: startCol });
+      continue;
+    }
+
+    if (ch === "{" && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1]++;
+      advance();
+      tokens.push({ kind: "punct", text: "{", line: startLine, col: startCol });
+      continue;
+    }
+
+    // Regex literals
+    if (ch === "/") {
+      const prev = tokens[tokens.length - 1];
+      const canStartRegex =
+        !prev ||
+        (prev.kind === "punct" && REGEX_PREV_PUNCT.has(prev.text)) ||
+        (prev.kind === "ident" && REGEX_PREV_KEYWORDS.has(prev.text));
+      if (canStartRegex) {
+        const startIdx = i;
+        advance();
+        let inClass = false;
+        while (i < source.length) {
+          const cur = source[i];
+          if (cur === "\\") {
+            advance(2);
+            continue;
+          }
+          if (cur === "[") {
+            inClass = true;
+          } else if (cur === "]") {
+            inClass = false;
+          } else if (cur === "/" && !inClass) {
+            advance();
+            while (i < source.length && isIdentStart(source[i])) advance();
+            break;
+          } else if (cur === "\n") {
+            break;
+          }
+          advance();
+        }
+        tokens.push({ kind: "other", text: source.slice(startIdx, i), line: startLine, col: startCol });
+        continue;
+      }
+    }
+
+    // Identifiers
+    if (isIdentStart(ch)) {
+      const startIdx = i;
+      while (i < source.length && isIdentPart(source[i])) advance();
+      tokens.push({ kind: "ident", text: source.slice(startIdx, i), line: startLine, col: startCol });
+      continue;
+    }
+
+    // Multi-char punctuation
+    if (source.startsWith("...", i)) {
+      advance(3);
+      tokens.push({ kind: "punct", text: "...", line: startLine, col: startCol });
+      continue;
+    }
+    if (source.startsWith("?.", i) || source.startsWith("=>", i)) {
+      const text = source.slice(i, i + 2);
+      advance(2);
+      tokens.push({ kind: "punct", text, line: startLine, col: startCol });
+      continue;
+    }
+
+    // Single-char punctuation
+    if ("(){}[],:;.*?=!&|^~+-/%<>".includes(ch)) {
+      advance();
+      tokens.push({ kind: "punct", text: ch, line: startLine, col: startCol });
+      continue;
+    }
+
+    // Numbers / other
+    const startIdx = i;
+    advance();
+    while (i < source.length && /[0-9A-Za-z_.]/.test(source[i])) advance();
+    tokens.push({ kind: "other", text: source.slice(startIdx, i), line: startLine, col: startCol });
+  }
+
+  return tokens;
+}
+
+type FsBindings = {
+  directFns: Set<string>;
+  fsNamespaces: Set<string>;
+  fsPromisesNamespaces: Set<string>;
+};
+
+const FS_MODULES = new Set(["node:fs", "fs"]);
+const FS_PROMISES_MODULES = new Set(["node:fs/promises", "fs/promises"]);
+
+function collectFsBindings(tokens: readonly TsToken[]): FsBindings {
+  const directFns = new Set<string>();
+  const fsNamespaces = new Set<string>();
+  const fsPromisesNamespaces = new Set<string>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].kind !== "ident" || tokens[i].text !== "import") continue;
+    // Skip dynamic import(...) and import.meta
+    const next = tokens[i + 1];
+    if (!next || next.text === "(" || next.text === "." || next.kind === "string") continue;
+    // Skip `import type ...`
+    if (next.kind === "ident" && next.text === "type" && tokens[i + 2]?.text !== "from") continue;
+
+    let j = i + 1;
+    let defaultBinding: string | null = null;
+    let namespaceBinding: string | null = null;
+    const namedBindings: Array<{ imported: string; local: string }> = [];
+
+    if (tokens[j]?.kind === "ident" && tokens[j].text !== "from") {
+      defaultBinding = tokens[j].text;
+      j++;
+      if (tokens[j]?.text === ",") j++;
+    }
+
+    if (tokens[j]?.text === "*" && tokens[j + 1]?.text === "as" && tokens[j + 2]?.kind === "ident") {
+      namespaceBinding = tokens[j + 2].text;
+      j += 3;
+    } else if (tokens[j]?.text === "{") {
+      j++;
+      while (j < tokens.length && tokens[j].text !== "}") {
+        if (tokens[j].text === ",") {
+          j++;
+          continue;
+        }
+        if (tokens[j].kind === "ident" && tokens[j].text === "type" && tokens[j + 1]?.kind === "ident" && tokens[j + 1].text !== "as") {
+          j += 2;
+          if (tokens[j]?.text === "as") j += 2;
+          continue;
+        }
+        if (tokens[j].kind === "ident") {
+          const imported = tokens[j].text;
+          let local = imported;
+          j++;
+          if (tokens[j]?.text === "as" && tokens[j + 1]?.kind === "ident") {
+            local = tokens[j + 1].text;
+            j += 2;
+          }
+          namedBindings.push({ imported, local });
+          continue;
+        }
+        j++;
+      }
+      if (tokens[j]?.text === "}") j++;
+    }
+
+    if (tokens[j]?.kind !== "ident" || tokens[j].text !== "from") continue;
+    const specToken = tokens[j + 1];
+    if (!specToken || specToken.kind !== "string" || !specToken.value) continue;
+
+    const mod = specToken.value;
+    if (FS_MODULES.has(mod)) {
+      if (defaultBinding) fsNamespaces.add(defaultBinding);
+      if (namespaceBinding) fsNamespaces.add(namespaceBinding);
+      for (const { imported, local } of namedBindings) {
+        if (imported === "writeFile" || imported === "writeFileSync") directFns.add(local);
+        if (imported === "promises") fsPromisesNamespaces.add(local);
+      }
+    } else if (FS_PROMISES_MODULES.has(mod)) {
+      if (defaultBinding) fsPromisesNamespaces.add(defaultBinding);
+      if (namespaceBinding) fsPromisesNamespaces.add(namespaceBinding);
+      for (const { imported, local } of namedBindings) {
+        if (imported === "writeFile") directFns.add(local);
+      }
+    }
+  }
+
+  return { directFns, fsNamespaces, fsPromisesNamespaces };
+}
+
+function findMatchingDelim(tokens: readonly TsToken[], openIdx: number, open: string, close: string): number {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i++) {
+    if (tokens[i].text === open) depth++;
+    else if (tokens[i].text === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevel(tokens: readonly TsToken[], start: number, end: number): TsToken[][] {
+  const parts: TsToken[][] = [];
+  let current: TsToken[] = [];
+  let depth = 0;
+  for (let i = start; i < end; i++) {
+    const t = tokens[i];
+    if (t.text === "(" || t.text === "[" || t.text === "{") {
+      depth++;
+      current.push(t);
+    } else if (t.text === ")" || t.text === "]" || t.text === "}") {
+      depth--;
+      current.push(t);
+    } else if (t.text === "," && depth === 0) {
+      parts.push(current);
+      current = [];
+    } else {
+      current.push(t);
+    }
+  }
+  if (current.length > 0 || parts.length > 0) parts.push(current);
+  return parts;
+}
+
+function stripOuterParens(tokens: readonly TsToken[]): readonly TsToken[] {
+  let slice = tokens;
+  while (
+    slice.length >= 2 &&
+    slice[0].text === "(" &&
+    findMatchingDelim(slice, 0, "(", ")") === slice.length - 1
+  ) {
+    slice = slice.slice(1, -1);
+  }
+  return slice;
+}
+
+function hasEffectiveWxFlag(tokens: readonly TsToken[], openParenIdx: number): boolean {
+  const closeParenIdx = findMatchingDelim(tokens, openParenIdx, "(", ")");
+  if (closeParenIdx === -1) return false;
+  const args = splitTopLevel(tokens, openParenIdx + 1, closeParenIdx);
+  if (args.length < 3) return false;
+
+  const opts = stripOuterParens(args[2]);
+  if (opts.length < 2 || opts[0].text !== "{" || findMatchingDelim(opts, 0, "{", "}") !== opts.length - 1) {
+    return false;
+  }
+
+  const entries = splitTopLevel(opts, 1, opts.length - 1);
+  let effectiveWx = false;
+  for (const entry of entries) {
+    if (entry.length === 0) continue;
+    if (entry[0].text === "..." || entry[0].text === "[") {
+      effectiveWx = false;
+      continue;
+    }
+    const key = entry[0];
+    const keyName = key.kind === "ident" ? key.text : key.kind === "string" ? key.value : undefined;
+    if (keyName !== "flag") continue;
+
+    if (entry[1]?.text !== ":") {
+      effectiveWx = false;
+      continue;
+    }
+    const val = stripOuterParens(entry.slice(2));
+    effectiveWx = val.length === 1 && val[0].kind === "string" && val[0].value === "wx";
+  }
+  return effectiveWx;
+}
+
+function mapFunctionBodyBraces(tokens: readonly TsToken[]): Map<number, string> {
+  const map = new Map<number, string>();
+  const typeBracePrefixes = new Set([":", "|", "&", "<", ",", "=>", "?"]);
+
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].kind !== "ident" || tokens[i].text !== "function") continue;
+    let j = i + 1;
+    if (tokens[j]?.text === "*") j++;
+    if (tokens[j]?.kind !== "ident") continue;
+    const fnName = tokens[j].text;
+    j++;
+    if (tokens[j]?.text === "<") {
+      const endTypeParams = findMatchingDelim(tokens, j, "<", ">");
+      if (endTypeParams === -1) continue;
+      j = endTypeParams + 1;
+    }
+    if (tokens[j]?.text !== "(") continue;
+    const closeParen = findMatchingDelim(tokens, j, "(", ")");
+    if (closeParen === -1) continue;
+    let k = closeParen + 1;
+    while (k < tokens.length) {
+      const t = tokens[k];
+      if (t.text === ";") break;
+      if (t.text === "{") {
+        const prev = tokens[k - 1];
+        if (prev && typeBracePrefixes.has(prev.text)) {
+          const endObjType = findMatchingDelim(tokens, k, "{", "}");
+          if (endObjType === -1) break;
+          k = endObjType + 1;
+          continue;
+        }
+        map.set(k, fnName);
+        break;
+      }
+      if (t.text === "(") {
+        const end = findMatchingDelim(tokens, k, "(", ")");
+        if (end === -1) break;
+        k = end + 1;
+        continue;
+      }
+      if (t.text === "[") {
+        const end = findMatchingDelim(tokens, k, "[", "]");
+        if (end === -1) break;
+        k = end + 1;
+        continue;
+      }
+      k++;
+    }
+  }
+  return map;
+}
+
+type RawWriteException = {
+  readonly path: string;
+  readonly enclosingFunction: string | null;
+  readonly maxMatches: number;
+};
+
+const rawWriteFileExceptions: readonly RawWriteException[] = [
+  { path: "plugins/factory/skills/lifecycle/broker.ts", enclosingFunction: "claimWaiter", maxMatches: 1 },
+  { path: "scripts/build.ts", enclosingFunction: null, maxMatches: 1 },
+];
+
+function findRawWriteFileViolations(relPath: string, source: string): string[] {
+  const tokens = tokenizeTs(source);
+  const { directFns, fsNamespaces, fsPromisesNamespaces } = collectFsBindings(tokens);
+  if (directFns.size === 0 && fsNamespaces.size === 0 && fsPromisesNamespaces.size === 0) return [];
+
+  const fnBodyBraces = mapFunctionBodyBraces(tokens);
+  const fnStack: Array<string | null> = [];
+  const usedExceptions = new Map<RawWriteException, number>();
+  const violations: string[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.text === "{") {
+      const current = fnStack.length > 0 ? fnStack[fnStack.length - 1] : null;
+      fnStack.push(fnBodyBraces.get(i) ?? current);
+      continue;
+    }
+    if (tok.text === "}") {
+      fnStack.pop();
+      continue;
+    }
+    if (tok.kind !== "ident") continue;
+
+    const prev = tokens[i - 1];
+    if (prev && (prev.text === "." || prev.text === "?." || prev.text === "function")) continue;
+
+    let callee: string | null = null;
+    let openParenIdx = -1;
+
+    if (directFns.has(tok.text) && tokens[i + 1]?.text === "(") {
+      callee = tok.text;
+      openParenIdx = i + 1;
+    } else if (fsNamespaces.has(tok.text) && (tokens[i + 1]?.text === "." || tokens[i + 1]?.text === "?.")) {
+      const prop = tokens[i + 2];
+      if (prop?.kind === "ident" && (prop.text === "writeFile" || prop.text === "writeFileSync") && tokens[i + 3]?.text === "(") {
+        callee = `${tok.text}.${prop.text}`;
+        openParenIdx = i + 3;
+      } else if (
+        prop?.kind === "ident" &&
+        prop.text === "promises" &&
+        (tokens[i + 3]?.text === "." || tokens[i + 3]?.text === "?.") &&
+        tokens[i + 4]?.kind === "ident" &&
+        tokens[i + 4].text === "writeFile" &&
+        tokens[i + 5]?.text === "("
+      ) {
+        callee = `${tok.text}.promises.writeFile`;
+        openParenIdx = i + 5;
+      }
+    } else if (fsPromisesNamespaces.has(tok.text) && (tokens[i + 1]?.text === "." || tokens[i + 1]?.text === "?.")) {
+      const prop = tokens[i + 2];
+      if (prop?.kind === "ident" && prop.text === "writeFile" && tokens[i + 3]?.text === "(") {
+        callee = `${tok.text}.writeFile`;
+        openParenIdx = i + 3;
+      }
+    }
+
+    if (!callee || openParenIdx === -1) continue;
+    const closeParenIdx = findMatchingDelim(tokens, openParenIdx, "(", ")");
+    if (closeParenIdx !== -1 && tokens[closeParenIdx + 1]?.text === "{") continue;
+
+    if (hasEffectiveWxFlag(tokens, openParenIdx)) continue;
+
+    const enclosingFunction = fnStack.length > 0 ? fnStack[fnStack.length - 1] : null;
+    const exception = rawWriteFileExceptions.find(
+      (ex) => ex.path === relPath && ex.enclosingFunction === enclosingFunction,
+    );
+    if (exception) {
+      const count = usedExceptions.get(exception) ?? 0;
+      if (count < exception.maxMatches) {
+        usedExceptions.set(exception, count + 1);
+        continue;
+      }
+    }
+
+    violations.push(
+      `${relPath}:${tok.line}:${tok.col} uses raw ${callee}; use writeFileAtomic/writeFileAtomic.sync or pass { flag: "wx" }`,
+    );
+  }
+
+  return violations;
+}
+
+test("non-test .ts files avoid raw fs writeFile/writeFileSync unless exclusive (wx)", () => {
+  const files = [
+    ...walk(pluginsDir, (rel) => rel.endsWith(".ts") && !rel.endsWith(".test.ts"), repoRoot),
+    ...walk(join(repoRoot, "scripts"), (rel) => rel.endsWith(".ts") && !rel.endsWith(".test.ts"), repoRoot),
+  ].sort();
+  assert.ok(files.length > 0);
+
+  const violations: string[] = [];
+  for (const rel of files) {
+    const source = readFileSync(join(repoRoot, rel), "utf8");
+    violations.push(...findRawWriteFileViolations(rel, source));
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("raw writeFile checker flags unsafe calls, aliased imports, overridden flags, and extra calls in exempt files", () => {
+  // Raw direct, namespace, and fs.promises calls
+  const rawViolations = findRawWriteFileViolations(
+    "plugins/demo/raw.ts",
+    [
+      'import fs, { writeFileSync } from "node:fs";',
+      'import * as fsp from "node:fs/promises";',
+      'writeFileSync("a", "b", { mode: 0o600 });',
+      'fs.writeFile("a", "b", () => {});',
+      'fs.promises.writeFile("a", "b");',
+      'fsp.writeFile("a", "b", { flag: "w" });',
+    ].join("\n"),
+  );
+  assert.equal(rawViolations.length, 4);
+  assert.match(rawViolations[0], /^plugins\/demo\/raw\.ts:3:1 uses raw writeFileSync; use writeFileAtomic\/writeFileAtomic\.sync or pass \{ flag: "wx" \}$/);
+  assert.match(rawViolations[1], /^plugins\/demo\/raw\.ts:4:1 uses raw fs\.writeFile;/);
+  assert.match(rawViolations[2], /^plugins\/demo\/raw\.ts:5:1 uses raw fs\.promises\.writeFile;/);
+  assert.match(rawViolations[3], /^plugins\/demo\/raw\.ts:6:1 uses raw fsp\.writeFile;/);
+
+  // Aliased import
+  const aliasViolations = findRawWriteFileViolations(
+    "plugins/demo/alias.ts",
+    'import { writeFileSync as wfs } from "node:fs";\nwfs("a", "b");\n',
+  );
+  assert.equal(aliasViolations.length, 1);
+  assert.match(aliasViolations[0], /^plugins\/demo\/alias\.ts:2:1 uses raw wfs;/);
+
+  // Multiline { flag: "wx" } and spread before wx are allowed
+  assert.deepEqual(
+    findRawWriteFileViolations(
+      "plugins/demo/wx.ts",
+      [
+        'import { writeFile } from "node:fs/promises";',
+        "const base = { mode: 0o600 };",
+        "await writeFile(",
+        '  "a",',
+        '  "b",',
+        "  {",
+        "    ...base,",
+        '    flag: "wx",',
+        "  },",
+        ");",
+      ].join("\n"),
+    ),
+    [],
+  );
+
+  // Overridden flag via spread, duplicate key, or computed key is rejected
+  const overridden = findRawWriteFileViolations(
+    "plugins/demo/override.ts",
+    [
+      'import { writeFileSync } from "node:fs";',
+      "const extra = {};",
+      'const key = "flag";',
+      'writeFileSync("a", "b", { flag: "wx", ...extra });',
+      'writeFileSync("a", "b", { flag: "wx", flag: "w" });',
+      'writeFileSync("a", "b", { flag: "wx", [key]: "w" });',
+    ].join("\n"),
+  );
+  assert.equal(overridden.length, 3);
+
+  // Comments, strings, and FileHandle.writeFile are ignored
+  assert.deepEqual(
+    findRawWriteFileViolations(
+      "plugins/demo/safe.ts",
+      [
+        'import { writeFileSync } from "node:fs";',
+        "// writeFileSync('a', 'b')",
+        "/* writeFileSync('a', 'b') */",
+        'const text = "writeFileSync(a, b)";',
+        "await lock.writeFile('data');",
+        'writeFileSync("a", text, { flag: "wx" });',
+      ].join("\n"),
+    ),
+    [],
+  );
+
+  // Second raw call in an exempt file is flagged (both in same function and outside)
+  const extraInExempt = findRawWriteFileViolations(
+    "plugins/factory/skills/lifecycle/broker.ts",
+    [
+      'import { writeFile } from "node:fs/promises";',
+      "async function claimWaiter() {",
+      '  await writeFile("tmp1", "1", { mode: 0o600 });',
+      '  await writeFile("tmp2", "2", { mode: 0o600 });',
+      "}",
+      "async function otherFn() {",
+      '  await writeFile("tmp3", "3", { mode: 0o600 });',
+      "}",
+    ].join("\n"),
+  );
+  assert.equal(extraInExempt.length, 2);
+  assert.match(extraInExempt[0], /^plugins\/factory\/skills\/lifecycle\/broker\.ts:4:9 uses raw writeFile;/);
+  assert.match(extraInExempt[1], /^plugins\/factory\/skills\/lifecycle\/broker\.ts:7:9 uses raw writeFile;/);
+});

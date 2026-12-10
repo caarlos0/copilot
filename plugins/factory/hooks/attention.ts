@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import writeFileAtomic from "write-file-atomic";
 import { factoryFile, findWorkerBySession, hookSession, isCoordinator, readHookInput } from "../skills/lifecycle/gate.ts";
 
 const MAX_TEXT = 2000;
@@ -139,7 +140,7 @@ async function run() {
   const now = Date.now();
   if (input.notification_type === undefined) {
     const note = observe(input);
-    if (note) writeFileSync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 0o600 });
+    if (note) writeFileAtomic.sync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 0o600 });
     return;
   }
   if (!PROMPTS.has(input.notification_type)) return;

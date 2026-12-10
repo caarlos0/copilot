@@ -13734,7 +13734,7 @@ async function run4() {
   if (input.notification_type === undefined) {
     const note = observe(input);
     if (note)
-      writeFileSync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 384 });
+      import_write_file_atomic8.default.sync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 384 });
     return;
   }
   if (!PROMPTS.has(input.notification_type))
@@ -13757,12 +13757,13 @@ async function main19(_argv) {
     await run4();
   } catch {}
 }
-var MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var import_write_file_atomic8, MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
   return join20(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
+  import_write_file_atomic8 = __toESM(require_lib(), 1);
   PROMPTS = new Set(["permission_prompt", "elicitation_dialog"]);
 });
 
@@ -13835,7 +13836,7 @@ async function blockOnce(statePath, session, keys, reason) {
   const hash = blockHash(session, keys);
   if (readHash(statePath) === hash)
     return;
-  await import_write_file_atomic8.default(statePath, `${hash}
+  await import_write_file_atomic9.default(statePath, `${hash}
 `, { mode: 384 });
   block(reason);
 }
@@ -13877,11 +13878,11 @@ async function main20(_argv) {
     await run5();
   } catch {}
 }
-var import_write_file_atomic8, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
+var import_write_file_atomic9, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
-  import_write_file_atomic8 = __toESM(require_lib(), 1);
+  import_write_file_atomic9 = __toESM(require_lib(), 1);
   lifecycle = dirname13(fileURLToPath5(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);
