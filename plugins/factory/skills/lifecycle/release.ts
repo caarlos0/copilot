@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
 import { openAttention, sessionWakeState } from "./attention.ts";
-import { eventsFile, readEventLog } from "./broker.ts";
+import { readEventLog } from "./broker.ts";
 import { defaultBranch } from "./default-branch.ts";
 import { isObject, validate, type Factory, type Rule, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
 import { lockOwner, lockPath } from "./gate.ts";

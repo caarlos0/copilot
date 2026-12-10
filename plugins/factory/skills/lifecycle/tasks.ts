@@ -8,7 +8,7 @@ import { emit, resolveFactory } from "./broker.ts";
 import { ConflictError } from "./conflict.ts";
 import {
   checkTransition, defaultBudget, defaultLimits, format, isObject, keepFirst, maxRoleLimit, mergeRefusal,
-  modelRoles, operatorOutcomes, outcomes, parseBlocker, resourceId, sharesWork, sortReferences, validate, validateEfforts,
+  modelRoles, operatorOutcomes, outcomes, parseBlocker, resourceId, sortReferences, validate, validateEfforts,
   validateModels,
 } from "./factory-data.ts";
 import { readSessions, recordSessions, registryFile, resolveSessions, sessionID, sessionStateDirectory, workerCwds, workerUpperBound } from "./sessions.ts";

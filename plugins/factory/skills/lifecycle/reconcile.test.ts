@@ -71,7 +71,6 @@ async function fixture(t: TestContext, rex: string, branch = "main") {
   };
 }
 
-const session = "session:01a1e7a3-fa38-7cc9-b339-f6c5afbd626c";
 const rexScript = (sessions: string[]) => `#!/bin/sh
 [ "$1" = "--autostart=false" ] && shift
 case "$1" in
