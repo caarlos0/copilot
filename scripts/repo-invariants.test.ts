@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { bundleOutput, bundles, generatedBanner } from "./bundles.ts";
 
@@ -78,18 +78,37 @@ test("plugin layout: root LICENSE only, no root package.json, every plugin has R
   }
 });
 
-function shippedSkillNames(): Set<string> {
-  const names = new Set<string>();
+function shippedSkillPaths(): string[] {
+  const paths: string[] = [];
   for (const plugin of pluginNames()) {
     const skillsDir = join(pluginsDir, plugin, "skills");
     if (!existsSync(skillsDir)) continue;
     for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
       if (entry.isDirectory() && existsSync(join(skillsDir, entry.name, "SKILL.md"))) {
-        names.add(entry.name);
+        paths.push(`plugins/${plugin}/skills/${entry.name}/SKILL.md`);
       }
     }
   }
-  return names;
+  return paths.sort();
+}
+
+function collectUniqueSkillNames(skillPaths: readonly string[]): Set<string> {
+  const seen = new Map<string, string>();
+  for (const skillPath of skillPaths) {
+    const name = basename(dirname(skillPath));
+    const existing = seen.get(name);
+    assert.equal(
+      existing,
+      undefined,
+      `duplicate skill name "${name}": ${existing} and ${skillPath}`,
+    );
+    seen.set(name, skillPath);
+  }
+  return new Set(seen.keys());
+}
+
+function shippedSkillNames(): Set<string> {
+  return collectUniqueSkillNames(shippedSkillPaths());
 }
 
 const externalCompanionPreloads: Record<string, ReadonlySet<string>> = {
@@ -102,6 +121,182 @@ function unquoteYamlScalar(raw: string): string {
     return trimmed.slice(1, -1).trim();
   }
   return trimmed;
+}
+
+function extractFrontmatter(filePath: string, markdown: string): string {
+  const match = markdown.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  assert.ok(match, `${filePath} is missing valid YAML frontmatter`);
+  return match[1];
+}
+
+function parseYamlStringValue(lines: readonly string[], startIndex: number, rawValue: string, field: string, filePath: string): { value: string; nextIndex: number } {
+  const trimmed = rawValue.trim();
+
+  if (/^[|>](?:[+-]|[1-9]|[+-][1-9]|[1-9][+-])?(?:\s+#.*)?$/.test(trimmed)) {
+    const blockLines: string[] = [];
+    let i = startIndex + 1;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^[ \t]*$/.test(line)) {
+        blockLines.push("");
+        i++;
+        continue;
+      }
+      if (!/^[ \t]+/.test(line)) break;
+      blockLines.push(line);
+      i++;
+    }
+    const nonBlank = blockLines.filter((line) => line.length > 0);
+    const minIndent = nonBlank.reduce((min, line) => {
+      const indent = line.match(/^[ \t]+/)?.[0].length ?? 0;
+      return Math.min(min, indent);
+    }, Infinity);
+    const content = blockLines
+      .map((line) => (line.length === 0 ? "" : line.slice(minIndent)))
+      .join("\n")
+      .trim();
+    assert.ok(content.length > 0, `${filePath} frontmatter "${field}" must be a non-empty string`);
+    return { value: content, nextIndex: i };
+  }
+
+  if (trimmed.startsWith("'")) {
+    const quoted = trimmed.match(/^'((?:[^']|'')*)'(?:\s+#.*)?$/);
+    assert.ok(quoted, `${filePath} frontmatter "${field}" has invalid single-quoted string`);
+    const value = quoted[1].replaceAll("''", "'");
+    assert.ok(value.trim().length > 0, `${filePath} frontmatter "${field}" must be a non-empty string`);
+    return { value, nextIndex: startIndex + 1 };
+  }
+
+  if (trimmed.startsWith('"')) {
+    const quoted = trimmed.match(/^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$/);
+    assert.ok(quoted, `${filePath} frontmatter "${field}" has invalid double-quoted string`);
+    const value = quoted[1].replace(/\\(.)/g, "$1");
+    assert.ok(value.trim().length > 0, `${filePath} frontmatter "${field}" must be a non-empty string`);
+    return { value, nextIndex: startIndex + 1 };
+  }
+
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    assert.fail(`${filePath} frontmatter "${field}" must be a string`);
+  }
+
+  const withoutComment = trimmed.replace(/\s+#.*$/, "").trim();
+  if (!withoutComment) {
+    let i = startIndex + 1;
+    const continuation: string[] = [];
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^[ \t]*(?:#.*)?$/.test(line)) {
+        i++;
+        continue;
+      }
+      if (!/^[ \t]+/.test(line)) break;
+      const body = line.trim();
+      assert.ok(
+        !body.startsWith("-") && !/^[A-Za-z0-9_-]+[ \t]*:(?:\s|$)/.test(body),
+        `${filePath} frontmatter "${field}" must be a non-empty string`,
+      );
+      continuation.push(body.replace(/\s+#.*$/, "").trim());
+      i++;
+    }
+    const value = continuation.join(" ").trim();
+    assert.ok(value.length > 0, `${filePath} frontmatter "${field}" must be a non-empty string`);
+    return { value, nextIndex: i };
+  }
+
+  assert.ok(
+    !/^(?:null|~)$/i.test(withoutComment),
+    `${filePath} frontmatter "${field}" must be a non-empty string`,
+  );
+
+  let i = startIndex + 1;
+  const parts = [withoutComment];
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^[ \t]*$/.test(line)) break;
+    if (!/^[ \t]+/.test(line)) break;
+    const body = line.trim().replace(/\s+#.*$/, "").trim();
+    if (body) parts.push(body);
+    i++;
+  }
+  return { value: parts.join(" ").trim(), nextIndex: i };
+}
+
+function parseFrontmatterRequiredString(frontmatter: string, field: string, filePath: string): string {
+  const lines = frontmatter.split(/\r?\n/);
+  const matches: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const keyMatch = lines[i].match(/^([A-Za-z0-9_-]+)[ \t]*:(.*)$/);
+    if (!keyMatch || keyMatch[1] !== field) continue;
+    const parsed = parseYamlStringValue(lines, i, keyMatch[2], field, filePath);
+    matches.push(parsed.value);
+    i = parsed.nextIndex - 1;
+  }
+  assert.ok(matches.length > 0, `${filePath} is missing frontmatter "${field}"`);
+  assert.equal(matches.length, 1, `${filePath} has duplicate frontmatter "${field}"`);
+  return matches[0];
+}
+
+function validateMarkdownFrontmatter(filePath: string, markdown: string, expectedName: string) {
+  const frontmatter = extractFrontmatter(filePath, markdown);
+  const name = parseFrontmatterRequiredString(frontmatter, "name", filePath);
+  assert.equal(name, expectedName, `${filePath} frontmatter name "${name}" must match "${expectedName}"`);
+  parseFrontmatterRequiredString(frontmatter, "description", filePath);
+}
+
+function parseTaskfileTaskNames(taskfileYaml: string): Set<string> {
+  const lines = taskfileYaml.split(/\r?\n/);
+  const tasksIndex = lines.findIndex((line) => /^tasks:[ \t]*(?:#.*)?$/.test(line));
+  assert.notEqual(tasksIndex, -1, "Taskfile.yml is missing top-level tasks: mapping");
+
+  const tasks = new Set<string>();
+  let taskIndent: number | undefined;
+  for (let i = tasksIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+    const indentMatch = line.match(/^([ \t]+)/);
+    if (!indentMatch) break;
+    const indent = indentMatch[1].length;
+    if (taskIndent === undefined) {
+      taskIndent = indent;
+    }
+    if (indent !== taskIndent) continue;
+    const trimmed = line.slice(indent);
+    const keyMatch =
+      trimmed.match(/^'([^']+)'[ \t]*:(?:\s|$)/) ??
+      trimmed.match(/^"([^"]+)"[ \t]*:(?:\s|$)/) ??
+      trimmed.match(/^([A-Za-z0-9_.:-]+)[ \t]*:(?:\s|$)/);
+    if (keyMatch) tasks.add(keyMatch[1]);
+  }
+  return tasks;
+}
+
+function validateTaskfileReleaseTargets(taskfileYaml: string, plugins: readonly string[]) {
+  const tasks = parseTaskfileTaskNames(taskfileYaml);
+  for (const plugin of plugins) {
+    const target = `release:${plugin}`;
+    assert.ok(
+      tasks.has(target),
+      `Taskfile.yml is missing required task "${target}" for plugin "${plugin}"`,
+    );
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function validatePluginReadmeCoverage(
+  readmePath: string,
+  readmeText: string,
+  identifiers: readonly string[],
+) {
+  for (const identifier of identifiers) {
+    const re = new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegExp(identifier)}(?:$|[^A-Za-z0-9_-])`);
+    assert.ok(
+      re.test(readmeText),
+      `${readmePath} is missing identifier "${identifier}"`,
+    );
+  }
 }
 
 function parseFrontmatterSkills(frontmatter: string): string[] {
@@ -135,10 +330,9 @@ function validateAgentPreloads(
   shippedSkills: ReadonlySet<string>,
   externalAllowed: Record<string, ReadonlySet<string>> = externalCompanionPreloads,
 ) {
-  const fm = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  assert.ok(fm, `${agentPath} is missing YAML frontmatter`);
+  const fm = extractFrontmatter(agentPath, markdown);
   const allowedExternal = externalAllowed[agentPath];
-  for (const skill of parseFrontmatterSkills(fm[1])) {
+  for (const skill of parseFrontmatterSkills(fm)) {
     assert.ok(!skill.includes(":"), `${agentPath} preloads qualified skill "${skill}"`);
     assert.ok(
       shippedSkills.has(skill) || allowedExternal?.has(skill),
@@ -337,4 +531,155 @@ test("GitHub Actions workflows pin actions by commit SHA with a version comment"
       );
     }
   }
+});
+
+test("Taskfile.yml defines release:<name> for every plugin", () => {
+  const taskfile = readFileSync(join(repoRoot, "Taskfile.yml"), "utf8");
+  validateTaskfileReleaseTargets(taskfile, pluginNames());
+});
+
+test("Taskfile release validation ignores comments, command text, and unrelated keys", () => {
+  const valid = `version: "3"\n\ntasks:\n  release:alpha:\n    cmds:\n      - task: release\n  "release:beta":\n    cmds:\n      - task: release\n`;
+  validateTaskfileReleaseTargets(valid, ["alpha", "beta"]);
+
+  const commentedAndNested = `version: "3"\n\ntasks:\n  # release:alpha:\n  other:\n    cmds:\n      - echo release:alpha:\n  release:alpha-extra:\n    cmds:\n      - true\n\nvars:\n  release:alpha: ignored\n`;
+  assert.throws(
+    () => validateTaskfileReleaseTargets(commentedAndNested, ["alpha"]),
+    /missing required task "release:alpha" for plugin "alpha"/,
+  );
+});
+
+test("shipped skills and agents have valid frontmatter and unique skill names", () => {
+  const skillPaths = shippedSkillPaths();
+  assert.ok(skillPaths.length > 0);
+  collectUniqueSkillNames(skillPaths);
+
+  for (const skillPath of skillPaths) {
+    const expectedName = basename(dirname(skillPath));
+    const text = readFileSync(join(repoRoot, skillPath), "utf8");
+    validateMarkdownFrontmatter(skillPath, text, expectedName);
+  }
+
+  const agents = walk(pluginsDir, (rel) => rel.endsWith(".agent.md"));
+  assert.ok(agents.length > 0);
+  for (const rel of agents) {
+    const agentPath = `plugins/${rel}`;
+    const expectedName = basename(rel, ".agent.md");
+    const text = readFileSync(join(pluginsDir, rel), "utf8");
+    validateMarkdownFrontmatter(agentPath, text, expectedName);
+  }
+});
+
+test("frontmatter and unique skill name validation rejects malformed metadata and collisions", () => {
+  validateMarkdownFrontmatter(
+    "plugins/coding/skills/demo/SKILL.md",
+    "---\nname: 'demo'\ndescription: >\n  Folded summary\n  across lines.\n---\nBody\n",
+    "demo",
+  );
+  validateMarkdownFrontmatter(
+    "plugins/coding/skills/demo/SKILL.md",
+    "---\nname: \"demo\"\ndescription: |\n  Literal summary.\n---\nBody\n",
+    "demo",
+  );
+
+  assert.throws(
+    () =>
+      validateMarkdownFrontmatter(
+        "plugins/coding/skills/demo/SKILL.md",
+        "# Title\n---\nname: demo\ndescription: In body only\n---\n",
+        "demo",
+      ),
+    /missing valid YAML frontmatter/,
+  );
+  assert.throws(
+    () =>
+      validateMarkdownFrontmatter(
+        "plugins/coding/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: Unclosed\n",
+        "demo",
+      ),
+    /missing valid YAML frontmatter/,
+  );
+  assert.throws(
+    () =>
+      validateMarkdownFrontmatter(
+        "plugins/coding/skills/demo/SKILL.md",
+        "---\nname: other\ndescription: Wrong name\n---\n",
+        "demo",
+      ),
+    /must match "demo"/,
+  );
+  assert.throws(
+    () =>
+      validateMarkdownFrontmatter(
+        "plugins/coding/skills/demo/SKILL.md",
+        "---\nname: demo\nname: demo\ndescription: Duplicate name\n---\n",
+        "demo",
+      ),
+    /duplicate frontmatter "name"/,
+  );
+  assert.throws(
+    () =>
+      validateMarkdownFrontmatter(
+        "plugins/coding/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: \"\"\n---\n",
+        "demo",
+      ),
+    /must be a non-empty string/,
+  );
+  assert.throws(
+    () =>
+      collectUniqueSkillNames([
+        "plugins/coding/skills/review/SKILL.md",
+        "plugins/security/skills/review/SKILL.md",
+      ]),
+    /duplicate skill name "review": plugins\/coding\/skills\/review\/SKILL\.md and plugins\/security\/skills\/review\/SKILL\.md/,
+  );
+});
+
+test("plugin README.md documents every shipped agent and skill as a complete identifier", () => {
+  for (const plugin of pluginNames()) {
+    const dir = join(pluginsDir, plugin);
+    const readmePath = `plugins/${plugin}/README.md`;
+    const readmeText = readFileSync(join(dir, "README.md"), "utf8");
+    const identifiers: string[] = [];
+
+    const agentsDir = join(dir, "agents");
+    if (existsSync(agentsDir)) {
+      for (const file of readdirSync(agentsDir).sort()) {
+        if (file.endsWith(".agent.md")) {
+          identifiers.push(basename(file, ".agent.md"));
+        }
+      }
+    }
+
+    const skillsDir = join(dir, "skills");
+    if (existsSync(skillsDir)) {
+      for (const entry of readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isDirectory()) {
+          identifiers.push(entry.name);
+        }
+      }
+    }
+
+    validatePluginReadmeCoverage(readmePath, readmeText, identifiers);
+  }
+});
+
+test("plugin README coverage accepts qualified names and rejects partial substrings", () => {
+  validatePluginReadmeCoverage(
+    "plugins/factory/README.md",
+    "Start with `copilot --agent factory:general` and preload `lifecycle`.",
+    ["general", "lifecycle"],
+  );
+
+  assert.throws(
+    () =>
+      validatePluginReadmeCoverage(
+        "plugins/coding/README.md",
+        "Use the reviewer agent or code-review workflow.",
+        ["review"],
+      ),
+    /plugins\/coding\/README\.md is missing identifier "review"/,
+  );
 });
