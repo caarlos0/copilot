@@ -3,16 +3,22 @@ import { readFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
+import { stripTypeScriptTypes } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import vm from "node:vm";
+import { marked } from "marked";
 import { standingCostLines } from "./brief.ts";
+import * as factoryData from "./factory-data.ts";
 import { WORKER_DENY_FLAGS } from "./launch.ts";
 
 const html = readFileSync(join(import.meta.dirname, "dashboard.html"), "utf8");
+const uiSource = readFileSync(join(import.meta.dirname, "dashboard-ui.ts"), "utf8");
+const uiScript = stripTypeScriptTypes(uiSource, { mode: "strip" })
+  .replace(/^\s*import\s[\s\S]*?\bfrom\s+"[^"]+";\s*$/gm, "");
 const example = JSON.parse(readFileSync(join(import.meta.dirname, "factory.example.json"), "utf8"));
 const factoryFile = "owner.repo-factory.json";
 type Json = Record<string, any>;
@@ -619,23 +625,21 @@ test("a 304 still redraws the Find work countdowns", async (t) => {
   assert.match(ui.get("rule-list").children[0].textContent, /last run 35m ago, due now/);
 });
 
-test("the page script imports only names that dashboard.mjs exports", async () => {
-  const bundle = await import("./dashboard.mjs");
-  const imports = [...html.matchAll(/^\s*import \{([^}]+)\} from "\.\/dashboard\.mjs";$/gm)];
-  assert.equal(imports.length, 2);
-  for (const [, list] of imports) {
-    for (const name of list.split(",").map((part) => part.trim())) {
-      assert.ok(name in bundle, `dashboard.mjs does not export ${name}`);
-    }
-  }
+test("dashboard.html loads dashboard.mjs with no inline script body", () => {
+  assert.equal([...html.matchAll(/<script\b/gi)].length, 1);
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
+  assert.equal(scripts.length, 1);
+  const [, attrs, body] = scripts[0];
+  assert.match(attrs, /\btype="module"/);
+  assert.match(attrs, /\bsrc="\.\/dashboard\.mjs"/);
+  assert.equal(body.trim(), "");
 });
 
 test("the page script parses, never renders data as HTML, and finds its elements", () => {
-  const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)![1].replace(/^\s*import .+;$/gm, "");
-  new vm.Script(script);
-  assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML|outerHTML/);
+  new vm.Script(uiScript);
+  assert.doesNotMatch(uiSource, /innerHTML|insertAdjacentHTML|outerHTML/);
   const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((match) => match[1]));
-  for (const [, id] of script.matchAll(/getElementById\("([^"]+)"\)/g)) {
+  for (const [, id] of uiSource.matchAll(/getElementById\("([^"]+)"\)/g)) {
     assert.ok(ids.has(id), `Missing element #${id}`);
   }
 });
@@ -786,10 +790,9 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     constructor(...args: any[]) { super(...((args.length ? args : [now]) as [number])); }
     static now() { return now; }
   }
-  const { marked, ...data } = await import("./dashboard.mjs");
   const opened: unknown[][] = [];
   const context = vm.createContext({
-    ...data,
+    ...factoryData,
     document, location, URL, URLSearchParams, Date: ClockDate, marked,
     DOMPurify: { sanitize: (markup: string, config: unknown) => { sanitized.push({ markup, config }); return parseHTML(markup); } },
     history: { replaceState: (_: unknown, __: unknown, value: string) => { location.href = new URL(value, location).href; } },
@@ -807,8 +810,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
       return fetchRequest ? fetchRequest(path, init, request) : request();
     },
   });
-  const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)![1]
-    .replace(/^\s*import .+;$/gm, "").replace(/\s*buildFlow\(\);\s*refresh\(\);\s*$/, "");
+  const script = uiScript.replace(/\s*buildFlow\(\);\s*refresh\(\);\s*$/, "");
   vm.runInContext(script, context);
   vm.runInContext("buildFlow();", context);
   const run = (source: string) => vm.runInContext(source, context);
@@ -2837,7 +2839,7 @@ test("every attention row says which session asks: task, role, worker or session
 
 test("the badge, the page title and the waiting list show pending attention as data", async (t) => {
   assert.match(html, /<button id="attention-badge"[^>]* hidden>/);
-  assert.match(html, /\$\{count \? `\(\$\{count\}\) ` : ""\}/);
+  assert.match(uiSource, /\$\{count \? `\(\$\{count\}\) ` : ""\}/);
   const ui = await dashboard(t, { now: Date.parse("2026-05-01T12:10:00Z") });
   const badge = ui.get("attention-badge");
   assert.equal(badge.hidden, true, "The badge is hidden at zero.");
