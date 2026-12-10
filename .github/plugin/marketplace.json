@@ -27,7 +27,7 @@
     {
       "name": "factory",
       "source": "./plugins/factory",
-      "version": "0.26.4"
+      "version": "0.26.5"
     },
     {
       "name": "home",
