@@ -3868,7 +3868,28 @@ test("POST /api/attachments validates image uploads, sets mode 0600, commits on 
 });
 
 test("Create task button, ga keybind, Cmd+K entry, single field, paste/drop images, and Cmd+Enter submit work end-to-end", async (t) => {
-  const ui = await dashboard(t);
+  const inFlight = new Set<Promise<unknown>>();
+  const ui = await dashboard(t, {
+    fetchRequest: (_path, _init, request) => {
+      const response = request();
+      const tracked = response.then(() => {}, () => {});
+      inFlight.add(tracked);
+      tracked.finally(() => inFlight.delete(tracked));
+      return response;
+    },
+  });
+  const settleFetches = async (currentForm?: ReturnType<typeof ui.get>) => {
+    const save = currentForm?.querySelector(".action-primary");
+    const deadline = Date.now() + 5_000;
+    while (inFlight.size || save?.disabled) {
+      if (inFlight.size) {
+        await Promise.all([...inFlight]);
+      } else {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for attachment upload to finish.");
+        await new Promise((done) => setImmediate(done));
+      }
+    }
+  };
   const dialog = ui.get("create-dialog");
   assert.equal(dialog.open, false);
 
@@ -3928,20 +3949,20 @@ test("Create task button, ga keybind, Cmd+K entry, single field, paste/drop imag
   await textarea.fire("paste", {
     clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => pngBlob }] },
   });
-  await new Promise((done) => setTimeout(done, 50));
+  await settleFetches(form);
   assert.equal(textarea.value, "Add create button\nDetails line");
   const list = form.querySelector(".attachment-list");
   assert.equal(list.hidden, false);
   assert.equal(list.children.length, 1);
   // Remove chip deletes uploaded file
   await list.children[0].querySelector(".attachment-remove").fire("click");
-  await new Promise((done) => setTimeout(done, 50));
+  await settleFetches(form);
   assert.equal(list.hidden, true);
   assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), []);
 
   // Drop image uploads, and Cmd+Enter submits task with attachment
   await textarea.fire("drop", { dataTransfer: { files: [pngBlob] } });
-  await new Promise((done) => setTimeout(done, 50));
+  await settleFetches(form);
   assert.equal(list.children.length, 1);
   await form.fire("keydown", { key: "Enter", metaKey: true, target: textarea });
   await form.submitted;
@@ -3961,10 +3982,10 @@ test("Create task button, ga keybind, Cmd+K entry, single field, paste/drop imag
   await textarea2.fire("paste", {
     clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => pngBlob }] },
   });
-  await new Promise((done) => setTimeout(done, 50));
+  await settleFetches(form2);
   assert.equal((await readdir(join(ui.directory, "owner.repo-attachments"))).length, 2);
   await dialog.fire("cancel");
-  await new Promise((done) => setTimeout(done, 50));
+  await settleFetches(form2);
   assert.equal(dialog.open, false);
   assert.deepEqual(await readdir(join(ui.directory, "owner.repo-attachments")), ["add-create-button-1.png"]);
 });
