@@ -187,8 +187,10 @@ async function run(env = process.env) {
   if (toolName !== "bash" && toolName !== "Bash") return;
 
   const rawArgs = input.toolArgs ?? input.tool_input;
-  const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
-  if (!args || typeof args !== "object" || typeof args.command !== "string") return;
+  const parsedArgs: unknown = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+  if (!parsedArgs || typeof parsedArgs !== "object") return;
+  const args = parsedArgs as Record<string, unknown>;
+  if (typeof args.command !== "string") return;
 
   const output = succeededOutput(input.toolResult ?? input.tool_result);
   if (output === null) return;
@@ -196,10 +198,18 @@ async function run(env = process.env) {
   const parsed = parseGhPrCommand(args.command);
   if (!parsed) return;
 
-  const factory = JSON.parse(readFileSync(file, "utf8"));
-  const task = (factory?.tasks ?? []).find((candidate: any) => candidate?.id === taskId);
+  const factory: unknown = JSON.parse(readFileSync(file, "utf8"));
+  const tasks = factory && typeof factory === "object" && Array.isArray((factory as Record<string, unknown>).tasks)
+    ? (factory as Record<string, unknown>).tasks as unknown[]
+    : [];
+  const task = tasks.find(
+    (candidate): candidate is Record<string, unknown> =>
+      Boolean(candidate && typeof candidate === "object" && (candidate as Record<string, unknown>).id === taskId),
+  );
   if (!task) return;
-  const worker = task.workers && Object.hasOwn(task.workers, role) ? task.workers[role] : undefined;
+  const workers = task.workers && typeof task.workers === "object" ? (task.workers as Record<string, unknown>) : null;
+  const rawWorker = workers && Object.hasOwn(workers, role) ? workers[role] : undefined;
+  const worker = rawWorker && typeof rawWorker === "object" ? (rawWorker as Record<string, unknown>) : undefined;
   const session = hookSession(input);
   if (typeof worker?.session === "string" && worker.session && session && worker.session !== session) return;
 
@@ -226,9 +236,10 @@ async function run(env = process.env) {
     task: taskId,
     workers: JSON.stringify({ [role]: { name } }),
   };
-  if (task.feedback && task.feedback.acknowledged_id === task.feedback.id) {
-    values["expected-revision"] = String(task.revision ?? 0);
-    values["feedback-id"] = task.feedback.id;
+  const feedback = task.feedback && typeof task.feedback === "object" ? (task.feedback as Record<string, unknown>) : null;
+  if (feedback && typeof feedback.id === "string" && feedback.acknowledged_id === feedback.id) {
+    values["expected-revision"] = String(typeof task.revision === "number" ? task.revision : 0);
+    values["feedback-id"] = feedback.id;
   }
   const { update } = await import("../skills/lifecycle/tasks.ts");
   try {

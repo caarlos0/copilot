@@ -20,7 +20,7 @@ const MAX_OPTIONS = 20;
 const MAX_OPTION = 200;
 const NOTE_TTL_MS = 30_000;
 
-type Input = Record<string, any>;
+type Input = Record<string, unknown>;
 type Note =
   | { type: "ask-user"; text: string; options: string[] }
   | { type: "command"; command: string; bypass: boolean; reason: string };
@@ -59,16 +59,25 @@ function claimNotification(session: string, input: Input): boolean {
 function identify(input: Input, env = process.env): Who | null {
   const session = hookSession(input);
   if (typeof session !== "string" || !session) return null;
-  const file = factoryFile(input.cwd ?? process.cwd(), env);
+  const file = factoryFile(typeof input.cwd === "string" ? input.cwd : process.cwd(), env);
   if (!file) return null;
   const found: Who = { file, session, role: env.FACTORY_ROLE || undefined, pane: env.REX_BLOCK || undefined };
   if (env.FACTORY_TASK || env.FACTORY_ROLE) {
     if (env.FACTORY_TASK && env.FACTORY_ROLE) {
       try {
-        const factory = JSON.parse(readFileSync(file, "utf8"));
-        const task = (factory.tasks ?? []).find((candidate: any) => candidate?.id === env.FACTORY_TASK);
+        const factory: unknown = JSON.parse(readFileSync(file, "utf8"));
+        const tasks = factory && typeof factory === "object" && Array.isArray((factory as Record<string, unknown>).tasks)
+          ? (factory as Record<string, unknown>).tasks as unknown[]
+          : [];
+        const task = tasks.find(
+          (candidate): candidate is Record<string, unknown> =>
+            Boolean(candidate && typeof candidate === "object" && (candidate as Record<string, unknown>).id === env.FACTORY_TASK),
+        );
         const workers = task?.workers;
-        const recorded = workers && Object.hasOwn(workers, env.FACTORY_ROLE) ? workers[env.FACTORY_ROLE]?.session : undefined;
+        const worker = workers && typeof workers === "object" && Object.hasOwn(workers, env.FACTORY_ROLE)
+          ? (workers as Record<string, unknown>)[env.FACTORY_ROLE]
+          : undefined;
+        const recorded = worker && typeof worker === "object" ? (worker as Record<string, unknown>).session : undefined;
         if (typeof recorded === "string" && recorded && recorded !== session) return null;
       } catch {}
     }
@@ -81,13 +90,23 @@ function identify(input: Input, env = process.env): Who | null {
 
 // What a permissionRequest or ask_user preToolUse payload says about the wait.
 function observe(input: Input): Note | null {
-  const args = input.toolInput ?? input.toolArgs;
-  if (!args || typeof args !== "object") return null;
+  const rawArgs = input.toolInput ?? input.toolArgs;
+  if (!rawArgs || typeof rawArgs !== "object") return null;
+  const args = rawArgs as Record<string, unknown>;
   if (input.toolName === "ask_user") {
     if (typeof args.message !== "string") return null;
     // Only a form with one enum field has options the dashboard can pick by position.
-    const fields = Object.values<any>(args.requestedSchema?.properties ?? {});
-    const choices: unknown[] = fields.length === 1 && Array.isArray(fields[0]?.enum) ? fields[0].enum : [];
+    const schema = args.requestedSchema && typeof args.requestedSchema === "object"
+      ? (args.requestedSchema as Record<string, unknown>)
+      : null;
+    const properties = schema?.properties && typeof schema.properties === "object"
+      ? (schema.properties as Record<string, unknown>)
+      : {};
+    const fields = Object.values(properties);
+    const firstField = fields.length === 1 && fields[0] && typeof fields[0] === "object"
+      ? (fields[0] as Record<string, unknown>)
+      : null;
+    const choices: unknown[] = Array.isArray(firstField?.enum) ? firstField.enum : [];
     const options = choices.length > 0 && choices.every((option) => typeof option === "string")
       ? choices.slice(0, MAX_OPTIONS).map((option) => clip(option, MAX_OPTION))
       : [];
@@ -143,7 +162,7 @@ async function run() {
     if (note) writeFileAtomic.sync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 0o600 });
     return;
   }
-  if (!PROMPTS.has(input.notification_type)) return;
+  if (typeof input.notification_type !== "string" || !PROMPTS.has(input.notification_type)) return;
   if (hasTimestamp(input.timestamp) && !claimNotification(who.session, input)) return;
   const { kind, text, options } = describe(input, takeNote(who.session, now));
   const data: Record<string, unknown> = { session: who.session, kind, text: clip(text, MAX_TEXT) };

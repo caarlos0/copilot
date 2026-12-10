@@ -11,7 +11,7 @@ import { dueRules, hasActiveWork, isObject, nextDue } from "./factory-data.ts";
 import type { Factory } from "./factory-data.ts";
 import { alive } from "./state-dir.ts";
 
-type EventData = Record<string, any>;
+type EventData = Record<string, unknown>;
 export type BrokerEvent = {
   id: string | null;
   at: string;
@@ -222,7 +222,7 @@ function validateEvent({ type, task, source, data }: { type: string; task: strin
   for (const key of schema.data) {
     if (data[key] === undefined) throw new UsageError(`${type} data needs "${key}".`);
   }
-  if (type === "worker.result" && !workerOutcomes.includes(data.outcome)) {
+  if (type === "worker.result" && (typeof data.outcome !== "string" || !(workerOutcomes as readonly string[]).includes(data.outcome))) {
     throw new UsageError(`worker.result outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
   if (type === "worker.renamed") {
@@ -237,46 +237,50 @@ function validateEvent({ type, task, source, data }: { type: string; task: strin
 function validateStop(type: string, data: EventData) {
   if (typeof data.stop_id !== "string" || data.stop_id.trim() === "") throw new UsageError(`${type} data "stop_id" must be a non-empty string.`);
   if (type === "stop.dismissed") return;
-  if (!stopCauses.includes(data.cause)) throw new UsageError(`stop.recorded cause must be one of: ${stopCauses.join(", ")}.`);
-  if (!stopClasses.includes(data.class)) throw new UsageError(`stop.recorded class must be one of: ${stopClasses.join(", ")}.`);
+  if (typeof data.cause !== "string" || !stopCauses.includes(data.cause)) throw new UsageError(`stop.recorded cause must be one of: ${stopCauses.join(", ")}.`);
+  if (typeof data.class !== "string" || !stopClasses.includes(data.class)) throw new UsageError(`stop.recorded class must be one of: ${stopClasses.join(", ")}.`);
   if (data.detail !== undefined && (typeof data.detail !== "string" || data.detail.length > maxStopDetail)) {
     throw new UsageError(`stop.recorded data "detail" must be a string of at most ${maxStopDetail} characters.`);
   }
 }
 
 function validateImprove(type: string, data: EventData) {
-  const text = (key: string) => {
+  const text = (key: string): string => {
     if (typeof data[key] !== "string" || data[key] === "") throw new UsageError(`${type} data "${key}" must be a non-empty string.`);
+    return data[key];
   };
   text("proposal_id");
   if (type === "improve.decided") {
-    if (!decisions.includes(data.decision)) throw new UsageError(`${type} decision must be one of: ${decisions.join(", ")}.`);
+    if (typeof data.decision !== "string" || !decisions.includes(data.decision)) throw new UsageError(`${type} decision must be one of: ${decisions.join(", ")}.`);
     if (data.note !== undefined && typeof data.note !== "string") throw new UsageError(`${type} data "note" must be a string.`);
     return;
   }
-  for (const key of ["rule", "title", "result"]) text(key);
+  text("rule");
+  text("title");
+  const result = text("result");
   if (typeof data.evidence !== "string") throw new UsageError(`${type} data "evidence" must be a string.`);
   if (data.evidence.length > maxAttentionText) throw new UsageError(`${type} data "evidence" must have at most ${maxAttentionText} characters.`);
-  if (!changeKinds.includes(data.change)) throw new UsageError(`${type} change must be one of: ${changeKinds.join(", ")}.`);
-  if (data.result !== basename(data.result) || data.result.startsWith(".")) {
+  if (typeof data.change !== "string" || !changeKinds.includes(data.change)) throw new UsageError(`${type} change must be one of: ${changeKinds.join(", ")}.`);
+  if (result !== basename(result) || result.startsWith(".")) {
     throw new UsageError(`${type} data "result" must name a file in the state directory.`);
   }
-  if (!answers.includes(data.recommended)) throw new UsageError(`${type} recommended must be one of: ${answers.join(", ")}.`);
+  if (typeof data.recommended !== "string" || !answers.includes(data.recommended)) throw new UsageError(`${type} recommended must be one of: ${answers.join(", ")}.`);
 }
 
 function validateAttention(type: string, data: EventData) {
-  const text = (key: string) => {
+  const text = (key: string): string => {
     if (typeof data[key] !== "string") throw new UsageError(`${type} data "${key}" must be a string.`);
+    return data[key];
   };
-  text("session");
-  if (data.session === "") throw new UsageError(`${type} data "session" must not be empty.`);
+  const session = text("session");
+  if (session === "") throw new UsageError(`${type} data "session" must not be empty.`);
   for (const key of ["role", "pane"]) {
     if (data[key] !== undefined) text(key);
   }
   if (type === "attention.resolved") return;
-  text("text");
-  if (data.text.length > maxAttentionText) throw new UsageError(`${type} data "text" must have at most ${maxAttentionText} characters.`);
-  if (!attentionKinds.includes(data.kind)) throw new UsageError(`${type} kind must be one of: ${attentionKinds.join(", ")}.`);
+  const body = text("text");
+  if (body.length > maxAttentionText) throw new UsageError(`${type} data "text" must have at most ${maxAttentionText} characters.`);
+  if (typeof data.kind !== "string" || !attentionKinds.includes(data.kind)) throw new UsageError(`${type} kind must be one of: ${attentionKinds.join(", ")}.`);
   if (data.options !== undefined && !(Array.isArray(data.options) && data.options.every((option: unknown) => typeof option === "string"))) {
     throw new UsageError(`${type} data "options" must be an array of strings.`);
   }
@@ -296,7 +300,7 @@ async function checkResult(
   if (typeof name !== "string" || name !== basename(name) || name.startsWith(".")) {
     throw new RefusedError("bad-result", `${type} data "result" must name a result file in the state directory.`);
   }
-  let saved: any = prospective;
+  let saved: unknown = prospective;
   if (saved === undefined) {
     try {
       saved = JSON.parse(await readFile(join(dirname(factory), name), "utf8"));
@@ -308,7 +312,7 @@ async function checkResult(
     throw new RefusedError("bad-result", `Result file ${name} must be a JSON object.`);
   }
   const outcome = type === "worker.blocked" ? "blocked" : data.outcome;
-  for (const [key, want] of [["task", task], ["role", data.role], ["outcome", outcome]]) {
+  for (const [key, want] of [["task", task], ["role", data.role], ["outcome", outcome]] as const) {
     if (saved[key] === undefined) {
       throw new RefusedError("bad-result", `Result file ${name} is missing the "${key}" key.`);
     }
@@ -350,7 +354,7 @@ async function checkEvent(
   if (type === "worker.result" && data.role === "implementation" && data.outcome === "complete" && typeof data.head === "string") {
     await checkHead(factory, task, data.head);
   }
-  if (type === "pr.merged" && !/^[0-9a-f]{40}$/.test(data.merge_commit)) {
+  if (type === "pr.merged" && (typeof data.merge_commit !== "string" || !/^[0-9a-f]{40}$/.test(data.merge_commit))) {
     throw new Error("pr.merged data merge_commit must be a full 40-character SHA.");
   }
 }

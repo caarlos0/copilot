@@ -1872,3 +1872,61 @@ test("raw writeFile checker flags unsafe calls, aliased imports, overridden flag
   assert.match(extraInExempt[0], /^plugins\/factory\/skills\/lifecycle\/broker\.ts:4:9 uses raw writeFile;/);
   assert.match(extraInExempt[1], /^plugins\/factory\/skills\/lifecycle\/broker\.ts:7:9 uses raw writeFile;/);
 });
+
+const explicitAnyPattern = /:\s*any\b|\bas\s+any\b|<any>|Record<[^,>]+,\s*any>|\bany\[\]/;
+
+function validateNoExplicitAny(filePath: string, text: string): void {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (explicitAnyPattern.test(line)) {
+      assert.fail(`${filePath}:${i + 1} uses explicit "any": ${line.trim()}`);
+    }
+  }
+}
+
+test("non-test TypeScript files under plugins/ and scripts/ do not use explicit any", () => {
+  const roots = [
+    { dir: pluginsDir, prefix: "plugins" },
+    { dir: join(repoRoot, "scripts"), prefix: "scripts" },
+  ];
+  let checked = 0;
+  for (const { dir, prefix } of roots) {
+    const files = walk(dir, (rel) => rel.endsWith(".ts") && !rel.endsWith(".test.ts"));
+    for (const rel of files) {
+      checked++;
+      const filePath = `${prefix}/${rel}`;
+      const text = readFileSync(join(dir, rel), "utf8");
+      validateNoExplicitAny(filePath, text);
+    }
+  }
+  assert.ok(checked > 0, "expected at least one non-test .ts file under plugins/ or scripts/");
+});
+
+test("explicit any invariant catches annotations and casts while allowing safe code", () => {
+  validateNoExplicitAny(
+    "plugins/factory/example.ts",
+    [
+      "type Data = Record<string, unknown>;",
+      "const company = 'acme';",
+      "const many: readonly string[] = ['anything'];",
+      "function parse(value: unknown): Data | null { return null; }",
+    ].join("\n"),
+  );
+
+  const cases: Array<[string, string]> = [
+    ["type annotation", "const ok = 1;\nfunction f(x: any) { return x; }"],
+    ["type assertion", "const ok = 1;\nconst v = value as any;"],
+    ["generic argument", "const ok = 1;\nconst items = Object.entries<any>(obj);"],
+    ["Record value", "const ok = 1;\ntype Bag = Record<string, any>;"],
+    ["array type", "const ok = 1;\nconst list: any[] = [];"],
+  ];
+
+  for (const [label, source] of cases) {
+    assert.throws(
+      () => validateNoExplicitAny("plugins/factory/bad.ts", source),
+      /plugins\/factory\/bad\.ts:2 uses explicit "any"/,
+      `expected ${label} to be rejected`,
+    );
+  }
+});

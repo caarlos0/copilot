@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs, promisify } from "node:util";
 import { scanAttention, sessionWakeState } from "./attention.ts";
-import { githubResourceURL, validate, workerRoles, type Factory, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
+import { githubResourceURL, isObject, validate, workerRoles, type Factory, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
 import { findWorkerBySession, lockOwner, lockPath } from "./gate.ts";
 import { sessionID, sessionStateDirectory, yamlField } from "./sessions.ts";
 import { alive } from "./state-dir.ts";
@@ -322,36 +322,38 @@ export async function renameWorker(
     }
   }
 
-  const rexJSON = async (args: string[]): Promise<any> => {
+  const rexJSON = async (args: string[]): Promise<unknown> => {
     const out = await runRex([...args, "--json"]);
     return JSON.parse(out);
   };
 
   const verifyLiveTarget = async (): Promise<VerifyTargetResult> => {
-    let sessionsPayload: any;
+    let sessionsPayload: unknown;
     try {
       sessionsPayload = await rexJSON(["ls"]);
     } catch (error) {
       return { ok: false, kind: "error", reason: "rex-error", detail: `rex ls failed: ${errorMessage(error)}` };
     }
-    const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
-    if (!sessions.some((item: any) => item?.session_id === rexSession)) {
+    const rawSessions = isObject(sessionsPayload) ? sessionsPayload.sessions : undefined;
+    const sessions = Array.isArray(rawSessions) ? rawSessions : [];
+    if (!sessions.some((item: unknown) => isObject(item) && item.session_id === rexSession)) {
       return { ok: false, kind: "refused", reason: "rex-session-not-found", detail: `Rex session ${rexSession} was not found.` };
     }
 
-    let windowsPayload: any;
+    let windowsPayload: unknown;
     try {
       windowsPayload = await rexJSON(["window", "ls", "-s", rexSession]);
     } catch (error) {
       return { ok: false, kind: "error", reason: "rex-error", detail: `rex window ls failed: ${errorMessage(error)}` };
     }
-    const windows = Array.isArray(windowsPayload?.windows) ? windowsPayload.windows : [];
-    const matchedWindow = windows.find((item: any) => item?.window_id === windowId);
+    const rawWindows = isObject(windowsPayload) ? windowsPayload.windows : undefined;
+    const windows = Array.isArray(rawWindows) ? rawWindows : [];
+    const matchedWindow = windows.find((item: unknown) => isObject(item) && item.window_id === windowId);
     if (!matchedWindow) {
       return { ok: false, kind: "refused", reason: "window-not-found", detail: `Rex window ${windowId} was not found in ${rexSession}.` };
     }
 
-    let inspectPayload: any;
+    let inspectPayload: unknown;
     try {
       inspectPayload = await rexJSON(["block", "inspect", "-s", rexSession, paneId]);
     } catch (error) {
@@ -361,7 +363,9 @@ export async function renameWorker(
       }
       return { ok: false, kind: "error", reason: "rex-error", detail: `rex block inspect failed: ${msg}` };
     }
-    const block = inspectPayload?.block && typeof inspectPayload.block === "object" ? inspectPayload.block : inspectPayload;
+    const block = isObject(inspectPayload) && isObject(inspectPayload.block)
+      ? inspectPayload.block
+      : (isObject(inspectPayload) ? inspectPayload : null);
     const inspectedWindow = block?.window_id;
     const inspectedBlock = block?.block_id ?? block?.id;
     const inspectedSession = block?.session_id;
@@ -378,7 +382,7 @@ export async function renameWorker(
       };
     }
 
-    let processPayload: any;
+    let processPayload: unknown;
     try {
       processPayload = await rexJSON(["block", "call", "-s", rexSession, "-b", paneId, "process"]);
     } catch (error) {

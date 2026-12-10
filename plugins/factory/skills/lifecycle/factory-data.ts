@@ -1,4 +1,4 @@
-// The factory/v1 schema. Validators take `any` because they check untrusted JSON.
+// The factory/v1 schema. Validators take `unknown` because they check untrusted JSON.
 export const format = "factory/v1";
 export const archiveFormat = "factory-archive/v1";
 export const states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"] as const;
@@ -152,7 +152,7 @@ export type FactorySummary = {
 };
 type Seen = { ids: Set<string>; issue: Set<string>; pr: Set<string> };
 
-export function isObject(value: unknown): boolean {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -171,28 +171,28 @@ function oneOf(value: unknown, values: readonly unknown[], field: string) {
   if (!values.includes(value)) throw new Error(`${field} must be one of: ${values.join(", ")}.`);
 }
 
-export function timestamp(value: any, field: string) {
-  text(value, field);
-  if (!/(Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value))) {
+export function timestamp(value: unknown, field: string) {
+  const raw = text(value, field);
+  if (!/(Z|[+-]\d{2}:\d{2})$/.test(raw) || !Number.isFinite(Date.parse(raw))) {
     throw new Error(`${field} must be a timestamp with a timezone.`);
   }
 }
 
-export function artifactName(value: any, field = "artifact") {
-  text(value, field);
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value)) {
+export function artifactName(value: unknown, field = "artifact") {
+  const raw = text(value, field);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(raw)) {
     throw new Error(`${field} must be a filename in the state directory.`);
   }
-  return value;
+  return raw;
 }
 
 // A brief is a worker brief in the state directory, or a task brief in its `briefs/` folder.
-export function briefName(value: any, field = "brief") {
-  text(value, field);
-  if (!/^(briefs\/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value)) {
+export function briefName(value: unknown, field = "brief") {
+  const raw = text(value, field);
+  if (!/^(briefs\/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(raw)) {
     throw new Error(`${field} must be a filename in the state directory or its briefs folder.`);
   }
-  return value;
+  return raw;
 }
 
 export function githubURL(value: unknown, field = "link") {
@@ -395,7 +395,7 @@ export function cyclesOf(task: Task) {
 }
 
 // A task without an issue follows the local flow: it can review and merge without a PR.
-const needsPR = (task: Task) => task.issue != null && task.pr == null;
+const needsPR = (task: { issue?: unknown; pr?: unknown }) => task.issue != null && task.pr == null;
 
 export function operatorStates(task: Task): State[] {
   const open: State[] = ["initial", "investigation", "implementation", "review"];
@@ -409,10 +409,11 @@ const maxBlockerOptions = 8;
 export const blockerClasses = ["user-decision", "outside-action", "external-wait", "ci-infra", "approval"] as const;
 const blockerOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
-function validateBlockerOwner(owner: unknown, field: string) {
+function validateBlockerOwner(owner: unknown, field: string): string {
   if (typeof owner !== "string" || !blockerOwner.test(owner)) {
     throw new Error(`${field} must be a GitHub login or operator.`);
   }
+  return owner;
 }
 
 // "Class: user-decision. Owner: alice.", or null for an old blocker with neither.
@@ -422,15 +423,15 @@ export function blockerMeta(blocker: Blocker) {
 }
 const maxOptionLabel = 300;
 
-function validateBlockerOptions(options: any, field: string) {
+function validateBlockerOptions(options: unknown, field: string): BlockerOption[] {
   if (!Array.isArray(options) || !options.length || options.length > maxBlockerOptions) {
     throw new Error(`${field} must be an array of 1 to ${maxBlockerOptions} options.`);
   }
   let recommended = 0;
   for (const option of options) {
     if (!isObject(option)) throw new Error(`${field} entries must be objects.`);
-    text(option.label, `${field} label`);
-    if (option.label.length > maxOptionLabel) {
+    const label = text(option.label, `${field} label`);
+    if (label.length > maxOptionLabel) {
       throw new Error(`${field} label must be at most ${maxOptionLabel} characters.`);
     }
     if (option.state !== undefined) oneOf(option.state, openStates, `${field} state`);
@@ -440,6 +441,7 @@ function validateBlockerOptions(options: any, field: string) {
     }
   }
   if (recommended > 1) throw new Error(`${field} may have at most one recommended option.`);
+  return options as BlockerOption[];
 }
 
 // The Recommended badge comes from the `recommended` flag, so a typed "(recommended)" suffix is noise.
@@ -448,31 +450,30 @@ export const stripRecommended = (label: string) => label.replace(/\s*[(\[]\s*rec
 // --blocker is plain text, or a JSON object {"reason": "...", "options": [...], "class": "...", "owner": "..."}.
 export function parseBlocker(value: string): Pick<Blocker, "reason" | "class" | "owner" | "options"> {
   const input = typeof value === "string" ? value.trim() : "";
-  let parsed: any;
+  let parsed: unknown;
   if (input.startsWith("{")) {
     try { parsed = JSON.parse(input); } catch { /* plain text that starts with a brace */ }
   }
   if (!isObject(parsed)) return { reason: value };
   const extra = Object.keys(parsed).filter((key) => !["reason", "options", "class", "owner"].includes(key));
   if (extra.length) throw new Error(`--blocker JSON has unknown keys: ${extra.join(", ")}.`);
-  text(parsed.reason, "--blocker reason");
+  const reason = text(parsed.reason, "--blocker reason");
   const meta: Pick<Blocker, "class" | "owner"> = {};
   if (parsed.class !== undefined) {
     oneOf(parsed.class, blockerClasses, "--blocker class");
-    meta.class = parsed.class;
+    meta.class = parsed.class as BlockerClass;
   }
   if (parsed.owner !== undefined) {
-    validateBlockerOwner(parsed.owner, "--blocker owner");
-    meta.owner = parsed.owner;
+    meta.owner = validateBlockerOwner(parsed.owner, "--blocker owner");
   }
-  if (parsed.options === undefined) return { reason: parsed.reason, ...meta };
+  if (parsed.options === undefined) return { reason, ...meta };
   const options = Array.isArray(parsed.options)
-    ? parsed.options.map((option: any) => (isObject(option) && typeof option.label === "string"
+    ? parsed.options.map((option: unknown) => (isObject(option) && typeof option.label === "string"
       ? { ...option, label: stripRecommended(option.label) }
       : option))
     : parsed.options;
-  validateBlockerOptions(options, "--blocker options");
-  return { reason: parsed.reason, ...meta, options };
+  const validatedOptions = validateBlockerOptions(options, "--blocker options");
+  return { reason, ...meta, options: validatedOptions };
 }
 
 // The destination an Unblock popup selects first: where the task was blocked from, else the first open one.
@@ -500,7 +501,7 @@ export function checkTransition(task: Task, to: string, operator = false) {
   }
 }
 
-function validateWorker(field: string, worker: any) {
+function validateWorker(field: string, worker: unknown) {
   if (!isObject(worker)) throw new Error(`${field} must be an object or null.`);
   oneOf(worker.status, workerStatuses, `${field}.status`);
   if (worker.mode != null) oneOf(worker.mode, workerModes, `${field}.mode`);
@@ -509,8 +510,8 @@ function validateWorker(field: string, worker: any) {
     if (worker[key] != null) artifactName(worker[key], `${field}.${key}`);
   }
   if (worker.summary != null) {
-    text(worker.summary, `${field}.summary`);
-    if (worker.summary.length > maxWorkerSummary) {
+    const summary = text(worker.summary, `${field}.summary`);
+    if (summary.length > maxWorkerSummary) {
       throw new Error(`${field}.summary must be at most ${maxWorkerSummary} characters.`);
     }
   }
@@ -520,15 +521,17 @@ function validateWorker(field: string, worker: any) {
   if (worker.session_scan !== undefined) oneOf(worker.session_scan, workerSessionScans, `${field}.session_scan`);
 }
 
-function validateTask(task: any, seen: Seen) {
+function validateTask(task: unknown, seen: Seen) {
   if (!isObject(task)) throw new Error("Each task must be a JSON object.");
-  for (const field of ["id", "title", "next_action"]) text(task[field], `task.${field}`);
-  const at = `Task ${task.id}`;
-  if (seen.ids.has(task.id)) throw new Error(`Duplicate task ID: ${task.id}`);
-  seen.ids.add(task.id);
+  const id = text(task.id, "task.id");
+  text(task.title, "task.title");
+  text(task.next_action, "task.next_action");
+  const at = `Task ${id}`;
+  if (seen.ids.has(id)) throw new Error(`Duplicate task ID: ${id}`);
+  seen.ids.add(id);
   oneOf(task.state, states, `${at} state`);
   timestamp(task.updated_at, `${at} updated_at`);
-  if (task.revision !== undefined && (!Number.isSafeInteger(task.revision) || task.revision < 0)) {
+  if (task.revision !== undefined && (typeof task.revision !== "number" || !Number.isSafeInteger(task.revision) || task.revision < 0)) {
     throw new Error(`${at} revision must be a non-negative safe integer.`);
   }
 
@@ -542,7 +545,7 @@ function validateTask(task: any, seen: Seen) {
   fullSHA(task.head, `${at} head`);
   fullSHA(task.reviewed_head, `${at} reviewed_head`);
   if (!Array.isArray(task.links)) throw new Error(`${at} links must be an array.`);
-  for (const value of task.links) if (!advisoryURL(value)) githubURL(value, `${at} links[]`);
+  for (const value of task.links) if (!(typeof value === "string" && advisoryURL(value))) githubURL(value, `${at} links[]`);
 
   if (!Array.isArray(task.history) || !task.history.length) {
     throw new Error(`${at} history must be a non-empty array.`);
@@ -556,23 +559,24 @@ function validateTask(task: any, seen: Seen) {
     if (item.source !== undefined) {
       oneOf(item.source, ["dashboard"], `${at} history source`);
       text(item.note, `${at} dashboard comment`);
-      text(item.feedback_id, `${at} history feedback_id`);
-      if (feedbackIds.includes(item.feedback_id)) throw new Error(`${at}: duplicate feedback ID.`);
-      feedbackIds.push(item.feedback_id);
+      const feedbackId = text(item.feedback_id, `${at} history feedback_id`);
+      if (feedbackIds.includes(feedbackId)) throw new Error(`${at}: duplicate feedback ID.`);
+      feedbackIds.push(feedbackId);
     } else if (item.feedback_id !== undefined) {
       throw new Error(`${at}: feedback history needs source dashboard.`);
     }
   }
-  if (task.history.at(-1).state !== task.state) {
+  const lastHistory = task.history.at(-1);
+  if (!isObject(lastHistory) || lastHistory.state !== task.state) {
     throw new Error(`${at}: the last history entry must match state ${task.state}.`);
   }
   if (task.feedback != null) {
     if (!isObject(task.feedback)) throw new Error(`${at} feedback must be an object or null.`);
-    text(task.feedback.id, `${at} feedback.id`);
-    if (task.feedback.id !== feedbackIds.at(-1)) {
+    const feedbackId = text(task.feedback.id, `${at} feedback.id`);
+    if (feedbackId !== feedbackIds.at(-1)) {
       throw new Error(`${at}: feedback must reference the latest dashboard history entry.`);
     }
-    if (task.feedback.acknowledged_id !== null && !feedbackIds.includes(task.feedback.acknowledged_id)) {
+    if (task.feedback.acknowledged_id !== null && (typeof task.feedback.acknowledged_id !== "string" || !feedbackIds.includes(task.feedback.acknowledged_id))) {
       throw new Error(`${at}: feedback acknowledgement must reference dashboard history.`);
     }
   } else if (feedbackIds.length) {
@@ -635,7 +639,7 @@ function validateTask(task: any, seen: Seen) {
   }
 }
 
-export function validateArchive(data: any, project: string, day: string) {
+export function validateArchive(data: unknown, project: string, day: string) {
   if (!isObject(data)) throw new Error("Archive must be a JSON object.");
   if (data.format !== archiveFormat) throw new Error(`format must be "${archiveFormat}".`);
   if (data.project !== project) throw new Error(`project must be "${project}".`);
@@ -645,8 +649,8 @@ export function validateArchive(data: any, project: string, day: string) {
   for (const task of data.tasks) validateTask(task, { ids, issue: new Set<string>(), pr: new Set<string>() });
 }
 
-export function intervalMs(every: string) {
-  const match = /^([1-9]\d{0,3})([mhd])$/.exec(every);
+export function intervalMs(every: unknown) {
+  const match = typeof every === "string" ? /^([1-9]\d{0,3})([mhd])$/.exec(every) : null;
   if (!match) throw new Error(`every must look like 30m, 6h, or 1d (up to 9999 units), not ${JSON.stringify(every)}.`);
   return Number(match[1]) * everyUnits[match[2]];
 }
@@ -678,10 +682,10 @@ export function hasActiveWork(data: Factory): boolean {
   return rules.some((rule) => rule.worker?.status === "running");
 }
 
-function validateRule(rule: any) {
+function validateRule(rule: unknown): string {
   if (!isObject(rule)) throw new Error("Each rule must be a JSON object.");
-  text(rule.id, "rule.id");
-  const at = `Rule ${rule.id}`;
+  const id = text(rule.id, "rule.id");
+  const at = `Rule ${id}`;
   text(rule.description, `${at} description`);
   nullableText(rule.query, `${at} query`);
   if (typeof rule.enabled !== "boolean") throw new Error(`${at} enabled must be a boolean.`);
@@ -691,9 +695,10 @@ function validateRule(rule: any) {
   if (rule.every != null) intervalMs(rule.every);
   nullableText(rule.prompt, `${at} prompt`);
   if (rule.worker != null) validateWorker(`${at} worker`, rule.worker);
+  return id;
 }
 
-export function validate(data: any) {
+export function validate(data: unknown) {
   if (!isObject(data)) throw new Error("Factory must be a JSON object.");
   if (data.format !== format) throw new Error(`format must be "${format}".`);
   for (const field of ["id", "project", "goal"]) text(data[field], field);
@@ -701,11 +706,11 @@ export function validate(data: any) {
   timestamp(data.updated_at, "updated_at");
   nullableText(data.rex_session, "rex_session");
   if (!Array.isArray(data.rules)) throw new Error("rules must be an array.");
-  const ruleIds = new Set();
+  const ruleIds = new Set<string>();
   for (const rule of data.rules) {
-    validateRule(rule);
-    if (ruleIds.has(rule.id)) throw new Error(`Duplicate rule ID: ${rule.id}`);
-    ruleIds.add(rule.id);
+    const id = validateRule(rule);
+    if (ruleIds.has(id)) throw new Error(`Duplicate rule ID: ${id}`);
+    ruleIds.add(id);
   }
   if (data.ignored !== undefined) {
     if (!Array.isArray(data.ignored)) throw new Error("ignored must be an array.");
@@ -717,9 +722,11 @@ export function validate(data: any) {
     }
   }
   if (!isObject(data.limits)) throw new Error("limits must be an object.");
-  for (const [role, limit] of Object.entries<any>(data.limits)) {
+  for (const [role, limit] of Object.entries(data.limits)) {
     oneOf(role, ["investigation", "implementation"], "limits key");
-    if (!Number.isInteger(limit) || limit < 1) throw new Error(`limits.${role} must be a positive integer.`);
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1) {
+      throw new Error(`limits.${role} must be a positive integer.`);
+    }
   }
   if (data.budget !== undefined) validateBudget(data.budget);
   if (data.lever !== undefined) validateLever(data.lever);
@@ -730,17 +737,17 @@ export function validate(data: any) {
   for (const task of data.tasks) validateTask(task, seen);
 }
 
-function validateBudget(budget: any) {
+function validateBudget(budget: unknown) {
   if (!isObject(budget)) throw new Error("budget must be an object.");
   for (const key of Object.keys(budget)) oneOf(key, ["max_parallel_workers"], "budget key");
   const value = budget.max_parallel_workers;
-  if (!Number.isInteger(value) || value < 1 || value > maxParallelWorkers) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > maxParallelWorkers) {
     throw new Error(`budget.max_parallel_workers must be an integer from 1 to ${maxParallelWorkers}.`);
   }
 }
 
 // Ceilings only: null or a missing key means no cap. They can lower what Lever resolves, never raise it.
-function validateLever(lever: any) {
+function validateLever(lever: unknown) {
   if (!isObject(lever)) throw new Error("lever must be an object.");
   for (const [key, value] of Object.entries(lever)) {
     oneOf(key, ["spend", "autonomy_cap"], "lever key");
@@ -750,7 +757,7 @@ function validateLever(lever: any) {
 
 // A model is the value of `copilot --model` for one worker role. A missing role means the user's default model.
 // A change may clear a role with null; the stored object never holds null.
-export function validateModels(models: any, clear = false) {
+export function validateModels(models: unknown, clear = false) {
   if (!isObject(models)) throw new Error("models must be an object.");
   for (const [role, value] of Object.entries(models)) {
     oneOf(role, modelRoles, "models key");
@@ -762,7 +769,7 @@ export function validateModels(models: any, clear = false) {
 }
 
 // Same shape as models: the value of `copilot --reasoning-effort` for one worker role.
-export function validateEfforts(efforts: any, clear = false) {
+export function validateEfforts(efforts: unknown, clear = false) {
   if (!isObject(efforts)) throw new Error("efforts must be an object.");
   for (const [role, value] of Object.entries(efforts)) {
     oneOf(role, modelRoles, "efforts key");

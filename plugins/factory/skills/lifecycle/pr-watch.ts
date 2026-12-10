@@ -235,11 +235,34 @@ function summarizeChecks(contexts: Node[]): ChecksSummary {
   return { state, failed, cancelled };
 }
 
+type PullRequestPage = {
+  state: string;
+  merged: boolean;
+  mergeCommit: { oid: string } | null;
+  headRefOid: string;
+  baseRefOid: string;
+  isDraft: boolean;
+  mergeable: string;
+  mergeStateStatus: string;
+  reviewDecision: string | null;
+  reviews: { nodes: { id: string; state: string }[] };
+  reviewThreads: { nodes: { isResolved: boolean }[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+  commits: {
+    nodes: {
+      commit?: {
+        statusCheckRollup?: {
+          contexts?: { nodes: Node[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+        } | null;
+      };
+    }[];
+  };
+};
+
 // Follows both cursors until neither connection has another page. A finished
 // connection keeps its last cursor and returns an empty page. A failed page
 // throws, so a partial list is never summarized.
 async function fetchPages(target: Target) {
-  let first: any = null;
+  let first: PullRequestPage | null = null;
   let threads: { isResolved: boolean }[] = [];
   let contexts: Node[] = [];
   let threadsAfter: string | null = null;
@@ -251,7 +274,7 @@ async function fetchPages(target: Target) {
       ...(threadsAfter ? ["-f", `threadsAfter=${threadsAfter}`] : []),
       ...(contextsAfter ? ["-f", `contextsAfter=${contextsAfter}`] : []),
     ]);
-    const { data } = JSON.parse(out);
+    const { data } = JSON.parse(out) as { data: { repository: { pullRequest: PullRequestPage }; rateLimit: Limit } };
     const pr = data.repository.pullRequest;
     first ??= pr;
     if (pr.headRefOid !== first.headRefOid) throw new Transient("head changed while paging");

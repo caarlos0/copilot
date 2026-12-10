@@ -41,8 +41,47 @@ const reviewDispositions = ["findings", "clean", "noop", "skipped", "failed"] as
 const resolutionHints = ["already-fixed", "completed"] as const;
 
 type WorkerOutcome = (typeof workerOutcomes)[number];
+type InvestigationVerdict = (typeof investigationVerdicts)[number];
 type ReviewDisposition = (typeof reviewDispositions)[number];
 type ResolutionHint = (typeof resolutionHints)[number];
+
+type ReviewRecord = {
+  id?: string | number | null;
+  url?: string | null;
+  event?: string | null;
+  commit?: string | null;
+};
+
+type ValidatedTaskResult = Record<string, unknown> & {
+  task: string;
+  role: WorkerRole;
+  updated_at: string;
+  outcome: WorkerOutcome;
+  summary: string;
+  feedback_id: string | null;
+  verdict: InvestigationVerdict | null;
+  pr: string | null;
+  head: string | null;
+  review: ReviewRecord | null;
+  merge_authorization: string | Record<string, unknown> | null;
+  merged: boolean;
+  merge_commit?: string | null;
+  blocker: unknown;
+  evidence: Record<string, unknown>;
+  review_disposition?: ReviewDisposition | null;
+  resolution_hint?: ResolutionHint | null;
+  worker_fixable?: boolean | null;
+};
+
+type ValidatedRuleResult = Record<string, unknown> & {
+  task: string;
+  role: "improve" | "backlog";
+  updated_at: string;
+  outcome: WorkerOutcome;
+  feedback_id: null;
+  summary?: string | null;
+  blocker?: unknown;
+};
 
 type PublishOutput = {
   status: "published" | "dry-run" | "error" | "partial";
@@ -214,7 +253,7 @@ async function assertSafeRegularPath(filePath: string, { mustExist }: { mustExis
   }
 }
 
-async function readJsonObject(filePath: string, missingReason: string): Promise<Record<string, any>> {
+async function readJsonObject(filePath: string, missingReason: string): Promise<Record<string, unknown>> {
   await assertSafeRegularPath(filePath, { mustExist: true }).catch((error) => {
     if (error instanceof ResultError && error.reason === "missing-file") {
       throw new ResultError(1, missingReason, error.message);
@@ -230,7 +269,7 @@ async function readJsonObject(filePath: string, missingReason: string): Promise<
   if (!isObject(parsed)) {
     throw new ResultError(2, "invalid-result", `Result in ${filePath} must be a JSON object.`);
   }
-  return parsed as Record<string, any>;
+  return parsed;
 }
 
 function validateBlockerValue(value: unknown, field: string) {
@@ -288,12 +327,12 @@ function validateReviewObject(value: unknown) {
 }
 
 function validateTaskResult(
-  input: Record<string, any>,
+  input: Record<string, unknown>,
   task: Task,
   role: WorkerRole,
   { forPublish }: { forPublish: boolean },
-): Record<string, any> {
-  const out: Record<string, any> = structuredClone(input);
+): ValidatedTaskResult {
+  const out: Record<string, unknown> = structuredClone(input);
 
   if (out.task === undefined) {
     if (!forPublish) throw new ResultError(2, "invalid-result", 'Result is missing "task".');
@@ -320,7 +359,7 @@ function validateTaskResult(
     }
   }
 
-  if (!workerOutcomes.includes(out.outcome)) {
+  if (typeof out.outcome !== "string" || !(workerOutcomes as readonly string[]).includes(out.outcome)) {
     throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
 
@@ -349,7 +388,7 @@ function validateTaskResult(
     }
   }
 
-  if (out.verdict !== null && !investigationVerdicts.includes(out.verdict)) {
+  if (out.verdict !== null && (typeof out.verdict !== "string" || !(investigationVerdicts as readonly string[]).includes(out.verdict))) {
     throw new ResultError(2, "invalid-result", `verdict must be null or one of: ${investigationVerdicts.join(", ")}.`);
   }
   if (out.pr !== null) {
@@ -386,10 +425,10 @@ function validateTaskResult(
   }
   validateEvidence(out.evidence);
 
-  if (out.review_disposition !== undefined && out.review_disposition !== null && !reviewDispositions.includes(out.review_disposition)) {
+  if (out.review_disposition !== undefined && out.review_disposition !== null && (typeof out.review_disposition !== "string" || !(reviewDispositions as readonly string[]).includes(out.review_disposition))) {
     throw new ResultError(2, "invalid-result", `review_disposition must be one of: ${reviewDispositions.join(", ")}.`);
   }
-  if (out.resolution_hint !== undefined && out.resolution_hint !== null && !resolutionHints.includes(out.resolution_hint)) {
+  if (out.resolution_hint !== undefined && out.resolution_hint !== null && (typeof out.resolution_hint !== "string" || !(resolutionHints as readonly string[]).includes(out.resolution_hint))) {
     throw new ResultError(2, "invalid-result", `resolution_hint must be one of: ${resolutionHints.join(", ")}.`);
   }
   if (out.worker_fixable !== undefined && out.worker_fixable !== null && typeof out.worker_fixable !== "boolean") {
@@ -413,11 +452,11 @@ function validateTaskResult(
     }
   }
 
-  return out;
+  return out as ValidatedTaskResult;
 }
 
-function validateRuleResult(input: Record<string, any>, rule: Rule, role: "improve" | "backlog"): Record<string, any> {
-  const out: Record<string, any> = structuredClone(input);
+function validateRuleResult(input: Record<string, unknown>, rule: Rule, role: "improve" | "backlog"): ValidatedRuleResult {
+  const out: Record<string, unknown> = structuredClone(input);
   if (out.task === undefined) out.task = rule.id;
   else if (out.task !== rule.id) {
     throw new ResultError(2, "result-mismatch", `Rule result task ${JSON.stringify(out.task)} does not match rule ${JSON.stringify(rule.id)}.`);
@@ -438,7 +477,7 @@ function validateRuleResult(input: Record<string, any>, rule: Rule, role: "impro
   else if (out.feedback_id !== null) {
     throw new ResultError(2, "invalid-result", "Rule result feedback_id must be null.");
   }
-  if (!workerOutcomes.includes(out.outcome)) {
+  if (typeof out.outcome !== "string" || !(workerOutcomes as readonly string[]).includes(out.outcome)) {
     throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
   }
   if (out.summary !== undefined && out.summary !== null) {
@@ -453,7 +492,7 @@ function validateRuleResult(input: Record<string, any>, rule: Rule, role: "impro
   if (rule.kind === "improve" && out.format !== undefined && out.format !== "factory-improve/v1") {
     throw new ResultError(2, "invalid-result", 'Improve rule result format must be "factory-improve/v1".');
   }
-  return out;
+  return out as ValidatedRuleResult;
 }
 
 function checkPrMatchesProject(prUrl: string, project: string) {
@@ -475,7 +514,7 @@ function viewPR(prUrl: string): PrSnapshot {
     const stderr = (error as { stderr?: string }).stderr?.trim();
     throw new ResultError(1, "gh-unavailable", `Unable to verify PR ${prUrl} via gh: ${stderr || (error as Error).message}`);
   }
-  let parsed: any;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch (error) {
@@ -484,10 +523,13 @@ function viewPR(prUrl: string): PrSnapshot {
   if (!isObject(parsed) || typeof parsed.state !== "string") {
     throw new ResultError(1, "gh-unavailable", `gh pr view returned an unexpected payload for ${prUrl}.`);
   }
+  const mergeCommit = isObject(parsed.mergeCommit)
+    ? { oid: typeof parsed.mergeCommit.oid === "string" ? parsed.mergeCommit.oid : undefined }
+    : null;
   return {
     headRefOid: typeof parsed.headRefOid === "string" ? parsed.headRefOid : null,
     state: parsed.state,
-    mergeCommit: isObject(parsed.mergeCommit) ? parsed.mergeCommit : null,
+    mergeCommit,
   };
 }
 
@@ -572,7 +614,7 @@ async function runPublish(args: {
 
   let canonicalFactory = "";
   let resultName: string | null = null;
-  let normalized: Record<string, any> | null = null;
+  let normalized: Record<string, unknown> | null = null;
   let targetId = "";
   let planned: NewEvent[] = [];
 
@@ -653,10 +695,11 @@ async function runPublish(args: {
       checkResultDestination(canonicalFactory, factory, resultName, `rule:${rule.id}`);
       normalized = validateRuleResult(rawInput, rule, expectedRole);
 
+      const change = isObject(normalized.change) ? normalized.change : null;
       const summary = typeof normalized.summary === "string"
         ? normalized.summary
-        : typeof normalized.change?.summary === "string"
-          ? normalized.change.summary
+        : typeof change?.summary === "string"
+          ? change.summary
           : null;
       planned.push({
         type: "worker.result",
@@ -749,15 +792,18 @@ async function runPublish(args: {
       output: baseOut({ status: "published", reason: null, ...common, event_id: primaryEventId }),
     };
   } catch (error) {
+    const outcome = typeof normalized?.outcome === "string" ? normalized.outcome : null;
+    const head = typeof normalized?.head === "string" ? normalized.head : null;
+    const feedback_id = typeof normalized?.feedback_id === "string" ? normalized.feedback_id : null;
     if (error instanceof ResultError) {
       return {
         exitCode: error.exitCode,
         output: baseOut({
           reason: error.reason,
           result: resultName,
-          outcome: normalized?.outcome ?? null,
-          head: normalized?.head ?? null,
-          feedback_id: normalized?.feedback_id ?? null,
+          outcome,
+          head,
+          feedback_id,
         }),
         errorMessage: error.message,
       };
@@ -767,9 +813,9 @@ async function runPublish(args: {
       output: baseOut({
         reason: "operational-error",
         result: resultName,
-        outcome: normalized?.outcome ?? null,
-        head: normalized?.head ?? null,
-        feedback_id: normalized?.feedback_id ?? null,
+        outcome,
+        head,
+        feedback_id,
       }),
       errorMessage: (error as Error).message,
     };
@@ -781,8 +827,8 @@ function planTaskApply(
   task: Task,
   role: WorkerRole,
   worker: Worker,
-  result: Record<string, any>,
-): { unchanged: true; reason: string } | { unchanged: false; values: Record<string, any> } {
+  result: ValidatedTaskResult,
+): { unchanged: true; reason: string } | { unchanged: false; values: Record<string, string> } {
   // Launch & replay fences.
   const resultMs = Date.parse(result.updated_at);
   if (worker.launched_at) {
@@ -814,7 +860,7 @@ function planTaskApply(
     throw new ResultError(1, "task-blocked", `Task ${task.id} is blocked. Unblock it before applying a ${role} result.`);
   }
 
-  const values: Record<string, any> = {
+  const values: Record<string, string> = {
     task: task.id,
     "expected-revision": String(task.revision ?? 0),
     workers: JSON.stringify({
@@ -1197,7 +1243,7 @@ async function runApply(args: {
 }
 
 export async function main(argv: string[]) {
-  let values: Record<string, any>;
+  let values: Record<string, string | boolean | undefined>;
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -1256,10 +1302,10 @@ export async function main(argv: string[]) {
     }
     const res = await runPublish({
       file,
-      taskId: values.task,
-      ruleId: values.rule,
-      role: values.role,
-      input: values.input,
+      taskId: typeof values.task === "string" ? values.task : undefined,
+      ruleId: typeof values.rule === "string" ? values.rule : undefined,
+      role: String(values.role),
+      input: String(values.input),
       dryRun: values["dry-run"] === true,
     });
     console.log(JSON.stringify(res.output));
@@ -1287,8 +1333,8 @@ export async function main(argv: string[]) {
   }
   const res = await runApply({
     file,
-    taskId: values.task,
-    role: values.role,
+    taskId: String(values.task),
+    role: String(values.role),
     dryRun: values["dry-run"] === true,
   });
   console.log(JSON.stringify(res.output));

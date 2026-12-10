@@ -13,18 +13,22 @@ import {
 } from "./factory-data.ts";
 import { readSessions, recordSessions, registryFile, resolveSessions, sessionID, sessionStateDirectory, workerCwds, workerUpperBound } from "./sessions.ts";
 import { alive } from "./state-dir.ts";
-import type { Factory, Rule, Task, Worker } from "./factory-data.ts";
+import type { Factory, Outcome, Rule, RunStatus, State, Task, Worker } from "./factory-data.ts";
 import type { SessionEntry, SessionTarget } from "./sessions.ts";
 
 // Command-line values are strings, booleans, or missing; the writer checks each one where it uses it.
-type Values = Record<string, any>;
+type Values = Record<string, unknown>;
 type Owner = { task?: string; rule?: string };
 type WriteEvent = { type: string; task?: string; data: Record<string, unknown> };
 type Track = (value: unknown, role: string, owner: Owner) => void;
 
+const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+
 export { ConflictError };
 
-function merge(current: any, patch: any): any {
+function merge<T>(current: T, patch: Record<string, unknown>): T;
+function merge(current: unknown, patch: unknown): unknown;
+function merge(current: unknown, patch: unknown): unknown {
   if (!isObject(current) || !isObject(patch)) return patch;
   return Object.fromEntries([
     ...Object.entries(current),
@@ -43,14 +47,17 @@ async function readOptional(file: string) {
   }
 }
 
-function json(value: string, option: string, check?: (parsed: unknown) => boolean) {
-  const parsed = JSON.parse(value);
+function json<T>(value: string, option: string, check: (parsed: unknown) => parsed is T): T;
+function json(value: string, option: string, check?: (parsed: unknown) => boolean): unknown;
+function json(value: string, option: string, check?: (parsed: unknown) => boolean): unknown {
+  const parsed: unknown = JSON.parse(value);
   if (check && !check(parsed)) throw new Error(`--${option} has the wrong JSON type.`);
   return parsed;
 }
 
 const nullable = (value: string) => (value === "null" ? null : value);
-const nullableObject = (value: string, option: string) => (value === "null" ? null : json(value, option, isObject));
+const nullableObject = (value: string, option: string): Record<string, unknown> | null =>
+  (value === "null" ? null : json(value, option, isObject));
 
 function normalizedURL(value: string | null | undefined) {
   if (value == null || value === "null") return null;
@@ -88,11 +95,11 @@ function newTask(values: Values, now: string): Task {
     throw new Error("A new task starts in review only with --pr URL.");
   }
   return {
-    id: values.task,
-    title: values.title,
+    id: String(values.task),
+    title: String(values.title),
     state,
     updated_at: now,
-    next_action: values["next-action"],
+    next_action: String(values["next-action"]),
     issue: null,
     pr: null,
     head: null,
@@ -103,7 +110,7 @@ function newTask(values: Values, now: string): Task {
     merge: null,
     workers: {},
     worktree: null,
-    history: [{ state, at: now, note: values.note ?? null }],
+    history: [{ state, at: now, note: str(values.note) ?? null }],
     details: {},
   };
 }
@@ -174,50 +181,56 @@ function mergeTasks(tasks: Task[], values: Values, at: string) {
 }
 
 function changeState(task: Task, values: Values, now: string, operator: boolean) {
-  const to = values.state;
-  checkTransition(values.pr === undefined ? task : { ...task, pr: nullable(values.pr) }, to, operator);
+  const to = String(values.state);
+  const prVal = str(values.pr);
+  checkTransition(prVal === undefined ? task : { ...task, pr: nullable(prVal) }, to, operator);
   const from = task.state;
   if (values.resolution !== undefined && to !== "resolved") {
     throw new Error("Use --resolution only when you move a task to resolved.");
   }
   if (to === "blocked") {
-    if (!values.blocker) throw new Error("Moving to blocked needs --blocker REASON.");
-    task.blocker = { from, ...parseBlocker(values.blocker), since: now };
+    const blockerVal = str(values.blocker);
+    if (!blockerVal) throw new Error("Moving to blocked needs --blocker REASON.");
+    task.blocker = { from, ...parseBlocker(blockerVal), since: now };
   } else if (values.blocker !== undefined) {
     throw new Error("Use --blocker only when you move a task to blocked or when the task stays blocked.");
   }
   if (from === "blocked") task.blocker = null;
   if (to === "resolved") {
     const allowed: readonly string[] = operator ? operatorOutcomes : outcomes;
-    if (!allowed.includes(values.resolution)) {
+    if (typeof values.resolution !== "string" || !allowed.includes(values.resolution)) {
       throw new Error(`Moving to resolved needs --resolution ${allowed.join("|")}.`);
     }
-    task.resolution = { outcome: values.resolution, note: values.note ?? null, at: now };
+    task.resolution = { outcome: values.resolution as Outcome, note: str(values.note) ?? null, at: now };
   }
   if (from === "resolved") {
     task.resolution = null;
     task.merge = null;
   }
-  task.state = to;
-  task.history = [...task.history, { state: to, at: now, note: values.note ?? null }];
+  task.state = to as State;
+  task.history = [...task.history, { state: to as State, at: now, note: str(values.note) ?? null }];
 }
 
 function taskPatch(task: Task, values: Values) {
-  const patch: Record<string, any> = {};
+  const patch: Record<string, unknown> = {};
   for (const [option, field] of [
     ["title", "title"], ["issue", "issue"], ["pr", "pr"], ["head", "head"],
     ["reviewed-head", "reviewed_head"], ["next-action", "next_action"],
   ]) {
-    if (values[option] === undefined) continue;
+    const val = str(values[option]);
+    if (val === undefined) continue;
     patch[field] = ["issue", "pr", "head", "reviewed-head"].includes(option)
-      ? nullable(values[option]) : values[option];
+      ? nullable(val) : val;
   }
-  if (values.links !== undefined) patch.links = json(values.links, "links", Array.isArray);
+  const linksVal = str(values.links);
+  if (linksVal !== undefined) patch.links = json(linksVal, "links", Array.isArray);
   for (const option of ["workers", "details"]) {
-    if (values[option] !== undefined) patch[option] = json(values[option], option, isObject);
+    const val = str(values[option]);
+    if (val !== undefined) patch[option] = json(val, option, isObject);
   }
   for (const option of ["worktree", "merge"]) {
-    if (values[option] !== undefined) patch[option] = nullableObject(values[option], option);
+    const val = str(values[option]);
+    if (val !== undefined) patch[option] = nullableObject(val, option);
   }
   if (patch.head !== undefined && patch.head !== task.head && values.merge === undefined) {
     patch.merge = null;
@@ -226,22 +239,24 @@ function taskPatch(task: Task, values: Values) {
 }
 
 // A running write with a new pane or window is a relaunch: the stored session and summary belong to the old worker.
-function dropRelaunched(task: Task, patch: Record<string, any>, track: Track) {
-  for (const [role, worker] of Object.entries<any>(patch.workers ?? {})) {
-    const stored: any = (task.workers as Record<string, Worker | null>)?.[role];
-    if (worker?.status !== "running" || !isObject(stored)) continue;
-    if (["pane", "window"].some((key) => stored[key] != null && worker[key] !== undefined && worker[key] !== stored[key])) {
+function dropRelaunched(task: Task, patch: Record<string, unknown>, track: Track) {
+  const workers = isObject(patch.workers) ? patch.workers : {};
+  for (const [role, worker] of Object.entries(workers)) {
+    const stored = (task.workers as Record<string, Worker | null | undefined>)?.[role];
+    if (!isObject(worker) || worker.status !== "running" || !isObject(stored)) continue;
+    const storedRecord = stored as Record<string, unknown>;
+    if (["pane", "window"].some((key) => storedRecord[key] != null && worker[key] !== undefined && worker[key] !== storedRecord[key])) {
       track(stored.session, role, { task: task.id });
-      for (const key of ["session", "summary", "summary_at", "launched_at", "closed_at", "session_scan"]) delete stored[key];
+      for (const key of ["session", "summary", "summary_at", "launched_at", "closed_at", "session_scan"]) delete storedRecord[key];
     }
   }
 }
 
 // Investigation only validates and hydrates a task, so it is read-only and one-shot.
 // Checked on writes only, so old files with other records stay readable.
-function checkInvestigation(patch: Record<string, any>, state: string) {
-  const worker = patch.workers?.investigation;
-  if (worker?.mode === "continuous" || (worker && Object.hasOwn(worker, "worktree"))) {
+function checkInvestigation(patch: Record<string, unknown>, state: string) {
+  const worker = isObject(patch.workers) ? patch.workers.investigation : undefined;
+  if (isObject(worker) && (worker.mode === "continuous" || Object.hasOwn(worker, "worktree"))) {
     throw new Error("An investigation worker is one-shot and read-only. It has no continuous mode and no worktree. Give implementation work to an implementation worker.");
   }
   if (state === "investigation" && patch.worktree != null) {
@@ -253,7 +268,7 @@ const settingOptions = ["budget", "expected-budget", "limits", "expected-limits"
 
 // Each key a write changes must match what the caller saw; null means unset. A dashboard write needs it.
 function checkExpected(
-  name: string, patch: Record<string, any>, expectedJson: string | undefined,
+  name: string, patch: Record<string, unknown>, expectedJson: string | undefined,
   present: Record<string, unknown> | undefined, operator: boolean,
 ) {
   if (expectedJson === undefined) {
@@ -289,13 +304,14 @@ function applyTaskValues(
   track: Track,
 ) {
   const revision = before.revision ?? 0;
+  const expectedRevision = str(values["expected-revision"]);
   if (values["expected-revision"] !== undefined) {
-    if (!/^\d+$/.test(values["expected-revision"]) ||
-        !Number.isSafeInteger(Number(values["expected-revision"]))) {
+    if (!expectedRevision || !/^\d+$/.test(expectedRevision) ||
+        !Number.isSafeInteger(Number(expectedRevision))) {
       throw new Error("--expected-revision must be a non-negative safe integer.");
     }
     if (addingTask) throw new Error("--expected-revision applies only to existing tasks.");
-    if (Number(values["expected-revision"]) !== revision) {
+    if (Number(expectedRevision) !== revision) {
       throw new ConflictError("The task changed since it was read. Read it again and reconcile. Then save.");
     }
   } else if (operator || before.feedback) {
@@ -306,7 +322,7 @@ function applyTaskValues(
     if (typeof values.note !== "string" || !values.note.trim()) {
       throw new Error("A comment is required to move a task from the dashboard.");
     }
-    checkTransition(before, values.state, true);
+    checkTransition(before, String(values.state), true);
   } else if (values["ack-feedback"] !== undefined) {
     if (!before.feedback || values["ack-feedback"] !== before.feedback.id) {
       throw new ConflictError("Dashboard feedback changed. Read it again before you acknowledge it.");
@@ -330,7 +346,7 @@ function applyTaskValues(
   } else {
     if (values.blocker !== undefined) {
       if (task.state !== "blocked") throw new Error("--blocker needs --state blocked or a blocked task.");
-      task.blocker = { from: task.blocker!.from, ...parseBlocker(values.blocker), since: task.blocker!.since };
+      task.blocker = { from: task.blocker!.from, ...parseBlocker(String(values.blocker)), since: task.blocker!.since };
     }
     if (values.resolution !== undefined) {
       throw new Error("Use --resolution only when you move a task to resolved.");
@@ -340,9 +356,11 @@ function applyTaskValues(
   checkInvestigation(patch, task.state);
   dropRelaunched(task, patch, track);
   task = merge(task, { ...patch, updated_at: at, revision: revision + 1 });
+  const patchWorkers = isObject(patch.workers) ? patch.workers : null;
   if (before.state !== "resolved" && task.state === "resolved") {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      if (worker && !patch.workers?.[role]?.status) worker.status = "closed";
+      const patched = patchWorkers && isObject(patchWorkers[role]) ? patchWorkers[role] : null;
+      if (worker && !patched?.status) worker.status = "closed";
     }
   }
   return { task, patch };
@@ -352,7 +370,7 @@ export function previewTaskUpdate(current: Factory, values: Values): Task {
   const before = current.tasks.find((task) => task.id === values.task);
   if (!before) throw new Error(`Unknown task: ${values.task}`);
   const now = new Date().toISOString();
-  const at = values["task-updated-at"] ?? now;
+  const at = str(values["task-updated-at"]) ?? now;
   const { task } = applyTaskValues(before, values, at, false, false, () => {});
   const next: Factory = {
     ...current,
@@ -370,16 +388,18 @@ async function writeFactory(
   const original = await readOptional(file);
   const isNew = original === null;
   const now = new Date().toISOString();
-  if (isNew && (!values.project || !values["run-goal"])) {
+  const projectVal = str(values.project);
+  const runGoalVal = str(values["run-goal"]);
+  if (isNew && (!projectVal || !runGoalVal)) {
     throw new Error("A new factory needs --project and --run-goal.");
   }
   let current: Factory = isNew
     ? {
       format,
       id: basename(file, extname(file)),
-      project: values.project,
-      goal: values["run-goal"],
-      status: values["run-status"] ?? "active",
+      project: projectVal!,
+      goal: runGoalVal!,
+      status: (str(values["run-status"]) ?? "active") as RunStatus,
       updated_at: now,
       rex_session: null,
       rules: [],
@@ -392,32 +412,40 @@ async function writeFactory(
   if (!isNew) validate(current);
   if (precondition) precondition(current);
 
-  const rootPatch: Record<string, any> = { updated_at: values["updated-at"] ?? now };
+  const updatedAt = str(values["updated-at"]) ?? now;
+  const rootPatch: Record<string, unknown> = { updated_at: updatedAt };
   for (const [option, field] of [
     ["project", "project"], ["run-goal", "goal"], ["run-status", "status"],
   ]) {
     if (values[option] !== undefined) rootPatch[field] = values[option];
   }
-  if (values["rex-session"] !== undefined) rootPatch.rex_session = nullable(values["rex-session"]);
-  if (values.rules !== undefined) rootPatch.rules = json(values.rules, "rules", Array.isArray);
+  const rexSessionVal = str(values["rex-session"]);
+  if (rexSessionVal !== undefined) rootPatch.rex_session = nullable(rexSessionVal);
+  const rulesVal = str(values.rules);
+  if (rulesVal !== undefined) rootPatch.rules = json(rulesVal, "rules", Array.isArray);
   const events: WriteEvent[] = [];
-  if (values.limits !== undefined) {
-    rootPatch.limits = json(values.limits, "limits", isObject);
+  const limitsVal = str(values.limits);
+  if (limitsVal !== undefined) {
+    const limits = json(limitsVal, "limits", isObject);
+    rootPatch.limits = limits;
     if (operator) {
-      for (const [role, limit] of Object.entries<any>(rootPatch.limits)) {
-        if (!Number.isInteger(limit) || limit < 1 || limit > maxRoleLimit) {
+      for (const [role, limit] of Object.entries(limits)) {
+        if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > maxRoleLimit) {
           throw new Error(`limits.${role} must be an integer from 1 to ${maxRoleLimit}.`);
         }
       }
     }
   }
-  if (values.lever !== undefined) rootPatch.lever = json(values.lever, "lever", isObject);
-  if (values.models !== undefined) {
-    rootPatch.models = json(values.models, "models", isObject);
+  const leverVal = str(values.lever);
+  if (leverVal !== undefined) rootPatch.lever = json(leverVal, "lever", isObject);
+  const modelsVal = str(values.models);
+  if (modelsVal !== undefined) {
+    rootPatch.models = json(modelsVal, "models", isObject);
     validateModels(rootPatch.models, true);
   }
-  if (values.efforts !== undefined) {
-    rootPatch.efforts = json(values.efforts, "efforts", isObject);
+  const effortsVal = str(values.efforts);
+  if (effortsVal !== undefined) {
+    rootPatch.efforts = json(effortsVal, "efforts", isObject);
     validateEfforts(rootPatch.efforts, true);
   }
   for (const name of ["limits", "lever", "models", "efforts"] as const) {
@@ -425,15 +453,16 @@ async function writeFactory(
       throw new Error(`--expected-${name} needs --${name}.`);
     }
     if (values[name] !== undefined) {
-      checkExpected(name, rootPatch[name], values[`expected-${name}`], current[name], operator);
+      checkExpected(name, rootPatch[name] as Record<string, unknown>, str(values[`expected-${name}`]), current[name], operator);
     }
   }
   if (values["expected-budget"] !== undefined && values.budget === undefined) {
     throw new Error("--expected-budget needs --budget.");
   }
-  if (values.budget !== undefined) {
-    rootPatch.budget = json(values.budget, "budget", isObject);
-    const expected = values["expected-budget"];
+  const budgetVal = str(values.budget);
+  if (budgetVal !== undefined) {
+    rootPatch.budget = json(budgetVal, "budget", isObject);
+    const expected = str(values["expected-budget"]);
     if (expected !== undefined) {
       if (expected !== "none" && (!/^\d+$/.test(expected) || !Number.isSafeInteger(Number(expected)))) {
         throw new Error("--expected-budget must be a positive integer or none.");
@@ -450,12 +479,13 @@ async function writeFactory(
       Object.keys(values).some((key) => !settingOptions.includes(key))) {
     throw new Error("A dashboard write without a task can set only the budget, the limits, the Lever ceilings, the models, or the efforts.");
   }
-  if (values.ignored !== undefined) rootPatch.ignored = json(values.ignored, "ignored", Array.isArray);
+  const ignoredVal = str(values.ignored);
+  if (ignoredVal !== undefined) rootPatch.ignored = json(ignoredVal, "ignored", Array.isArray);
   const sessions: SessionEntry[] = [];
   const launches = new Set<string>();
   const track: Track = (value, role, owner) => {
     const id = sessionID(value);
-    if (id) sessions.push({ id, role, ...owner, at: rootPatch.updated_at });
+    if (id) sessions.push({ id, role, ...owner, at: updatedAt });
   };
   if (values.session !== undefined) {
     if (!sessionID(values.session)) throw new Error("--session must be a Copilot session UUID.");
@@ -464,18 +494,21 @@ async function writeFactory(
   if (values.rule === undefined) {
     if (values.ran || values["rule-worker"] !== undefined) throw new Error("--ran and --rule-worker need --rule ID.");
   } else {
-    const changes: Record<string, any> = {};
-    if (values.ran) changes.last_run_at = rootPatch.updated_at;
-    if (values["rule-worker"] !== undefined) {
-      changes.worker = nullableObject(values["rule-worker"], "rule-worker");
-      if (changes.worker?.status === "running") launches.add(`rule:${values.rule}`);
+    const changes: Record<string, unknown> = {};
+    if (values.ran) changes.last_run_at = updatedAt;
+    const ruleWorkerVal = str(values["rule-worker"]);
+    let ruleWorkerObj: Record<string, unknown> | null = null;
+    if (ruleWorkerVal !== undefined) {
+      ruleWorkerObj = nullableObject(ruleWorkerVal, "rule-worker");
+      changes.worker = ruleWorkerObj;
+      if (ruleWorkerObj?.status === "running") launches.add(`rule:${values.rule}`);
     }
     if (!Object.keys(changes).length) throw new Error("--rule needs --ran or --rule-worker.");
-    const rules: Rule[] = rootPatch.rules ?? current.rules;
+    const rules: Rule[] = (rootPatch.rules as Rule[] | undefined) ?? current.rules;
     const rule = rules.find((item) => item.id === values.rule);
     if (!rule) throw new Error(`Unknown rule: ${values.rule}`);
     rootPatch.rules = rules.map((item) => (item === rule ? { ...rule, ...changes } : item));
-    track(changes.worker?.session, rule.kind === "improve" ? "improver" : "producer", { rule: rule.id });
+    track(ruleWorkerObj?.session, rule.kind === "improve" ? "improver" : "producer", { rule: rule.id });
   }
 
   let tasks: Task[] = Array.isArray(current.tasks) ? current.tasks : [];
@@ -499,33 +532,35 @@ async function writeFactory(
     if (Object.keys(values).some((key) => !["merge-task", "from", "updated-at"].includes(key))) {
       throw new Error("--merge-task takes only --from OTHER.");
     }
-    const merging = mergeTasks(tasks, values, rootPatch.updated_at);
+    const merging = mergeTasks(tasks, values, updatedAt);
     tasks = merging.tasks;
     events.push(...merging.events);
   } else if (values.from !== undefined) {
     throw new Error("--from needs --merge-task KEEP.");
   }
-  if (values.task !== undefined) {
+  const taskId = str(values.task);
+  if (taskId !== undefined) {
     if (inserting) {
       const matches = findArchived(await readArchive(directory, current.project), (restoring
-        ? { id: values.task }
-        : { id: values.task, issue: normalizedURL(values.issue), pr: normalizedURL(values.pr) }) as Parameters<typeof findArchived>[1]);
+        ? { id: taskId }
+        : { id: taskId, issue: normalizedURL(str(values.issue)), pr: normalizedURL(str(values.pr)) }) as Parameters<typeof findArchived>[1]);
       if (restoring) {
         archived = matches[0];
-        if (!archived) throw new Error(`Task ${values.task} is not in the archive.`);
+        if (!archived) throw new Error(`Task ${taskId} is not in the archive.`);
       } else if (matches.length) {
-        throw new Error(archivedMessage(values.task, matches));
+        throw new Error(archivedMessage(taskId, matches));
       } else {
         checkNotLinked(tasks, values);
       }
     }
-    const at = values["task-updated-at"] ?? now;
+    const at = str(values["task-updated-at"]) ?? now;
     const before = restoring ? archived!.task
       : addingTask ? newTask(values, at) : tasks.find((task) => task.id === values.task)!;
     const { task, patch } = applyTaskValues(before, values, at, operator, addingTask, track);
-    for (const [role, worker] of Object.entries<any>(patch.workers ?? {})) {
-      track(worker?.session, role, { task: task.id });
-      if (worker?.status === "running") launches.add(`${task.id}:${role}`);
+    for (const [role, worker] of Object.entries(isObject(patch.workers) ? patch.workers : {})) {
+      if (!isObject(worker)) continue;
+      track(worker.session, role, { task: task.id });
+      if (worker.status === "running") launches.add(`${task.id}:${role}`);
     }
     if (operator) {
       const id = randomUUID();
@@ -534,7 +569,7 @@ async function writeFactory(
       task.merge = null;
       task.next_action = "Read the dashboard feedback. Reconcile the workers. Then continue.";
     } else if (values["ack-feedback"] !== undefined) {
-      task.feedback!.acknowledged_id = values["ack-feedback"];
+      task.feedback!.acknowledged_id = String(values["ack-feedback"]);
     }
     tasks = inserting ? [...tasks, task] : tasks.map((item) => (item.id === task.id ? task : item));
     const from = addingTask ? null : before.state;
@@ -547,14 +582,15 @@ async function writeFactory(
   }
   const previous = current;
   current = merge(current, rootPatch);
-  for (const name of ["models", "efforts"] as const) {
-    if (current[name]) {
-      current[name] = Object.fromEntries(Object.entries<any>(current[name]!).filter(([, value]) => value !== null));
-    }
+  if (current.models) {
+    current.models = Object.fromEntries(Object.entries(current.models).filter(([, value]) => value !== null));
+  }
+  if (current.efforts) {
+    current.efforts = Object.fromEntries(Object.entries(current.efforts).filter(([, value]) => value !== null));
   }
   current.tasks = tasks;
   validate(current);
-  await locateSessions(file, current, previous, launches, rootPatch.updated_at, sessions, operator, track);
+  await locateSessions(file, current, previous, launches, updatedAt, sessions, operator, track);
   if (values.budget !== undefined) {
     events.push({ type: "budget.updated", data: { max_parallel_workers: current.budget!.max_parallel_workers } });
   }
@@ -594,9 +630,9 @@ async function writeFactory(
   await announce(file, source, events);
   if (archived) {
     try {
-      await removeArchived(directory, current.project, values.task);
+      await removeArchived(directory, current.project, taskId!);
     } catch (error) {
-      throw new Error(`Task ${values.task} is restored, but its archive copy was not removed: ${(error as Error).message}. The live task wins. Do not restore the task again.`);
+      throw new Error(`Task ${taskId} is restored, but its archive copy was not removed: ${(error as Error).message}. The live task wins. Do not restore the task again.`);
     }
   }
   return current;
@@ -1030,7 +1066,7 @@ A conflict is an error. The command never tries again.`);
   }
   try {
     const { source, ...writes } = values;
-    await update(file, writes, { source });
+    await update(file, writes, { source: str(source) });
   } catch (error) {
     console.error(`${file}: ${(error as Error).message}`);
     process.exitCode = 1;

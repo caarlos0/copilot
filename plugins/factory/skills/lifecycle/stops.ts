@@ -48,7 +48,7 @@ async function readStopEvents(file: string) {
   const resolved = new Set<string>();
   // Tracks stops whose task or cause task moved to resolved after the stop, for tasks later archived.
   const movedResolved = new Map<string, string>();
-  for (const event of await readEventLog<any>(file, ['"stop.', '"worker.result"', '"task.moved"'])) {
+  for (const event of await readEventLog(file, ['"stop.', '"worker.result"', '"task.moved"'])) {
     if (event?.type === "worker.result") {
       const role = typeof event.data?.role === "string" ? event.data.role : null;
       const outcome = typeof event.data?.outcome === "string" ? event.data.outcome : null;
@@ -86,10 +86,11 @@ async function readStopEvents(file: string) {
     const id = event?.data?.stop_id;
     if (typeof id !== "string" || !id) continue;
     if (event.type === "stop.recorded") {
+      const stopEvent: StopEvent = { at: event.at, task: event.task, data: event.data as Omit<Stop, "task"> };
       if (!stops.has(id)) {
-        stops.set(id, event);
+        stops.set(id, stopEvent);
       } else if (event.data.cause === "emit-refused" && resolved.has(id) && !dismissed.has(id)) {
-        stops.set(id, event);
+        stops.set(id, stopEvent);
         resolved.delete(id);
       }
     } else if (event.type === "stop.dismissed") {
@@ -244,7 +245,7 @@ export function detectStops(factory: Factory, events: BrokerEvent[], quiet: Quie
   const prompts = new Map<string, BrokerEvent[]>();
   for (const event of events) {
     const { session, kind, text } = event.data;
-    if (event.type !== "attention.requested" || !promptKinds.includes(kind) || typeof session !== "string" || typeof text !== "string") continue;
+    if (event.type !== "attention.requested" || typeof kind !== "string" || !promptKinds.includes(kind) || typeof session !== "string" || typeof text !== "string") continue;
     const key = [session, kind, text.slice(0, 120)].join("\0");
     const list = prompts.get(key) ?? [];
     const prev = list.at(-1);
@@ -257,7 +258,7 @@ export function detectStops(factory: Factory, events: BrokerEvent[], quiet: Quie
     const { session, kind, role: eventRole } = group[0].data;
     const owner = factory.tasks.flatMap((task) => Object.entries(task.workers ?? {}).map(([role, worker]) => ({ task: task.id, role, worker })))
       .find(({ worker }) => worker?.session === session);
-    const role = owner?.role ?? eventRole ?? null;
+    const role = owner?.role ?? (typeof eventRole === "string" ? eventRole : null);
     add({
       stop_id: stopId("repeated-permission", owner?.task ?? null, role, short(key)),
       cause: "repeated-permission",
@@ -277,12 +278,13 @@ export function detectStops(factory: Factory, events: BrokerEvent[], quiet: Quie
   for (const [task, group] of conflicts) {
     const heads = new Set(group.map((event) => event.data.head));
     if (heads.size < repeatedConflicts) continue;
-    const { head, role } = group[0].data;
+    const { head, role: eventRole } = group[0].data;
+    const role = typeof eventRole === "string" ? eventRole : null;
     add({
-      stop_id: stopId("repeated-conflict", task, role ?? null, String(head).slice(0, 12)),
+      stop_id: stopId("repeated-conflict", task, role, String(head).slice(0, 12)),
       cause: "repeated-conflict",
       task,
-      role: role ?? null,
+      role,
       class: "worker-fixable",
       detail: `The head was not rebased on ${heads.size} different heads.`,
       count: heads.size,

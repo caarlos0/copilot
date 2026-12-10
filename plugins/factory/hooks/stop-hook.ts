@@ -88,7 +88,7 @@ async function blockOnce(statePath: string, session: string | null, keys: string
 
 async function run() {
   const input = readHookInput() ?? {};
-  const file = factoryFile(input.cwd ?? process.cwd());
+  const file = factoryFile(typeof input.cwd === "string" ? input.cwd : process.cwd());
   if (!file || !isCoordinator(input) || !statSync(file, { throwIfNoEntry: false })) return;
   const factory: Factory = JSON.parse(readFileSync(file, "utf8"));
   const resolved = await resolveFactory(file);

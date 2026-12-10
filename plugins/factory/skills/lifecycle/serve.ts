@@ -68,7 +68,7 @@ type Directory = { configured: string; directory: string };
 type Entry = { file: string; target: string; tag: string; stamp: string };
 type Listing = Entry | { file: string; error: unknown };
 type Body = string | Buffer | object;
-type Json = Record<string, any>;
+type Json = Record<string, unknown>;
 type BriefDirEntryType = "file" | "dir" | "other";
 type BriefDirIndex = {
   dirPath: string;
@@ -876,7 +876,7 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   }
 
   // Reads a JSON POST body, at most 16 KiB.
-  async function readJSONBody(request: IncomingMessage): Promise<any> {
+  async function readJSONBody(request: IncomingMessage): Promise<unknown> {
     if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
       throw new HttpError(415, "State changes require application/json.");
     }
@@ -1112,8 +1112,10 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     const body = await readJSONBody(request);
     if (!isObject(body) ||
         Object.keys(body).some((key) => !["task", "state", "comment", "revision", "resolution"].includes(key)) ||
-        !["task", "state", "comment"].every((key) => typeof body[key] === "string" && body[key].trim()) ||
-        !Number.isSafeInteger(body.revision) || body.revision < 0) {
+        typeof body.task !== "string" || !body.task.trim() ||
+        typeof body.state !== "string" || !body.state.trim() ||
+        typeof body.comment !== "string" || !body.comment.trim() ||
+        typeof body.revision !== "number" || !Number.isSafeInteger(body.revision) || body.revision < 0) {
       throw new HttpError(400, "The request needs task, state, a comment that is not empty, and a task revision that is not negative.");
     }
     const data = await loadFactory(file);
@@ -1131,7 +1133,7 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   async function answerAttention(request: IncomingMessage, file: string | null) {
     const body = await readJSONBody(request);
     if (!isObject(body) || Object.keys(body).some((key) => !["id", "index"].includes(key)) ||
-        typeof body.id !== "string" || !Number.isSafeInteger(body.index) || body.index < 0) {
+        typeof body.id !== "string" || typeof body.index !== "number" || !Number.isSafeInteger(body.index) || body.index < 0) {
       throw new HttpError(400, "The request needs the id of the waiting item and an option index of 0 or more.");
     }
     const { target } = await factoryTag(file);
@@ -1157,12 +1159,16 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   async function decideImprove(request: IncomingMessage, file: string | null) {
     const body = await readJSONBody(request);
     if (!isObject(body) || Object.keys(body).some((key) => !["proposal_id", "decision", "note"].includes(key)) ||
-        typeof body.proposal_id !== "string" || !["accepted", "declined"].includes(body.decision) ||
+        typeof body.proposal_id !== "string" ||
+        (body.decision !== "accepted" && body.decision !== "declined") ||
         !(body.note === undefined || typeof body.note === "string")) {
       throw new HttpError(400, "The request needs proposal_id and decision (accepted or declined). The note is optional.");
     }
+    const proposalId = body.proposal_id;
+    const decision = body.decision;
+    const note = body.note;
     const { target } = await factoryTag(file);
-    const run = deciding.then(() => decideProposal(target, body.proposal_id, body.decision, body.note));
+    const run = deciding.then(() => decideProposal(target, proposalId, decision, note));
     deciding = run.catch(() => {});
     const result = await run;
     if (!result) throw new HttpError(404, "The proposal does not exist.");
@@ -1218,33 +1224,44 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
   // set holds only the sections the user changed; expected holds what the browser saw for each of them.
   async function setSettings(request: IncomingMessage, file: string | null) {
     const body = await readJSONBody(request);
-    const known = (value: any, keys: string[]) => isObject(value) && Object.keys(value).every((key) => keys.includes(key));
+    const known = (value: unknown, keys: string[]): value is Record<string, unknown> =>
+      isObject(value) && Object.keys(value).every((key) => keys.includes(key));
     const fields = {
       limits: ["investigation", "implementation"], lever: ["spend", "autonomy_cap"],
       models: [...modelRoles], efforts: [...modelRoles],
     };
-    const sections = isObject(body?.set) ? Object.keys(body.set) : [];
-    if (!known(body, ["set", "expected"]) || !known(body.expected, ["budget", ...Object.keys(fields)]) ||
-        !sections.length || !known(body.set, ["budget", ...Object.keys(fields)]) ||
-        sections.some((section) => !Object.hasOwn(body.expected, section)) ||
-        (sections.includes("budget") && !Number.isSafeInteger(body.set.budget)) ||
-        !(body.expected.budget === undefined || body.expected.budget === null || Number.isSafeInteger(body.expected.budget)) ||
-        Object.entries(fields).some(([section, keys]) => sections.includes(section) &&
-          !(known(body.set[section], keys) && known(body.expected[section], keys) &&
-            Object.keys(body.set[section]).length && Object.keys(body.set[section]).every((key) =>
-              Object.hasOwn(body.expected[section], key))))) {
+    const allSections = ["budget", ...Object.keys(fields)];
+    if (!known(body, ["set", "expected"]) || !known(body.expected, allSections) ||
+        !known(body.set, allSections)) {
+      throw new HttpError(400, "The request needs set (budget, limits, lever, models, or efforts values). It also needs expected, with the value that the browser saw for each field.");
+    }
+    const setObj = body.set;
+    const expectedObj = body.expected;
+    const sections = Object.keys(setObj);
+    if (!sections.length ||
+        sections.some((section) => !Object.hasOwn(expectedObj, section)) ||
+        (sections.includes("budget") && !Number.isSafeInteger(setObj.budget)) ||
+        !(expectedObj.budget === undefined || expectedObj.budget === null || Number.isSafeInteger(expectedObj.budget)) ||
+        Object.entries(fields).some(([section, keys]) => {
+          if (!sections.includes(section)) return false;
+          const sectionSet = setObj[section];
+          const sectionExpected = expectedObj[section];
+          return !(known(sectionSet, keys) && known(sectionExpected, keys) &&
+            Object.keys(sectionSet).length && Object.keys(sectionSet).every((key) =>
+              Object.hasOwn(sectionExpected, key)));
+        })) {
       throw new HttpError(400, "The request needs set (budget, limits, lever, models, or efforts values). It also needs expected, with the value that the browser saw for each field.");
     }
     await loadFactory(file);
     const values: Json = {};
     if (sections.includes("budget")) {
-      values.budget = JSON.stringify({ max_parallel_workers: body.set.budget });
-      values["expected-budget"] = body.expected.budget === null ? "none" : String(body.expected.budget);
+      values.budget = JSON.stringify({ max_parallel_workers: setObj.budget });
+      values["expected-budget"] = expectedObj.budget === null ? "none" : String(expectedObj.budget);
     }
     for (const section of Object.keys(fields)) {
       if (!sections.includes(section)) continue;
-      values[section] = JSON.stringify(body.set[section]);
-      values[`expected-${section}`] = JSON.stringify(body.expected[section]);
+      values[section] = JSON.stringify(setObj[section]);
+      values[`expected-${section}`] = JSON.stringify(expectedObj[section]);
     }
     return write(file, values);
   }

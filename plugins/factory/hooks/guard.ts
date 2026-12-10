@@ -355,13 +355,16 @@ function targets(tool: string, args: ToolArgs, cwd: string) {
 }
 
 type ToolArgs = { path?: unknown; paths?: unknown; command?: unknown };
-type Payload = { toolName?: string; toolArgs?: string | ToolArgs | null; cwd?: string };
+type Payload = { toolName?: unknown; toolArgs?: unknown; cwd?: unknown };
 
-function decide({ toolName = "", toolArgs, cwd = process.cwd() }: Payload, coordinator: boolean): Decision | null {
+function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coordinator: boolean): Decision | null {
+  const toolName = typeof rawToolName === "string" ? rawToolName : "";
+  const cwd = typeof rawCwd === "string" ? rawCwd : process.cwd();
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
     return { name: "no-subagents", reason: "The factory uses Rex workers. Never use subagents or workflows." };
   }
-  const args = typeof toolArgs === "string" ? JSON.parse(toolArgs) : (toolArgs ?? {});
+  const parsedArgs: unknown = typeof toolArgs === "string" ? JSON.parse(toolArgs) : (toolArgs ?? {});
+  const args: ToolArgs = parsedArgs && typeof parsedArgs === "object" ? (parsedArgs as ToolArgs) : {};
   if (toolName === "bash") {
     const script = String(args.command ?? "");
     const rules = coordinator ? BASH_RULES : WORKER_BASH_RULES;

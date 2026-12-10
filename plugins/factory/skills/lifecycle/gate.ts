@@ -8,7 +8,7 @@ import { stateFile } from "./state-dir.ts";
 // hook payload carries the same `sessionId`, so no launcher has to set a variable.
 // FACTORY_COORDINATOR=1 forces the hooks on and =0 forces them off.
 
-type HookInput = { sessionId?: string; session_id?: string; cwd?: string } | null | undefined;
+type HookInput = { sessionId?: unknown; session_id?: unknown; cwd?: unknown } | null | undefined;
 
 // "<owner.repo>-factory.json" from FACTORY_FILE, else from the origin remote of cwd.
 export function factoryFile(cwd: string, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -50,12 +50,15 @@ export function lockSession(lock: string): string | null {
   return lockOwner(lock).session;
 }
 
-export const hookSession = (input: HookInput) => input?.sessionId ?? input?.session_id ?? null;
+export const hookSession = (input: HookInput): string | null => {
+  const value = input?.sessionId ?? input?.session_id;
+  return typeof value === "string" ? value : null;
+};
 
-export function readHookInput(): Record<string, any> | null {
+export function readHookInput(): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(readFileSync(0, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : null;
+    const parsed: unknown = JSON.parse(readFileSync(0, "utf8"));
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -66,13 +69,28 @@ export function findWorkerBySession(
   sessionId: string,
 ): { role?: string; pane?: string; rule?: boolean } | null {
   try {
-    const factory = JSON.parse(read(file) ?? "null");
-    for (const task of factory?.tasks ?? []) {
-      for (const [role, worker] of Object.entries<any>(task?.workers ?? {})) {
-        if (worker?.session === sessionId) return { role, pane: worker.pane ?? undefined };
+    const factory: unknown = JSON.parse(read(file) ?? "null");
+    if (!factory || typeof factory !== "object") return null;
+    const record = factory as Record<string, unknown>;
+    const tasks = Array.isArray(record.tasks) ? record.tasks : [];
+    for (const task of tasks) {
+      if (!task || typeof task !== "object") continue;
+      const workers = (task as Record<string, unknown>).workers;
+      if (!workers || typeof workers !== "object") continue;
+      for (const [role, worker] of Object.entries(workers as Record<string, unknown>)) {
+        if (!worker || typeof worker !== "object") continue;
+        const workerRecord = worker as Record<string, unknown>;
+        if (workerRecord.session === sessionId) {
+          return { role, pane: typeof workerRecord.pane === "string" ? workerRecord.pane : undefined };
+        }
       }
     }
-    if ((factory?.rules ?? []).some((rule: { worker?: { session?: unknown } }) => rule?.worker?.session === sessionId)) {
+    const rules = Array.isArray(record.rules) ? record.rules : [];
+    if (rules.some((rule) => {
+      if (!rule || typeof rule !== "object") return false;
+      const worker = (rule as Record<string, unknown>).worker;
+      return Boolean(worker && typeof worker === "object" && (worker as Record<string, unknown>).session === sessionId);
+    })) {
       return { rule: true };
     }
   } catch {}
@@ -97,7 +115,8 @@ export function isCoordinator(input: HookInput, env: NodeJS.ProcessEnv = process
   if (env.FACTORY_COORDINATOR === "0") return false;
   if (env.FACTORY_COORDINATOR === "1") return true;
   const sessionId = hookSession(input);
-  return sessionId !== null && isCoordinatorForFile(factoryFile(input?.cwd ?? process.cwd(), env), sessionId, env);
+  const cwd = typeof input?.cwd === "string" ? input.cwd : process.cwd();
+  return sessionId !== null && isCoordinatorForFile(factoryFile(cwd, env), sessionId, env);
 }
 
 // True when the session belongs to a factory worker: launcher env vars (which
@@ -108,7 +127,8 @@ export function isWorker(input: HookInput, env: NodeJS.ProcessEnv = process.env)
   if (env.FACTORY_TASK || env.FACTORY_ROLE) return true;
   const sessionId = hookSession(input);
   if (typeof sessionId !== "string" || !sessionId) return false;
-  const file = factoryFile(input?.cwd ?? process.cwd(), env);
+  const cwd = typeof input?.cwd === "string" ? input.cwd : process.cwd();
+  const file = factoryFile(cwd, env);
   return file ? findWorkerBySession(file, sessionId) !== null : false;
 }
 
