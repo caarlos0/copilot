@@ -271,7 +271,7 @@ test("brief CLI handles dry-run, writes artifacts, quotes spaces/apostrophes, an
   assert.match(overwrite.stdout + overwrite.stderr, /active/i);
 });
 
-test("PR implementation briefs select /pr auto vs /pr agentmerge and validator accepts legacy pr-watch briefs", () => {
+test("PR implementation briefs select /pr auto vs /pr agentmerge and reject pr-watch fallbacks", () => {
   const factoryFile = "/tmp/state/acme.proj-factory.json";
   const pr = "https://github.com/acme/proj/pull/42";
   const paths = artifactPaths(factoryFile, "fix-login", "implementation");
@@ -307,7 +307,7 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and validator a
     pr,
   };
 
-  // L2 / merge: false -> /pr auto, no /pr agentmerge, no default Watcher command
+  // L2 / merge: false -> /pr auto, no /pr agentmerge, no pr-watch fallback
   const l2Brief = renderBrief({
     ...baseCtx,
     input: {
@@ -318,10 +318,12 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and validator a
   assert.match(l2Brief, /PR loop command: `\/pr auto`/);
   assert.doesNotMatch(l2Brief, /\/pr agentmerge/);
   assert.doesNotMatch(l2Brief, /Watcher command:/);
-  assert.match(l2Brief, /Fallback only if `\/pr auto` is unavailable:.*pr-watch.*--role implementation/);
+  assert.doesNotMatch(l2Brief, /Fallback only if/);
+  assert.match(l2Brief, /Never watch CI or run a substitute watcher \(`gh pr checks --watch`, `gh run watch`, `gh event listen`, `gh wait`, `factory\.mjs pr-watch`, or polling\)/);
+  assert.match(l2Brief, /pr\.merged/);
   assert.doesNotThrow(() => validateBriefContent(l2Brief, expected));
 
-  // L3/L4 / merge: true -> /pr agentmerge, no /pr auto
+  // L3/L4 / merge: true -> /pr agentmerge, no /pr auto, no pr-watch fallback
   const l4Brief = renderBrief({
     ...baseCtx,
     input: {
@@ -333,17 +335,46 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and validator a
   assert.match(l4Brief, /autonomy-dial.*may_merge/);
   assert.doesNotMatch(l4Brief, /\/pr auto/);
   assert.doesNotMatch(l4Brief, /Watcher command:/);
-  assert.match(l4Brief, /Fallback only if `\/pr agentmerge` is unavailable:.*pr-watch.*--role implementation/);
+  assert.doesNotMatch(l4Brief, /Fallback only if/);
   assert.doesNotThrow(() => validateBriefContent(l4Brief, expected));
 
-  // Legacy pr-watch brief (no /pr auto or /pr agentmerge) remains valid for resume/launch
-  const legacyBrief = l2Brief
-    .replaceAll("/pr auto", "pr-watch")
-    .replaceAll("native `/pr` loop", "legacy watcher");
-  assert.doesNotMatch(legacyBrief, /\/pr auto|\/pr agentmerge/);
-  assert.doesNotThrow(() => validateBriefContent(legacyBrief, expected));
+  // Issue task before PR exists (pr: null, issue: "#42") still gets PR monitoring + pr.merged
+  const issueOnlyBrief = renderBrief({
+    ...baseCtx,
+    pr: null,
+    issue: "#42",
+    input: {
+      ...baseInput,
+      authority: { level: "L2", permissions: { merge: false, open_pr: true } },
+    },
+  });
+  assert.match(issueOnlyBrief, /PR loop command: `\/pr auto`/);
+  assert.match(issueOnlyBrief, /pr\.merged/);
+  assert.doesNotThrow(() =>
+    validateBriefContent(issueOnlyBrief, { ...expected, pr: null, issue: "#42", openPr: true }),
+  );
 
-  // Brief with none of /pr auto, /pr agentmerge, or pr-watch is rejected
-  const brokenBrief = legacyBrief.replaceAll("pr-watch", "sleep 60");
-  assert.throws(() => validateBriefContent(brokenBrief, expected), /\/pr auto, \/pr agentmerge, or pr-watch/);
+  // Watcher-only / legacy pr-watch implementation brief is rejected
+  const legacyBrief = l2Brief
+    .replaceAll("PR loop command: `/pr auto`", "Watcher command: `node factory.mjs pr-watch --role implementation`")
+    .replaceAll("/pr auto", "pr-watch");
+  assert.throws(() => validateBriefContent(legacyBrief, expected), /\/pr auto or \/pr agentmerge/);
+
+  // Fallback pr-watch line in an implementation brief is rejected
+  const fallbackBrief = `${l2Brief}\nFallback only if \`/pr auto\` is unavailable: \`node factory.mjs pr-watch 42 --role implementation\`\n`;
+  assert.throws(() => validateBriefContent(fallbackBrief, expected), /pr-watch/);
+
+  // Review brief posts directly to GitHub PR without nudging implementer/coordinator and re-arms with --head
+  const reviewPaths = artifactPaths(factoryFile, "fix-login", "review");
+  const reviewBrief = renderBrief({
+    ...baseCtx,
+    role: "review",
+    briefPath: reviewPaths.brief,
+    resultPath: reviewPaths.result,
+    resultName: reviewPaths.resultName,
+    input: { ...baseInput, skills: ["cross-model-review"] },
+  });
+  assert.match(reviewBrief, /Post actionable findings directly as GitHub PR review feedback/);
+  assert.match(reviewBrief, /Never message, nudge, or relay review findings to the implementer or coordinator/);
+  assert.match(reviewBrief, /--head <reviewed-sha>/);
 });

@@ -94,13 +94,21 @@ and `--split=right` placement.
 - **Implementation:** runs in its own task worktree (never the primary
   checkout). Updates from `main` before reporting and when `main` moves
   (`git rebase main` without a PR; `git merge main` and push with a PR;
-  never use `git stash`). Commits and pushes its task branch itself. Keep its
-  pane open until the task is `resolved` or the user asks to close it.
+  never use `git stash`). Commits and pushes its task branch itself. For PR
+  tasks, runs only `/pr auto` (or `/pr agentmerge` when authorized) and never
+  watches CI or runs `pr-watch` (enforced by the `impl-no-pr-watch` guard).
+  Keep its pane open until the task is `resolved` or the user asks to close it.
 - **Review (`coding:caarlos0` + `cross-model-review`):** read-only, governed by
   resolved spend (standard: on request; high: one precision reviewer; max or
   requested: panel). Launched beside the implementation worker with
-  `--split=right` (or in its own tab for external PRs). Keep its pane open
-  until `resolved`.
+  `--split=right` (or in its own tab for external PRs). For PR tasks, posts
+  findings directly as GitHub PR review feedback without messaging or nudging
+  the implementation worker or coordinator, then watches for head/state changes
+  with `factory.mjs pr-watch PR --role review --head <reviewed-sha>` in an
+  attached async bash shell. PR review findings keep the task in `review`
+  (clearing `reviewed_head` and `merge`) while `/pr` addresses the review and
+  pushes a new head; local-only tasks (no PR) still return to `implementation`
+  on findings. Keep its pane open until `resolved`.
 
 ### Never park a worker-fixable task
 

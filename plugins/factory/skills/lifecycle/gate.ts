@@ -132,6 +132,16 @@ export function isWorker(input: HookInput, env: NodeJS.ProcessEnv = process.env)
   return file ? findWorkerBySession(file, sessionId) !== null : false;
 }
 
+export function workerRole(input: HookInput, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.FACTORY_COORDINATOR === "0") return null;
+  if (env.FACTORY_ROLE) return env.FACTORY_ROLE;
+  const sessionId = hookSession(input);
+  if (typeof sessionId !== "string" || !sessionId) return null;
+  const cwd = typeof input?.cwd === "string" ? input.cwd : process.cwd();
+  const file = factoryFile(cwd, env);
+  return file ? (findWorkerBySession(file, sessionId)?.role ?? null) : null;
+}
+
 // Why the hooks would not run for the session that runs the caller, or null.
 // Only a factory with an owner lock can report this. COPILOT_AGENT_SESSION_ID is
 // the caller's session in the agent's shell.

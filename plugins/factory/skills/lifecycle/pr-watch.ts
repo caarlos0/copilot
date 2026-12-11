@@ -1,108 +1,63 @@
 #!/usr/bin/env node
-// Watches one pull request with one GraphQL call per tick (one more per extra
-// page of 100 checks or review threads) and exits on the first typed event.
-// Where `gh event listen` works, a listener only wakes the next tick; the
-// classification is the same either way. Dependency-free; talks to GitHub only
-// through `gh`.
+// Watches one pull request for review (head or terminal state changes) using
+// `gh event listen` and one minimal GraphQL head/state lookup per wake.
+// Dependency-free; talks to GitHub only through `gh`.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { parseArgs, promisify } from "node:util";
 
 const run = promisify(execFile);
 
-type Mode = "implementation" | "review" | "merge";
-type Options = { pr: string | null; repo: string | null; mode: Mode; interval: number; timeout: number | null };
+type Mode = "review" | "merge";
+type Options = { pr: string | null; repo: string | null; mode: Mode; head: string | null; timeout: number | null };
 type Target = { host: string; owner: string; repo: string; number: number; url: string };
-type Node = {
-  __typename: string;
-  name?: string;
-  context?: string;
-  status?: string;
-  conclusion?: string;
-  state?: string;
-  isRequired: boolean;
-};
-type ChecksSummary = { state: string; failed: string[]; cancelled: string[] };
-type Review = { decision: string | null; latest: { id: string; state: string } | null; unresolved: number };
 type Snapshot = {
   state: string;
   merged: boolean;
   mergeCommit: string | null;
   head: string;
-  base: string;
-  draft: boolean;
-  mergeable: string;
-  mergeState: string;
-  review: Review;
-  checks: ChecksSummary;
 };
 type Limit = { cost: number; remaining: number; resetAt: string };
 type Event = { event: string; [key: string]: unknown };
 
-const USAGE = `Usage: node factory.mjs pr-watch [PR] [--repo OWNER/REPO] [--role implementation|review] [--merge] [--interval S] [--timeout S]
+const USAGE = `Usage: node factory.mjs pr-watch [PR] [--repo OWNER/REPO] [--role review] [--head SHA] [--merge] [--timeout S]
 
-Watch a pull request. Print one JSON line at the first event.
+Watch a pull request for review via "gh event listen". Print one JSON line at the first event.
 
   PR               number or URL. Default: the PR of the current branch
   --repo, -R REPO  repository, OWNER/REPO (the command also reads GH_REPO)
-  --role ROLE      implementation (default) or review.
-                   implementation reports checks, review, conflict, head, draft,
-                   base, merged, or closed.
-                   review reports only head, merged, or closed
+  --role ROLE      review (default). Implementation workers must use /pr auto
+                   or /pr agentmerge instead of pr-watch
+  --head SHA       last reviewed head SHA; exits immediately if the live head
+                   already differs so pushes between review and re-arm are not missed
   --merge          report only merged or closed (cannot be used with --role)
-  --interval S     seconds between checks. Default 30, minimum 15
-                   (PR_WATCH_MIN_INTERVAL changes the minimum). The command
-                   uses it only when "gh event listen" is not available
   --timeout S      after S seconds, print a timeout event and exit 0
   -h, --help       print this help
 
-Events: merged, closed, checks (a required check failed, was cancelled, or all
-passed), head, review, conflict, draft, base, timeout, rate_limited, error.
+Events: head, merged, closed, timeout, rate_limited, error.
 Exit codes: 0 event, 1 error, 2 usage, 3 rate limited (retry_at in the JSON).
-The next check retries a transient failure (HTTP 502/503/504, connection reset,
-timeout, EOF). The fifth failure in a row is an error.
-If the PR is already merged or closed, or (in implementation mode) a required
-check failed, the command exits at once.
-On github.com, "gh event listen" (preview) starts each check. It replaces the
-interval, with a safety check every 5 minutes. If "gh event listen" fails, the
-command polls on the interval.`;
+The next check retries a transient GraphQL failure (HTTP 502/503/504, connection
+reset, timeout, EOF). The fifth failure in a row is an error.
+If the PR is already merged or closed, or differs from --head in review mode,
+the command exits at once.
+Requires "gh event listen" on github.com; never falls back to interval polling.`;
 
-// Both connections are paged. The first call has no cursors; a PR with 100 items
-// or fewer needs no other call.
-const QUERY = `query($owner: String!, $repo: String!, $number: Int!, $threadsAfter: String, $contextsAfter: String) {
+const QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      state merged mergeCommit { oid } headRefOid baseRefOid isDraft
-      mergeable mergeStateStatus reviewDecision
-      reviews(last: 1) { nodes { id state } }
-      reviewThreads(first: 100, after: $threadsAfter) { pageInfo { hasNextPage endCursor } nodes { isResolved } }
-      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $contextsAfter) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          __typename
-          ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) }
-          ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
-        }
-      } } } } }
+      state merged mergeCommit { oid } headRefOid
     }
   }
 }`;
 
-const FAILED = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
 const RATE_LIMIT = /rate limit|abuse detection|HTTP 429|RATE_LIMITED/i;
 const TRANSIENT = /HTTP 50[234]\b|bad gateway|service unavailable|gateway time-?out|ECONNRESET|connection reset|ETIMEDOUT|timed? ?out|\bEOF\b/i;
 const MAX_TRANSIENT = 5;
 const RETRY_AFTER = 5 * 60;
 const SAFETY_CHECK = 5 * 60 * 1000;
+const DEFAULT_TRANSIENT_RETRY_MS = 5000;
 const eventTypes = (types: string[]) => types.map((type) => `com.github.pull_request.${type}`).join(",");
 const EVENTS_BY_MODE: Record<Mode, string> = {
-  implementation: eventTypes([
-    "review.submitted.v1",
-    "state.changed.v1",
-    "head.changed.v1",
-    "merge_conflict.v1",
-    "check_suite.status.changed.v1",
-  ]),
   review: eventTypes(["head.changed.v1", "state.changed.v1"]),
   merge: eventTypes(["state.changed.v1"]),
 };
@@ -113,14 +68,13 @@ function usageError(message: string): never {
 }
 
 function parseOptions(argv: string[]): Options {
-  const opts: Options = { pr: null, repo: null, mode: "implementation", interval: 30, timeout: null };
+  const opts: Options = { pr: null, repo: null, mode: "review", head: null, timeout: null };
   let merge = false;
-  let role: "implementation" | "review" | null = null;
-  const minimum = process.env.PR_WATCH_MIN_INTERVAL === undefined ? 15 : Number(process.env.PR_WATCH_MIN_INTERVAL);
-  const number = (flag: string, value: string | boolean | undefined, min: number) => {
+  let role: "review" | null = null;
+  const number = (flag: string, value: string | boolean | undefined) => {
     const n = Number(value);
-    if (typeof value !== "string" || !Number.isFinite(n) || n <= 0 || n < min) {
-      usageError(`${flag} needs a number of seconds${min > 0 ? ` of at least ${min}` : " greater than 0"}`);
+    if (typeof value !== "string" || !Number.isFinite(n) || n <= 0) {
+      usageError(`${flag} needs a number of seconds greater than 0`);
     }
     return n;
   };
@@ -133,8 +87,8 @@ function parseOptions(argv: string[]): Options {
       help: { type: "boolean", short: "h" },
       merge: { type: "boolean" },
       role: { type: "string" },
+      head: { type: "string" },
       repo: { type: "string", short: "R" },
-      interval: { type: "string" },
       timeout: { type: "string" },
     },
   });
@@ -148,7 +102,7 @@ function parseOptions(argv: string[]): Options {
       continue;
     }
     const { name, rawName, value } = token;
-    const known = ["help", "merge", "role", "repo", "interval", "timeout"].includes(name);
+    const known = ["help", "merge", "role", "head", "repo", "timeout"].includes(name);
     const boolean = name === "help" || name === "merge";
     if (!known || (boolean && token.inlineValue)) usageError(`unknown flag ${rawName}${token.inlineValue ? `=${value}` : ""}`);
     if (name === "help") {
@@ -156,16 +110,21 @@ function parseOptions(argv: string[]): Options {
       process.exit(0);
     } else if (name === "merge") merge = true;
     else if (name === "role") {
-      if (value !== "implementation" && value !== "review") usageError(`${rawName} must be implementation or review`);
+      if (value === "implementation") {
+        usageError("--role implementation is not supported; implementation workers must run /pr auto or /pr agentmerge instead of pr-watch");
+      }
+      if (value !== "review") usageError(`${rawName} must be review`);
       role = value;
+    } else if (name === "head") {
+      if (typeof value !== "string" || !value.trim()) usageError(`${rawName} needs a commit SHA`);
+      opts.head = value.trim();
     } else if (name === "repo") {
       if (typeof value !== "string" || !value) usageError(`${rawName} needs OWNER/REPO`);
       opts.repo = value;
-    } else if (name === "interval") opts.interval = number(rawName, value, minimum);
-    else opts.timeout = number(rawName, value, 0);
+    } else opts.timeout = number(rawName, value);
   }
   if (merge && role !== null) usageError("--merge cannot be used with --role");
-  opts.mode = merge ? "merge" : (role ?? "implementation");
+  opts.mode = merge ? "merge" : (role ?? "review");
   return opts;
 }
 
@@ -207,140 +166,43 @@ async function resolve({ pr, repo }: Options): Promise<Target> {
   return { host: hostname, owner, repo: name, number, url };
 }
 
-function checkState(node: Node) {
-  if (node.__typename === "CheckRun") {
-    if (node.status !== "COMPLETED") return "pending";
-    if (node.conclusion === "SUCCESS") return "passed";
-    if (FAILED.has(node.conclusion as string)) return "failed";
-    return node.conclusion === "CANCELLED" ? "cancelled" : "other";
-  }
-  if (node.state === "SUCCESS") return "passed";
-  return FAILED.has(node.state as string) ? "failed" : "pending";
-}
-
-// Only required checks count. An empty required set is "none", never "passed".
-function summarizeChecks(contexts: Node[]): ChecksSummary {
-  const required = contexts
-    .filter((node) => node.isRequired)
-    .map((node) => ({ name: (node.name ?? node.context) as string, state: checkState(node) }));
-  const names = (state: string) => required.filter((check) => check.state === state).map((check) => check.name);
-  const failed = names("failed");
-  const cancelled = names("cancelled");
-  let state = "passed";
-  if (required.length === 0) state = "none";
-  else if (failed.length) state = "failed";
-  else if (cancelled.length) state = "cancelled";
-  else if (names("pending").length) state = "pending";
-  else if (required.some((check) => check.state === "other")) state = "other";
-  return { state, failed, cancelled };
-}
-
-type PullRequestPage = {
+type PullRequestData = {
   state: string;
   merged: boolean;
   mergeCommit: { oid: string } | null;
   headRefOid: string;
-  baseRefOid: string;
-  isDraft: boolean;
-  mergeable: string;
-  mergeStateStatus: string;
-  reviewDecision: string | null;
-  reviews: { nodes: { id: string; state: string }[] };
-  reviewThreads: { nodes: { isResolved: boolean }[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
-  commits: {
-    nodes: {
-      commit?: {
-        statusCheckRollup?: {
-          contexts?: { nodes: Node[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
-        } | null;
-      };
-    }[];
-  };
 };
 
-// Follows both cursors until neither connection has another page. A finished
-// connection keeps its last cursor and returns an empty page. A failed page
-// throws, so a partial list is never summarized.
-async function fetchPages(target: Target) {
-  let first: PullRequestPage | null = null;
-  let threads: { isResolved: boolean }[] = [];
-  let contexts: Node[] = [];
-  let threadsAfter: string | null = null;
-  let contextsAfter: string | null = null;
-  for (;;) {
-    const out = await gh([
-      "api", "graphql", "--hostname", target.host,
-      "-f", `query=${QUERY}`, "-f", `owner=${target.owner}`, "-f", `repo=${target.repo}`, "-F", `number=${target.number}`,
-      ...(threadsAfter ? ["-f", `threadsAfter=${threadsAfter}`] : []),
-      ...(contextsAfter ? ["-f", `contextsAfter=${contextsAfter}`] : []),
-    ]);
-    const { data } = JSON.parse(out) as { data: { repository: { pullRequest: PullRequestPage }; rateLimit: Limit } };
-    const pr = data.repository.pullRequest;
-    first ??= pr;
-    if (pr.headRefOid !== first.headRefOid) throw new Transient("head changed while paging");
-    const rollup = pr.commits.nodes[0]?.commit?.statusCheckRollup?.contexts;
-    threads = threads.concat(pr.reviewThreads.nodes);
-    contexts = contexts.concat(rollup?.nodes ?? []);
-    if (!pr.reviewThreads.pageInfo.hasNextPage && !rollup?.pageInfo.hasNextPage) {
-      return { pr: first, limit: data.rateLimit, threads, contexts };
-    }
-    threadsAfter = pr.reviewThreads.pageInfo.endCursor;
-    contextsAfter = rollup?.pageInfo.endCursor ?? null;
-  }
-}
-
 async function fetchSnapshot(target: Target): Promise<{ snapshot: Snapshot; limit: Limit }> {
-  const { pr, limit, threads, contexts } = await fetchPages(target);
-  const review = pr.reviews.nodes[0];
+  const out = await gh([
+    "api", "graphql", "--hostname", target.host,
+    "-f", `query=${QUERY}`, "-f", `owner=${target.owner}`, "-f", `repo=${target.repo}`, "-F", `number=${target.number}`,
+  ]);
+  const { data } = JSON.parse(out) as { data: { repository: { pullRequest: PullRequestData }; rateLimit: Limit } };
+  const pr = data.repository.pullRequest;
   return {
     snapshot: {
       state: pr.state,
       merged: pr.merged,
       mergeCommit: pr.mergeCommit?.oid ?? null,
       head: pr.headRefOid,
-      base: pr.baseRefOid,
-      draft: pr.isDraft,
-      mergeable: pr.mergeable,
-      mergeState: pr.mergeStateStatus,
-      review: {
-        decision: pr.reviewDecision,
-        latest: review ? { id: review.id, state: review.state } : null,
-        unresolved: threads.filter((thread) => !thread.isResolved).length,
-      },
-      checks: summarizeChecks(contexts),
     },
-    limit,
+    limit: data.rateLimit,
   };
 }
 
-// Compares a tick with the startup snapshot. Terminal states win, then a failed
-// required check, then the rest. Noise (updatedAt, title, body, labels,
-// comments, non-required checks) is not in the snapshot, so it never wakes.
 function detect(base: Snapshot, now: Snapshot, mode: Mode): Event | null {
   if (now.state === "MERGED") return { event: "merged" };
   if (now.state === "CLOSED") return { event: "closed" };
   if (mode === "merge") return null;
-  if (mode === "review") return now.head !== base.head ? { event: "head", previous_head: base.head } : null;
-  if (now.checks.state === "failed" && base.checks.state !== "failed") return { event: "checks" };
-  if (now.head !== base.head) return { event: "head", previous_head: base.head };
-  if (now.checks.state === "cancelled" && base.checks.state !== "cancelled") return { event: "checks" };
-  const a = base.review;
-  const b = now.review;
-  if (a.decision !== b.decision || a.latest?.id !== b.latest?.id || a.latest?.state !== b.latest?.state || a.unresolved !== b.unresolved) {
-    return { event: "review" };
-  }
-  if (now.mergeable !== "UNKNOWN" && now.mergeable !== base.mergeable) return { event: "conflict" };
-  if (now.draft !== base.draft) return { event: "draft" };
-  if (now.base !== base.base) return { event: "base", previous_base: base.base };
-  if (now.checks.state === "passed" && base.checks.state !== "passed") return { event: "checks" };
-  return null;
+  return now.head !== base.head ? { event: "head", previous_head: base.head } : null;
 }
 
-// A PR that is already terminal or has a failed required check (in
-// implementation mode) is not a wait.
-function startupEvent(snapshot: Snapshot, mode: Mode): Event | null {
+function startupEvent(snapshot: Snapshot, mode: Mode, expectedHead: string | null): Event | null {
   if (snapshot.state === "MERGED" || snapshot.state === "CLOSED") return detect(snapshot, snapshot, mode);
-  if (mode === "implementation" && snapshot.checks.state === "failed") return { event: "checks" };
+  if (mode === "review" && expectedHead !== null && snapshot.head !== expectedHead) {
+    return { event: "head", previous_head: expectedHead };
+  }
   return null;
 }
 
@@ -351,9 +213,6 @@ function report(target: Target | null, snapshot: Snapshot | null, extra: Event) 
     url: target?.url ?? null,
     head: snapshot?.head ?? null,
     state: snapshot?.state ?? null,
-    checks: snapshot ? { state: snapshot.checks.state, failed: snapshot.checks.failed, cancelled: snapshot.checks.cancelled } : null,
-    review: snapshot ? { decision: snapshot.review.decision, latest: snapshot.review.latest } : null,
-    mergeable: snapshot?.mergeable ?? null,
     at: new Date().toISOString(),
   };
   if (extra.event === "merged") out.merge_commit = snapshot?.mergeCommit;
@@ -367,7 +226,7 @@ function sleep(ms: number) {
 
 // One `gh event listen --follow` child, used only as a wake-up signal: events
 // are not replayed, so the caller reads the PR once attached and after each wake.
-// The child ending for any reason means the feature is unavailable or broken.
+// The child ending for any reason means the stream is unavailable.
 class Listener {
   alive = true;
   attached = false;
@@ -423,11 +282,14 @@ class Listener {
 
 async function watch(opts: Options) {
   const deadline = opts.timeout === null ? Infinity : Date.now() + opts.timeout * 1000;
+  const rawRetry = process.env.PR_WATCH_RETRY_MS;
+  const transientRetryMs = rawRetry !== undefined && Number.isFinite(Number(rawRetry)) && Number(rawRetry) >= 0
+    ? Number(rawRetry)
+    : DEFAULT_TRANSIENT_RETRY_MS;
   let target: Target | null = null;
   let base: Snapshot | null = null;
   let last: Snapshot | null = null;
   let failures = 0;
-  // undefined: not tried; null: unavailable, poll.
   let listener: Listener | null | undefined;
   try {
     for (;;) {
@@ -451,9 +313,8 @@ async function watch(opts: Options) {
         let event: Event | null;
         if (base === null) {
           base = snapshot;
-          event = startupEvent(snapshot, opts.mode);
+          event = startupEvent(snapshot, opts.mode, opts.head);
         } else {
-          if (base.mergeable === "UNKNOWN") base.mergeable = snapshot.mergeable;
           event = detect(base, snapshot, opts.mode);
         }
         if (event) return report(target, snapshot, event);
@@ -463,14 +324,20 @@ async function watch(opts: Options) {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return report(target, last, { event: "timeout", timeout: true });
-      if (listener && !listener.alive) {
-        process.stderr.write(`pr-watch: gh event listen is unavailable, polling: ${listener.error.split("\n")[0]}\n`);
-        listener = null;
+      if (!listener) {
+        throw new Error(`gh event listen requires github.com (got ${target?.host ?? "unknown host"})`);
       }
-      // After a transient failure, retry on the interval rather than wait for an event.
-      if (listener && failures === 0) await listener.wait(Math.min(SAFETY_CHECK, remaining));
-      // Jitter keeps several lanes from hitting GitHub on the same second.
-      else await sleep(Math.min(opts.interval * 1000 * (0.9 + Math.random() * 0.2), remaining));
+      if (!listener.alive) {
+        throw new Error(`gh event listen is unavailable: ${listener.error.split("\n")[0] || "exited"}`);
+      }
+      if (failures > 0) {
+        await sleep(Math.min(transientRetryMs, remaining));
+      } else {
+        await listener.wait(Math.min(SAFETY_CHECK, remaining));
+        if (!listener.alive) {
+          throw new Error(`gh event listen exited: ${listener.error.split("\n")[0] || "unavailable"}`);
+        }
+      }
     }
   } finally {
     listener?.stop();

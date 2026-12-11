@@ -414,3 +414,95 @@ test("guard applies only no-relative-escape to factory workers and skips unrelat
   assert.equal(callHook({}, { ...escapeBash, sessionId: "unrelated-session" }), null);
   assert.equal(callHook({}, escapeBash), null);
 });
+
+test("impl-no-pr-watch denies CI/PR watch commands for implementation workers only", () => {
+  const file = join(scratch, "impl-watch-factory.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      tasks: [
+        {
+          id: "t1",
+          workers: {
+            implementation: { session: "impl-session-1" },
+            review: { session: "review-session-1" },
+          },
+        },
+      ],
+    }),
+  );
+  const implEnv = { FACTORY_TASK: "t1", FACTORY_ROLE: "implementation" };
+  const reviewEnv = { FACTORY_TASK: "t1", FACTORY_ROLE: "review" };
+
+  const deniedCommands = [
+    "gh pr checks --watch",
+    "gh pr checks 42 --watch --fail-fast",
+    "gh pr checks -w 42",
+    "gh pr checks -wf 42",
+    "gh pr checks --watch=true 42",
+    "gh run watch 12345",
+    "gh event listen --follow --resource https://github.com/o/r/pull/42",
+    "gh wait 42",
+    "node /abs/path/to/factory.mjs pr-watch 42",
+    "node /abs/path/to/factory.mjs pr-watch 42 --role implementation",
+    "bun factory.mjs pr-watch 42",
+    "env -u FOO GH_REPO=o/r gh run watch 123",
+    "sh -c 'gh pr checks --watch 42'",
+    "git status && gh pr checks --watch 42",
+  ];
+  for (const command of deniedCommands) {
+    denied(runWith(implEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), "impl-no-pr-watch");
+  }
+
+  const allowedImplCommands = [
+    "gh pr view 42 --json state,headRefOid",
+    "gh pr checks 42",
+    "gh pr checks --watch=false 42",
+    "gh pr checks -R owner/watch 42",
+    "gh pr checks -Rowner/watch 42",
+    'gh pr create --title "watch" --body "never run gh pr checks --watch"',
+    'node -e "console.log(\'factory.mjs pr-watch\')"',
+    "git status",
+  ];
+  for (const command of allowedImplCommands) {
+    assert.equal(runWith(implEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), null, command);
+  }
+
+  // Review workers are still allowed to run pr-watch and gh event listen.
+  for (const command of [
+    "node /abs/path/to/factory.mjs pr-watch 42 --role review",
+    "gh event listen --follow --resource https://github.com/o/r/pull/42",
+  ]) {
+    assert.equal(runWith(reviewEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), null, command);
+  }
+
+  // Session-registry fallback resolves role without FACTORY_ROLE env var.
+  const registryEnv = { FACTORY_FILE: file };
+  denied(
+    runWith(registryEnv, {
+      toolName: "bash",
+      toolArgs: { command: "gh pr checks --watch 42" },
+      cwd: worktree,
+      sessionId: "impl-session-1",
+    }),
+    "impl-no-pr-watch",
+  );
+  assert.equal(
+    runWith(registryEnv, {
+      toolName: "bash",
+      toolArgs: { command: "node /abs/factory.mjs pr-watch 42 --role review" },
+      cwd: worktree,
+      sessionId: "review-session-1",
+    }),
+    null,
+  );
+
+  // FACTORY_COORDINATOR=0 disables the guard for implementation workers too.
+  assert.equal(
+    runWith(
+      { ...implEnv, FACTORY_COORDINATOR: "0" },
+      { toolName: "bash", toolArgs: { command: "gh pr checks --watch 42" }, cwd: worktree },
+    ),
+    null,
+  );
+});

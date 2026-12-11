@@ -663,7 +663,7 @@ test("review apply handles skipped/failed, new head clearing merge, clean, findi
   assert.equal(fixApp.status, 0, fixApp.stderr);
   assert.equal(JSON.parse(fixApp.stdout).state, "review");
 
-  // Findings moves review -> implementation.
+  // PR findings keep task in review, clear reviewed_head and merge (no review -> implementation bounce).
   const findings = join(f.dir, "findings.json");
   await writeFile(findings, JSON.stringify(baseTaskResult({
     head: shaB,
@@ -674,7 +674,72 @@ test("review apply handles skipped/failed, new head clearing merge, clean, findi
   assert.equal(f.run("result", "publish", f.factory, "--task", "t-rev", "--role", "review", "--input", findings).status, 0);
   const findApp = f.run("result", "apply", f.factory, "--task", "t-rev", "--role", "review");
   assert.equal(findApp.status, 0, findApp.stderr);
-  assert.equal(JSON.parse(findApp.stdout).state, "implementation");
+  assert.equal(JSON.parse(findApp.stdout).state, "review");
+  state = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  assert.equal(state.state, "review");
+  assert.equal(state.reviewed_head, null);
+  assert.equal(state.merge, null);
+  assert.match(state.next_action, /Waiting for new PR head via \/pr loop/);
+
+  // Subsequent PR implementation result on a new head stays in review and clears reviewed_head.
+  await f.setGhResponse({ headRefOid: shaC, state: "OPEN", mergeCommit: null });
+  const savedBeforeImpl = JSON.parse(await readFile(f.factory, "utf8"));
+  savedBeforeImpl.tasks[0].workers.implementation = { status: "running", result: "t-rev-impl.json" };
+  savedBeforeImpl.tasks[0].reviewed_head = shaB;
+  await writeFile(f.factory, JSON.stringify(savedBeforeImpl, null, 2));
+  const implPush = join(f.dir, "impl-push.json");
+  await writeFile(implPush, JSON.stringify(baseTaskResult({
+    pr: prUrl,
+    head: shaC,
+    summary: "Addressed review feedback",
+    updated_at: "2026-12-08T10:06:00Z",
+  })));
+  assert.equal(f.run("result", "publish", f.factory, "--task", "t-rev", "--role", "implementation", "--input", implPush).status, 0);
+  const implApp = f.run("result", "apply", f.factory, "--task", "t-rev", "--role", "implementation");
+  assert.equal(implApp.status, 0, implApp.stderr);
+  assert.equal(JSON.parse(implApp.stdout).state, "review");
+  state = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  assert.equal(state.head, shaC);
+  assert.equal(state.reviewed_head, null);
+
+  // Local-only task (no PR) findings still bounce review -> implementation and clear reviewed_head/merge.
+  const wtLocal = join(f.dir, "wt-rev-local");
+  await initGitRepo(wtLocal);
+  const localHead = git(wtLocal, "rev-parse", "HEAD");
+  await f.writeFactoryFile({
+    tasks: [
+      makeTask({
+        id: "t-rev-local",
+        state: "review",
+        head: localHead,
+        reviewed_head: localHead,
+        merge: {
+          authorized_by: "carlos",
+          source: "lever",
+          evidence: "L4",
+          authorized_at: "2026-12-08T10:00:00Z",
+          head: localHead,
+        },
+        worktree: { path: wtLocal, created_by_run: true },
+        history: [{ state: "review", at: "2026-12-08T10:00:00Z", note: null }],
+        workers: { review: { status: "running", result: "t-rev-local-review.json" } },
+      }),
+    ],
+  });
+  const localFindings = join(f.dir, "local-findings.json");
+  await writeFile(localFindings, JSON.stringify(baseTaskResult({
+    head: localHead,
+    review_disposition: "findings",
+    summary: "Local bug found",
+    updated_at: "2026-12-08T10:07:00Z",
+  })));
+  assert.equal(f.run("result", "publish", f.factory, "--task", "t-rev-local", "--role", "review", "--input", localFindings).status, 0);
+  const localFindApp = f.run("result", "apply", f.factory, "--task", "t-rev-local", "--role", "review");
+  assert.equal(localFindApp.status, 0, localFindApp.stderr);
+  assert.equal(JSON.parse(localFindApp.stdout).state, "implementation");
+  const localState = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  assert.equal(localState.reviewed_head, null);
+  assert.equal(localState.merge, null);
 });
 
 test("edge cases: collisions, resolution_hint, blocker policy, working/waiting, stale summary_at, resolved guard, PR/review mismatches", async (t) => {

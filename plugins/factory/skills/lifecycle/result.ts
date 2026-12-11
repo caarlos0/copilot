@@ -1035,8 +1035,15 @@ function planTaskApply(
     }
 
     values.head = result.head;
-    if (result.head !== task.head) {
+    if (result.head !== task.head && task.reviewed_head !== result.head) {
       values["reviewed-head"] = "null";
+    }
+    if (effectivePr != null && task.state === "review") {
+      if (task.reviewed_head !== result.head) {
+        values.note = result.summary;
+        values["next-action"] = "Waiting for review on new PR head";
+      }
+      return { unchanged: false, values };
     }
     values.state = "review";
     values.note = result.summary;
@@ -1093,9 +1100,14 @@ function planTaskApply(
 
   values.head = liveHead;
   if (disposition === "findings") {
-    if (liveHead !== task.head) values["reviewed-head"] = "null";
-    values.state = "implementation";
+    values["reviewed-head"] = "null";
+    values.merge = "null";
     values.note = result.summary;
+    if (task.pr != null) {
+      values["next-action"] = "Waiting for new PR head via /pr loop";
+      return { unchanged: false, values };
+    }
+    values.state = "implementation";
     values["next-action"] = "Address review findings";
     return { unchanged: false, values };
   }

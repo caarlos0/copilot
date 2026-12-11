@@ -497,6 +497,7 @@ export async function launchWorker(options: {
     resultName: paths.resultName,
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null,
+    issue: task?.issue ?? null,
   });
 
   const instructionsContent = await readFile(realInstructions, "utf8");

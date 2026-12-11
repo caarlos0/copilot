@@ -1,12 +1,13 @@
 // preToolUse guard for the factory coordinator and workers. Reads the hook
 // payload on stdin and prints a deny decision only when a rule matches.
-// Coordinator sessions get all rules; factory workers (see gate.ts) get only
+// Coordinator sessions get coordinator rules; factory workers (see gate.ts)
+// get worker rules (and implementation workers also get impl-no-pr-watch) plus
 // no-relative-escape. Anything else, including any parse error, prints nothing,
 // which allows the call.
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { isCoordinator, isWorker, readHookInput } from "../skills/lifecycle/gate.ts";
+import { isCoordinator, isWorker, readHookInput, workerRole } from "../skills/lifecycle/gate.ts";
 import { splitShell, tokenizeShell } from "./shell.ts";
 
 const DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
@@ -20,7 +21,7 @@ type Decision = Pick<Rule, "name" | "reason">;
 
 // Matches a `..` path segment, including malformed `..$TMPDIR` / `..$HOME`
 // forms where the variable is joined directly onto `..` without a slash.
-const CMD_PREFIX = /^(?:(?:\w+=\S*|sudo|env|command|exec|time|nohup|setsid)\s+)+/;
+const CMD_PREFIX = /^(?:(?:\w+=\S*|sudo|env(?:\s+(?:-(?:u|C|--unset|--chdir)\s+\S+|-\S+))*|command|exec|time|nohup|setsid)\s+)+/;
 const PARENT_SEG = /(?:^|\/)\.\.(?:$|\/|\$(?:(?:TMPDIR|HOME)(?![A-Za-z0-9_])|\{(?:TMPDIR|HOME)\}))/;
 const KNOWN_VAR = /\$(?:(TMPDIR|HOME)(?![A-Za-z0-9_])|\{(TMPDIR|HOME)\})/g;
 const LEADING_VAR = /^\$(?:(TMPDIR|HOME)(?![A-Za-z0-9_])|\{(TMPDIR|HOME)\})(?=$|\/)/;
@@ -74,12 +75,91 @@ const TWO_ARG_SKIP_FLAGS: Record<string, Set<string>> = {
 const PATTERN_CMDS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "jq"]);
 const PATTERN_GIVEN_FLAGS = new Set(["-e", "--regexp", "--expression", "-f", "--file", "--from-file", "--files"]);
 
+const GH_VALUE_FLAGS = new Set([
+  "-R", "--repo", "-H", "--hostname", "-i", "--interval", "-q", "--jq", "-t", "--template",
+]);
+const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"]);
+const NODE_EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+
+function isImplWatchCommand(command: string): boolean {
+  const words = tokenizeShell(command)
+    .filter((t) => !t.redirect && !t.skip)
+    .map((t) => t.value);
+  if (words.length === 0) return false;
+  const cmd = basename(words[0]);
+
+  if (cmd === "factory.mjs") {
+    return words[1] === "pr-watch";
+  }
+
+  if (cmd === "node" || cmd === "bun") {
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (w === "--") {
+        const script = words[i + 1];
+        return Boolean(script && basename(script) === "factory.mjs" && words[i + 2] === "pr-watch");
+      }
+      if (NODE_EVAL_FLAGS.has(w)) return false;
+      if (NODE_VALUE_FLAGS.has(w)) {
+        i++;
+        continue;
+      }
+      if (w.startsWith("-")) continue;
+      return basename(w) === "factory.mjs" && words[i + 1] === "pr-watch";
+    }
+    return false;
+  }
+
+  if (cmd === "gh") {
+    const positionals: string[] = [];
+    let hasWatchFlag = false;
+    let afterDash = false;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (!afterDash && w === "--") {
+        afterDash = true;
+        continue;
+      }
+      if (!afterDash && w.startsWith("-") && w !== "-") {
+        if (GH_VALUE_FLAGS.has(w)) {
+          i++;
+          continue;
+        }
+        if (w === "--watch" || (w.startsWith("--watch=") && w.slice("--watch=".length) !== "false")) {
+          hasWatchFlag = true;
+        } else if (!w.startsWith("--") && w.slice(1).includes("w")) {
+          const shortPrefix = w.slice(0, 2);
+          if (!GH_VALUE_FLAGS.has(shortPrefix)) hasWatchFlag = true;
+        }
+        continue;
+      }
+      positionals.push(w);
+    }
+    const [sub0, sub1] = positionals;
+    if (sub0 === "wait") return true;
+    if (sub0 === "event" && sub1 === "listen") return true;
+    if (sub0 === "run" && sub1 === "watch") return true;
+    if (sub0 === "pr" && sub1 === "checks" && hasWatchFlag) return true;
+  }
+
+  return false;
+}
+
 // Each rule tests one command (see `commands`), anchored at its start.
 const WORKER_BASH_RULES: Rule[] = [
   {
     name: "worker-no-release",
     reason: "A worker never runs `factory.mjs release`. Only the coordinator releases panes and worktrees.",
     deny: (c) => /^(?:\S*\/)?(?:node|bun)\s+\S*factory\.mjs\s+release\b/.test(c),
+  },
+];
+
+const IMPLEMENTATION_BASH_RULES: Rule[] = [
+  {
+    name: "impl-no-pr-watch",
+    reason:
+      "Implementation workers never watch CI or run pr-watch. Run /pr auto (or /pr agentmerge when authorized) and let /pr handle CI, review comments, conflicts, and merges.",
+    deny: isImplWatchCommand,
   },
 ];
 
@@ -357,7 +437,7 @@ function targets(tool: string, args: ToolArgs, cwd: string) {
 type ToolArgs = { path?: unknown; paths?: unknown; command?: unknown };
 type Payload = { toolName?: unknown; toolArgs?: unknown; cwd?: unknown };
 
-function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coordinator: boolean): Decision | null {
+function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coordinator: boolean, role: string | null): Decision | null {
   const toolName = typeof rawToolName === "string" ? rawToolName : "";
   const cwd = typeof rawCwd === "string" ? rawCwd : process.cwd();
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
@@ -367,7 +447,11 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
   const args: ToolArgs = parsedArgs && typeof parsedArgs === "object" ? (parsedArgs as ToolArgs) : {};
   if (toolName === "bash") {
     const script = String(args.command ?? "");
-    const rules = coordinator ? BASH_RULES : WORKER_BASH_RULES;
+    const rules = coordinator
+      ? BASH_RULES
+      : role === "implementation"
+        ? [...WORKER_BASH_RULES, ...IMPLEMENTATION_BASH_RULES]
+        : WORKER_BASH_RULES;
     for (const command of commands(script)) {
       const rule = rules.find((r) => r.deny(command));
       if (rule) return rule;
@@ -401,7 +485,7 @@ export function main(_argv: string[]) {
     const input = readHookInput();
     if (!input) return;
     const coordinator = isCoordinator(input);
-    const hit = coordinator || isWorker(input) ? decide(input, coordinator) : null;
+    const hit = coordinator || isWorker(input) ? decide(input, coordinator, coordinator ? null : workerRole(input)) : null;
     if (hit) {
       console.log(
         JSON.stringify({

@@ -2186,7 +2186,8 @@ test("skill documents factory.mjs brief and worker launch", () => {
 
 test("the standing cost lines are defined in brief.ts and mapped in improve.md", () => {
   const lines = standingCostLines("FACTORY");
-  assert.match(lines, /1\. Never poll.*background task.*async bash.*self-wake schedule shorter than 20\s+minutes.*native `\/pr` loop.*`node FACTORY pr-watch`.*blocking\s+waiter/si);
+  assert.match(lines, /1\. Never poll.*background task.*async bash.*self-wake schedule shorter than 20\s+minutes.*native `\/pr` loop.*never\s+watch CI or run `pr-watch`.*blocking waiter/si);
+  assert.doesNotMatch(lines, /node FACTORY pr-watch/);
   assert.match(lines, /2\. View a file before you edit it\..*edit, not create, for a file that\s+exists/s);
   assert.match(lines, /3\. This brief has the default for every decision.*nudges in one message/s);
   assert.doesNotMatch(lines, /closes your pane|`waiting` result/i);
