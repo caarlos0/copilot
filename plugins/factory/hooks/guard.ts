@@ -146,12 +146,19 @@ function isImplWatchCommand(command: string): boolean {
 }
 
 // Each rule tests one command (see `commands`), anchored at its start.
+const GIT_STASH_RULE: Rule = {
+  name: "git-stash",
+  reason: "Never use `git stash`; all worktrees share one stash list.",
+  deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+stash(?![-\w])/.test(c),
+};
+
 const WORKER_BASH_RULES: Rule[] = [
   {
     name: "worker-no-release",
     reason: "A worker never runs `factory.mjs release`. Only the coordinator releases panes and worktrees.",
     deny: (c) => /^(?:\S*\/)?(?:node|bun)\s+\S*factory\.mjs\s+release\b/.test(c),
   },
+  GIT_STASH_RULE,
 ];
 
 const IMPLEMENTATION_BASH_RULES: Rule[] = [
@@ -173,6 +180,12 @@ const BASH_RULES: Rule[] = [
     name: "git-merge-ff-only",
     reason: "The coordinator lands a branch only with `git merge --ff-only`.",
     deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+merge(?![-\w])/.test(c) && !/\s--ff-only\b/.test(c),
+  },
+  GIT_STASH_RULE,
+  {
+    name: "git-reset",
+    reason: "The coordinator never runs `git reset` on the default branch; send a follow-up or create a fix/revert task.",
+    deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+reset(?![-\w])/.test(c),
   },
   {
     name: "rex-session",
@@ -442,6 +455,12 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
   const cwd = typeof rawCwd === "string" ? rawCwd : process.cwd();
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
     return { name: "no-subagents", reason: "The factory uses Rex workers. Never use subagents or workflows." };
+  }
+  if (coordinator && toolName === "manage_schedule") {
+    return {
+      name: "no-schedule",
+      reason: "The coordinator waits with `factory.mjs broker wait --coordinator`. Never use `manage_schedule`.",
+    };
   }
   const parsedArgs: unknown = typeof toolArgs === "string" ? JSON.parse(toolArgs) : (toolArgs ?? {});
   const args: ToolArgs = parsedArgs && typeof parsedArgs === "object" ? (parsedArgs as ToolArgs) : {};

@@ -506,3 +506,28 @@ test("impl-no-pr-watch denies CI/PR watch commands for implementation workers on
     null,
   );
 });
+
+test("guard denies manage_schedule and git reset for coordinator and git stash for coordinator and workers", () => {
+  const workerEnv = { FACTORY_TASK: "t1", FACTORY_ROLE: "implementation" };
+
+  denied(run({ toolName: "manage_schedule", toolArgs: { action: "create", interval: "5m", prompt: "check" } }), "no-schedule");
+  assert.equal(
+    runWith(workerEnv, { toolName: "manage_schedule", toolArgs: { action: "list" }, cwd: worktree }),
+    null,
+    "workers are not blocked from manage_schedule by coordinator rule",
+  );
+
+  for (const command of ["git stash", "git stash push -m wip", "git -C repo stash pop"]) {
+    denied(run({ toolName: "bash", toolArgs: { command }, cwd: worktree }), "git-stash");
+    denied(runWith(workerEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), "git-stash");
+  }
+
+  for (const command of ["git reset --hard HEAD~1", "git -C repo reset --soft HEAD~1"]) {
+    denied(run({ toolName: "bash", toolArgs: { command }, cwd: worktree }), "git-reset");
+    assert.equal(
+      runWith(workerEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }),
+      null,
+      "workers may run git reset inside their own task worktree",
+    );
+  }
+});
