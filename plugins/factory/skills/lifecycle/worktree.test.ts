@@ -230,8 +230,8 @@ test("--pr refuses a PR from another repository", async (t) => {
 
 async function squashed(t: TestContext, { sha = (tip: string) => tip, merged = true } = {}) {
   const f = await fixture(t);
-  f.git(f.repo, "remote", "add", "origin", "git@github.com:acme/proj.git");
   const { path } = f.helper(f.repo, "create", "squashed").json;
+  f.git(f.repo, "remote", "add", "origin", "git@github.com:acme/proj.git");
   f.git(path, "commit", "-q", "--allow-empty", "-m", "work");
   f.git(f.repo, "commit", "-q", "--allow-empty", "-m", "squash of work");
   const tip = f.git(path, "rev-parse", "HEAD");
@@ -282,4 +282,77 @@ test("delete --merged-pr refuses a dirty tree and a PR of another repository", a
   assert.equal(result.status, 2);
   assert.equal(result.json.reason, "dirty");
   assert.equal(existsSync(path), true);
+});
+
+test("create fetches origin/main and branches from it without tracking origin/main", async (t) => {
+  const f = await fixture(t);
+  const bare = join(f.root, "origin.git");
+  const upstream = join(f.root, "upstream");
+  f.git(f.root, "init", "-q", "--bare", bare);
+  f.git(f.repo, "remote", "add", "origin", bare);
+  f.git(f.repo, "push", "-q", "origin", "main");
+
+  // Advance origin/main from another clone while local main stays behind.
+  f.git(f.root, "clone", "-q", "-b", "main", bare, upstream);
+  f.git(upstream, "commit", "-q", "--allow-empty", "-m", "upstream-new");
+  f.git(upstream, "push", "-q", "origin", "main");
+  const remoteTip = f.git(upstream, "rev-parse", "HEAD");
+  const localTip = f.git(f.repo, "rev-parse", "main");
+  assert.notEqual(remoteTip, localTip);
+
+  const result = f.helper(f.repo, "create", "from-origin-main");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.json.base, "origin/main");
+  assert.equal(f.git(result.json.path, "rev-parse", "HEAD"), remoteTip);
+  // Task branch must not track origin/main as its upstream.
+  const tracking = spawnSync("git", ["-C", result.json.path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], {
+    encoding: "utf8",
+    env: f.env,
+  });
+  assert.notEqual(tracking.status, 0, "new worktree branch should not track origin/main");
+
+  // Explicit --base HEAD overrides origin/main.
+  const explicit = f.helper(f.repo, "create", "from-local-head", "--base", "HEAD");
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal(explicit.json.base, "HEAD");
+  assert.equal(f.git(explicit.json.path, "rev-parse", "HEAD"), localTip);
+});
+
+test("create fetches origin/master when origin uses master", async (t) => {
+  const f = await fixture(t);
+  const bare = join(f.root, "origin-master.git");
+  const upstream = join(f.root, "upstream-master");
+  f.git(f.repo, "branch", "-m", "main", "master");
+  f.git(f.root, "init", "-q", "--bare", bare);
+  f.git(f.repo, "remote", "add", "origin", bare);
+  f.git(f.repo, "push", "-q", "origin", "master");
+
+  f.git(f.root, "clone", "-q", "-b", "master", bare, upstream);
+  f.git(upstream, "commit", "-q", "--allow-empty", "-m", "upstream-master-new");
+  f.git(upstream, "push", "-q", "origin", "master");
+  const remoteTip = f.git(upstream, "rev-parse", "HEAD");
+
+  const result = f.helper(f.repo, "create", "from-origin-master");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.json.base, "origin/master");
+  assert.equal(f.git(result.json.path, "rev-parse", "HEAD"), remoteTip);
+});
+
+test("create falls back to cached origin/main when fetch fails offline", async (t) => {
+  const f = await fixture(t);
+  const bare = join(f.root, "origin-offline.git");
+  f.git(f.root, "init", "-q", "--bare", bare);
+  f.git(f.repo, "remote", "add", "origin", bare);
+  f.git(f.repo, "push", "-q", "origin", "main");
+  f.git(f.repo, "fetch", "-q", "origin", "main");
+  const remoteTip = f.git(f.repo, "rev-parse", "origin/main");
+
+  // Advance local HEAD and break the remote path to simulate offline fetch failure.
+  f.git(f.repo, "commit", "-q", "--allow-empty", "-m", "local-only");
+  f.git(f.repo, "remote", "set-url", "origin", join(f.root, "missing.git"));
+
+  const result = f.helper(f.repo, "create", "offline-fallback");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.json.base, "origin/main");
+  assert.equal(f.git(result.json.path, "rev-parse", "HEAD"), remoteTip);
 });
