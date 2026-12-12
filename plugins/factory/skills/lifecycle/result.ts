@@ -15,7 +15,7 @@ import {
   type NewEvent,
 } from "./broker.ts";
 import { ConflictError } from "./conflict.ts";
-import { defaultBranch } from "./default-branch.ts";
+import { defaultBranch, isAncestor as gitIsAncestor } from "./default-branch.ts";
 import {
   artifactName,
   fullSHA,
@@ -547,13 +547,8 @@ function runGit(cwd: string, ...args: string[]): string {
 
 function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
   try {
-    execFileSync("git", ["-C", cwd, "merge-base", "--is-ancestor", ancestor, descendant], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    return true;
+    return gitIsAncestor(cwd, ancestor, descendant);
   } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
     const stderr = (error as { stderr?: string }).stderr?.trim();
     throw new ResultError(1, "git-unavailable", `git merge-base failed in ${cwd}: ${stderr || (error as Error).message}`);
   }

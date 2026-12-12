@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
-import { defaultBranch } from "./default-branch.ts";
+import { defaultBranch, isAncestor } from "./default-branch.ts";
 import { isObject, type Factory, type State, type Task, validate } from "./factory-data.ts";
 import { update } from "./tasks.ts";
 
@@ -74,16 +74,6 @@ function git(cwd: string, ...args: string[]): string {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-}
-
-function isAncestor(cwd: string, commit: string, tip: string): boolean {
-  try {
-    git(cwd, "merge-base", "--is-ancestor", commit, tip);
-    return true;
-  } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
-    throw error;
-  }
 }
 
 function currentBranch(cwd: string): string | null {

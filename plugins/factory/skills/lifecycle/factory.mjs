@@ -1302,6 +1302,16 @@ var init_archive = __esm(() => {
 
 // plugins/factory/skills/lifecycle/default-branch.ts
 import { execFileSync } from "node:child_process";
+function isAncestor(cwd, ancestor, descendant) {
+  try {
+    git(cwd, "merge-base", "--is-ancestor", ancestor, descendant);
+    return true;
+  } catch (error) {
+    if (error.status === 1)
+      return false;
+    throw error;
+  }
+}
 function defaultBranch(cwd, override) {
   if (override)
     return override;
@@ -1320,7 +1330,7 @@ function defaultBranch(cwd, override) {
     }
   }) ?? null;
 }
-var git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+var git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 var init_default_branch = () => {};
 
 // plugins/factory/skills/lifecycle/state-dir.ts
@@ -5389,16 +5399,10 @@ function runGit(cwd, ...args) {
     throw new ResultError(1, "git-unavailable", `git ${args.join(" ")} failed in ${cwd}: ${stderr || error.message}`);
   }
 }
-function isAncestor(cwd, ancestor, descendant) {
+function isAncestor2(cwd, ancestor, descendant) {
   try {
-    execFileSync3("git", ["-C", cwd, "merge-base", "--is-ancestor", ancestor, descendant], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    return true;
+    return isAncestor(cwd, ancestor, descendant);
   } catch (error) {
-    if (error.status === 1)
-      return false;
     const stderr = error.stderr?.trim();
     throw new ResultError(1, "git-unavailable", `git merge-base failed in ${cwd}: ${stderr || error.message}`);
   }
@@ -5780,11 +5784,11 @@ function planTaskApply(factory, task, role, worker, result) {
         throw new ResultError(1, "missing-worktree", `Task ${task.id} has no recorded worktree to verify local merge.`);
       }
       const base = defaultBranch(wt) ?? "main";
-      if (!isAncestor(wt, result.head, base)) {
+      if (!isAncestor2(wt, result.head, base)) {
         throw new ResultError(1, "not-landed", `Head ${result.head} is not an ancestor of ${base}.`);
       }
       const mergeCommit = isFullSHA(result.merge_commit) ? result.merge_commit : result.head;
-      if (mergeCommit !== result.head && !isAncestor(wt, mergeCommit, base)) {
+      if (mergeCommit !== result.head && !isAncestor2(wt, mergeCommit, base)) {
         throw new ResultError(1, "not-landed", `Merge commit ${mergeCommit} is not an ancestor of ${base}.`);
       }
       values.head = result.head;
@@ -5830,7 +5834,7 @@ function planTaskApply(factory, task, role, worker, result) {
         throw new ResultError(1, "dirty-worktree", `Worktree ${wt} has uncommitted changes.`);
       }
       const base = defaultBranch(wt) ?? "main";
-      if (!isAncestor(wt, base, result.head)) {
+      if (!isAncestor2(wt, base, result.head)) {
         throw new ResultError(1, "not-rebased", `Head ${result.head} does not descend from ${base}.`);
       }
     }
@@ -6571,16 +6575,6 @@ import { readFile as readFile9, stat as stat6 } from "node:fs/promises";
 import { dirname as dirname7, join as join10 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs7, promisify as promisify2 } from "node:util";
-function isAncestor2(cwd, branch) {
-  try {
-    git3(cwd, "merge-base", "--is-ancestor", "HEAD", branch);
-    return true;
-  } catch (error) {
-    if (error.status === 1)
-      return false;
-    throw error;
-  }
-}
 async function closedIssues(pr) {
   try {
     const { stdout } = await promisify2(execFile2)("gh", ["pr", "view", pr, "--json", "closingIssuesReferences,body"], { timeout: 1e4 });
@@ -6761,7 +6755,7 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
     if (task.resolution?.outcome !== "merged" || !worktree?.path || !existsSync3(worktree.path))
       continue;
     try {
-      if (git3(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor2(worktree.path, defaultBranch(worktree.path, branchOverride) ?? "main")))
+      if (git3(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor(worktree.path, "HEAD", defaultBranch(worktree.path, branchOverride) ?? "main")))
         continue;
       const finding = {
         kind: "merged-worktree",
@@ -11072,16 +11066,6 @@ function git5(cwd, ...args) {
     stdio: ["ignore", "pipe", "pipe"]
   }).trim();
 }
-function isAncestor3(cwd, commit, tip) {
-  try {
-    git5(cwd, "merge-base", "--is-ancestor", commit, tip);
-    return true;
-  } catch (error) {
-    if (error.status === 1)
-      return false;
-    throw error;
-  }
-}
 function currentBranch(cwd) {
   try {
     return git5(cwd, "symbolic-ref", "--quiet", "--short", "HEAD");
@@ -11339,7 +11323,7 @@ async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, al
   }
   let ancestor;
   try {
-    ancestor = isAncestor3(root, headSha, localTip);
+    ancestor = isAncestor(root, headSha, localTip);
   } catch (error) {
     return {
       ...base,
@@ -13574,6 +13558,12 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }, coordinator, r
   if (coordinator && DENIED_TOOLS.includes(toolName)) {
     return { name: "no-subagents", reason: "The factory uses Rex workers. Never use subagents or workflows." };
   }
+  if (coordinator && toolName === "manage_schedule") {
+    return {
+      name: "no-schedule",
+      reason: "The coordinator waits with `factory.mjs broker wait --coordinator`. Never use `manage_schedule`."
+    };
+  }
   const parsedArgs = typeof toolArgs === "string" ? JSON.parse(toolArgs) : toolArgs ?? {};
   const args = parsedArgs && typeof parsedArgs === "object" ? parsedArgs : {};
   if (toolName === "bash") {
@@ -13624,7 +13614,7 @@ function main18(_argv) {
     }
   } catch {}
 }
-var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, GH_VALUE_FLAGS, NODE_VALUE_FLAGS, NODE_EVAL_FLAGS, WORKER_BASH_RULES, IMPLEMENTATION_BASH_RULES, BASH_RULES;
+var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, GH_VALUE_FLAGS, NODE_VALUE_FLAGS, NODE_EVAL_FLAGS, GIT_STASH_RULE, WORKER_BASH_RULES, IMPLEMENTATION_BASH_RULES, BASH_RULES;
 var init_guard = __esm(() => {
   init_gate();
   DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
@@ -13691,12 +13681,18 @@ var init_guard = __esm(() => {
   ]);
   NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"]);
   NODE_EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+  GIT_STASH_RULE = {
+    name: "git-stash",
+    reason: "Never use `git stash`; all worktrees share one stash list.",
+    deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+stash(?![-\w])/.test(c)
+  };
   WORKER_BASH_RULES = [
     {
       name: "worker-no-release",
       reason: "A worker never runs `factory.mjs release`. Only the coordinator releases panes and worktrees.",
       deny: (c) => /^(?:\S*\/)?(?:node|bun)\s+\S*factory\.mjs\s+release\b/.test(c)
-    }
+    },
+    GIT_STASH_RULE
   ];
   IMPLEMENTATION_BASH_RULES = [
     {
@@ -13715,6 +13711,12 @@ var init_guard = __esm(() => {
       name: "git-merge-ff-only",
       reason: "The coordinator lands a branch only with `git merge --ff-only`.",
       deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+merge(?![-\w])/.test(c) && !/\s--ff-only\b/.test(c)
+    },
+    GIT_STASH_RULE,
+    {
+      name: "git-reset",
+      reason: "The coordinator never runs `git reset` on the default branch; send a follow-up or create a fix/revert task.",
+      deny: (c) => /^git(?:\s+-[Cc]\s+\S+)*\s+reset(?![-\w])/.test(c)
     },
     {
       name: "rex-session",

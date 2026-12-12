@@ -7,7 +7,7 @@ import { parseArgs, promisify } from "node:util";
 import { lastEvent, resolveAttention, sameId } from "./attention.ts";
 import { eventsFile, readEvents, resolveFactory, waiterPid } from "./broker.ts";
 import { intervalMs, keepFirst, mergeRefusal, resourceId, sharesWork, type Factory, type Task, type Worker } from "./factory-data.ts";
-import { defaultBranch } from "./default-branch.ts";
+import { defaultBranch, isAncestor } from "./default-branch.ts";
 import { hooksInactive } from "./gate.ts";
 import { scanProposals } from "./proposals.ts";
 import { readJSON } from "./state-dir.ts";
@@ -22,16 +22,6 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, 
   encoding: "utf8",
   stdio: ["ignore", "pipe", "ignore"],
 }).trim();
-
-function isAncestor(cwd: string, branch: string) {
-  try {
-    git(cwd, "merge-base", "--is-ancestor", "HEAD", branch);
-    return true;
-  } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
-    throw error;
-  }
-}
 
 const factoryScript = join(dirname(fileURLToPath(import.meta.url)), "factory.mjs");
 
@@ -242,7 +232,7 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
     if (task.resolution?.outcome !== "merged" || !worktree?.path || !existsSync(worktree.path)) continue;
     try {
       // A squash-merged PR branch is never in the default branch; `factory.mjs worktree` verifies the PR with gh.
-      if (git(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor(worktree.path, defaultBranch(worktree.path, branchOverride) ?? "main"))) continue;
+      if (git(worktree.path, "status", "--porcelain") !== "" || !(task.pr || isAncestor(worktree.path, "HEAD", defaultBranch(worktree.path, branchOverride) ?? "main"))) continue;
       const finding: Finding = {
         kind: "merged-worktree",
         task: task.id,
