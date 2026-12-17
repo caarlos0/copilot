@@ -157,10 +157,18 @@ test("allows when a waiter is armed and reconcile has no findings", async (t) =>
   assert.equal(f.run(), null);
 });
 
+function completedResult(task: string, updated_at = "2026-05-01T13:00:00Z", head = "a".repeat(40)) {
+  return JSON.stringify({
+    task, updated_at, head, role: "implementation", outcome: "complete", feedback_id: null,
+    summary: "Done", verdict: null, pr: null, review: null, merge_authorization: null, merged: false,
+    blocker: null, evidence: { reproduction: "", checks: "", pushed: false, gaps: "" },
+  });
+}
+
 test("blocks once on reconcile findings, then allows after the forced turn", async (t) => {
   const f = await fixture(t);
   await f.write({ tasks: [task({ workers: { implementation: { status: "closed", result: "t-result.json" } } })] });
-  await writeFile(join(f.directory, "t-result.json"), JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T13:00:00Z" }));
+  await writeFile(join(f.directory, "t-result.json"), completedResult("t"));
   const out = f.run({ input: { stop_hook_active: false } });
   assert.equal(out.decision, "block");
   assert.match(out.reason, /unprocessed-result/);
@@ -198,7 +206,7 @@ test("deduplicates unchanged actionable findings across turns, re-blocks on chan
   const waiter = fakeWaiter(t);
   const resultPath = join(f.directory, "t-result.json");
   await f.write({ waiter, tasks: [task({ workers: { implementation: { status: "closed", result: "t-result.json" } } })] });
-  await writeFile(resultPath, JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T13:00:00Z", head: "a".repeat(40) }));
+  await writeFile(resultPath, completedResult("t"));
 
   const first = f.run({ input: { stop_hook_active: false } });
   assert.equal(first.decision, "block");
@@ -211,14 +219,15 @@ test("deduplicates unchanged actionable findings across turns, re-blocks on chan
   assert.equal(f.run({ input: { stop_hook_active: false } }), null);
 
   // A changed finding set blocks once again.
-  await writeFile(resultPath, JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T14:00:00Z", head: "b".repeat(40) }));
+  await writeFile(resultPath, completedResult("t", "2026-05-01T14:00:00Z", "b".repeat(40)));
   assert.equal(f.run({ input: { stop_hook_active: false } }).decision, "block");
   assert.equal(f.run({ input: { stop_hook_active: false } }), null);
 
   // Reordering tasks produces the same finding set and does not re-block.
   const t1 = task({ id: "t1", workers: { implementation: { status: "closed", result: "t-result.json" } } });
   const t2 = task({ id: "t2", workers: { implementation: { status: "closed", result: "t2-result.json" } } });
-  await writeFile(join(f.directory, "t2-result.json"), JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T14:00:00Z", head: "c".repeat(40) }));
+  await writeFile(resultPath, completedResult("t1", "2026-05-01T14:00:00Z", "b".repeat(40)));
+  await writeFile(join(f.directory, "t2-result.json"), completedResult("t2", "2026-05-01T14:00:00Z", "c".repeat(40)));
   await f.write({ waiter, tasks: [t1, t2] });
   assert.equal(f.run({ input: { stop_hook_active: false } }).decision, "block");
   await f.write({ waiter, tasks: [t2, t1] });
@@ -236,7 +245,7 @@ test("deduplicates unchanged actionable findings across turns, re-blocks on chan
 test("allows forced turns for both stop_hook_active and stopHookActive before any hash exists", async (t) => {
   const f = await fixture(t);
   await f.write({ tasks: [task({ workers: { implementation: { status: "closed", result: "t-result.json" } } })] });
-  await writeFile(join(f.directory, "t-result.json"), JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T13:00:00Z" }));
+  await writeFile(join(f.directory, "t-result.json"), completedResult("t"));
 
   assert.equal(f.run({ input: { stop_hook_active: true } }), null);
   assert.equal(f.run({ input: { stopHookActive: true } }), null);
@@ -248,7 +257,7 @@ test("scopes the findings hash to the coordinator session, clears on finished, a
   const waiter = fakeWaiter(t);
   const tasks = [task({ workers: { implementation: { status: "closed", result: "t-result.json" } } })];
   await f.write({ waiter, tasks });
-  await writeFile(join(f.directory, "t-result.json"), JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T13:00:00Z" }));
+  await writeFile(join(f.directory, "t-result.json"), completedResult("t"));
 
   assert.equal(f.run({ input: { sessionId: "session-a" } }).decision, "block");
   assert.equal(f.run({ input: { sessionId: "session-a" } }), null);

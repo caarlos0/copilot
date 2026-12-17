@@ -5055,6 +5055,7 @@ var init_owner = __esm(() => {
 // plugins/factory/skills/lifecycle/result.ts
 var exports_result = {};
 __export(exports_result, {
+  inspectUnprocessedTaskResult: () => inspectUnprocessedTaskResult,
   main: () => main6
 });
 import { execFileSync as execFileSync3 } from "node:child_process";
@@ -5231,6 +5232,11 @@ function validateReviewObject(value) {
     }
   }
 }
+function validateResultOutcome(outcome) {
+  if (typeof outcome !== "string" || !workerOutcomes.includes(outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
+  }
+}
 function validateTaskResult(input, task, role, { forPublish }) {
   const out = structuredClone(input);
   if (out.task === undefined) {
@@ -5258,9 +5264,7 @@ function validateTaskResult(input, task, role, { forPublish }) {
       throw new ResultError(2, "invalid-result", error.message);
     }
   }
-  if (typeof out.outcome !== "string" || !workerOutcomes.includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
-  }
+  validateResultOutcome(out.outcome);
   if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
     throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
   }
@@ -5370,9 +5374,7 @@ function validateRuleResult(input, rule, role) {
   else if (out.feedback_id !== null) {
     throw new ResultError(2, "invalid-result", "Rule result feedback_id must be null.");
   }
-  if (typeof out.outcome !== "string" || !workerOutcomes.includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
-  }
+  validateResultOutcome(out.outcome);
   if (out.summary !== undefined && out.summary !== null) {
     if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
       throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
@@ -5682,34 +5684,70 @@ async function runPublish(args) {
     };
   }
 }
-function planTaskApply(factory, task, role, worker, result) {
+function checkTaskResultTiming(worker, result) {
   const resultMs = Date.parse(result.updated_at);
-  if (worker.launched_at) {
-    const launchedMs = Date.parse(worker.launched_at);
-    if (Number.isFinite(launchedMs) && resultMs < launchedMs) {
-      throw new ResultError(1, "stale-worker-result", `Result updated_at ${result.updated_at} is older than worker launch ${worker.launched_at}.`);
-    }
+  const launchedMs = Date.parse(worker.launched_at ?? "");
+  const summaryMs = Date.parse(worker.summary_at ?? "");
+  if (resultMs < launchedMs) {
+    throw new ResultError(1, "stale-worker-result", `Result updated_at ${result.updated_at} is older than worker launch ${worker.launched_at}.`);
   }
-  if (worker.summary_at) {
-    const summaryMs = Date.parse(worker.summary_at);
-    if (Number.isFinite(summaryMs)) {
-      if (resultMs < summaryMs) {
-        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} is older than mirrored summary_at ${worker.summary_at}.`);
-      }
-      if (resultMs === summaryMs) {
-        if (worker.summary === result.summary) {
-          return { unchanged: true, reason: "already-applied" };
-        }
-        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} matches mirrored summary_at with different content.`);
-      }
-    }
+  if (resultMs < summaryMs) {
+    throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} is older than mirrored summary_at ${worker.summary_at}.`);
   }
+  const replay = resultMs === summaryMs;
+  if (replay && worker.summary !== result.summary) {
+    throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} matches mirrored summary_at with different content.`);
+  }
+  return {
+    resultMs,
+    replay,
+    hasWorkerClock: Number.isFinite(summaryMs) || worker.status !== "closed" && Number.isFinite(launchedMs)
+  };
+}
+function checkTaskResultState(task, { role, outcome }) {
   if (task.state === "resolved") {
     throw new ResultError(1, "task-resolved", `Task ${task.id} is already resolved. Refusing late ${role} result.`);
   }
   if (task.state === "blocked") {
     throw new ResultError(1, "task-blocked", `Task ${task.id} is blocked. Unblock it before applying a ${role} result.`);
   }
+  if (outcome === "complete" && !completeResultStates[role].includes(task.state)) {
+    const worker = role === "investigation" ? "late investigation" : role;
+    throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing ${worker} result.`);
+  }
+}
+function inspectUnprocessedTaskResult(input, task, workerRole, worker) {
+  if (input === null)
+    return null;
+  if (!isObject(input))
+    return { error: "Result must be a JSON object." };
+  try {
+    if (input.outcome !== "complete") {
+      validateResultOutcome(input.outcome);
+      return null;
+    }
+    const role = workerRoles.find((role) => role === workerRole);
+    if (!role)
+      return { error: `Unknown worker role: ${workerRole}` };
+    const result = validateTaskResult(input, task, role, { forPublish: false });
+    const { resultMs, replay, hasWorkerClock } = checkTaskResultTiming(worker, result);
+    if (replay)
+      return null;
+    checkTaskResultState(task, result);
+    if (!hasWorkerClock && !(resultMs > Date.parse(task.updated_at)))
+      return null;
+    return { head: result.head };
+  } catch (error) {
+    if (!(error instanceof ResultError))
+      throw error;
+    return error.exitCode === 2 ? { error: error.message } : null;
+  }
+}
+function planTaskApply(factory, task, role, worker, result) {
+  const { resultMs, replay } = checkTaskResultTiming(worker, result);
+  if (replay)
+    return { unchanged: true, reason: "already-applied" };
+  checkTaskResultState(task, result);
   const values = {
     task: task.id,
     "expected-revision": String(task.revision ?? 0),
@@ -5739,9 +5777,6 @@ function planTaskApply(factory, task, role, worker, result) {
     return { unchanged: false, values };
   }
   if (role === "investigation") {
-    if (task.state !== "investigation" && task.state !== "initial") {
-      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing late investigation result.`);
-    }
     if (result.verdict === "implement") {
       values.state = "implementation";
       values.note = result.summary;
@@ -5758,9 +5793,6 @@ function planTaskApply(factory, task, role, worker, result) {
     throw new ResultError(1, "missing-verdict", `Investigation result for ${task.id} has no actionable verdict.`);
   }
   if (role === "implementation") {
-    if (task.state !== "implementation" && task.state !== "review") {
-      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing implementation result.`);
-    }
     if (task.pr != null && result.pr != null && resourceId(task.pr) !== resourceId(result.pr)) {
       throw new ResultError(1, "pr-mismatch", `Result PR ${result.pr} does not match recorded task PR ${task.pr}.`);
     }
@@ -5887,9 +5919,6 @@ function planTaskApply(factory, task, role, worker, result) {
     values.note = result.summary;
     values["next-action"] = "Start review";
     return { unchanged: false, values };
-  }
-  if (task.state !== "review") {
-    throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing review result.`);
   }
   const disposition = result.review_disposition;
   if (!disposition) {
@@ -6199,7 +6228,7 @@ Options:
   -h, --help  Show this help.
 
 Diagnostics go to stderr.
-Exit: 0 success/dry-run/unchanged, 1 operational/refusal/partial, 2 invalid usage or schema.`;
+Exit: 0 success/dry-run/unchanged, 1 operational/refusal/partial, 2 invalid usage or schema.`, completeResultStates;
 var init_result = __esm(() => {
   init_broker();
   init_conflict();
@@ -6218,6 +6247,11 @@ var init_result = __esm(() => {
       this.exitCode = exitCode;
       this.reason = reason;
     }
+  };
+  completeResultStates = {
+    investigation: ["initial", "investigation"],
+    implementation: ["implementation", "review"],
+    review: ["review"]
   };
 });
 
@@ -6674,18 +6708,6 @@ async function quietMinutes(worker, resultTime) {
     return null;
   return Math.floor((Date.now() - event.at) / 60000);
 }
-function isUnprocessedResult(worker, resultUpdatedAt, taskUpdatedAt) {
-  const resultAt = Date.parse(resultUpdatedAt);
-  const launchedAt = Date.parse(worker.launched_at || "");
-  const summaryAt = Date.parse(worker.summary_at || "");
-  if (Number.isFinite(summaryAt)) {
-    return resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt);
-  }
-  if (Number.isFinite(launchedAt) && worker.status !== "closed") {
-    return resultAt >= launchedAt;
-  }
-  return resultAt > Date.parse(taskUpdatedAt);
-}
 async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
   const factory = JSON.parse(await readFile9(file, "utf8"));
   const directory = dirname7(file);
@@ -6746,16 +6768,20 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   };
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      const resultFile = worker?.result ? join10(directory, worker.result) : null;
-      const result = resultFile ? await readJSON(resultFile) : null;
-      if (worker && result?.outcome === "complete" && isUnprocessedResult(worker, result.updated_at, task.updated_at)) {
+      if (!worker)
+        continue;
+      const resultFile = worker.result ? join10(directory, worker.result) : null;
+      const inspection = resultFile ? inspectUnprocessedTaskResult(await readJSON(resultFile), task, role, worker) : null;
+      if (inspection?.error)
+        errors.push(`task ${task.id} (${role}) result ${worker.result}: ${inspection.error}`);
+      if (inspection && "head" in inspection) {
         findings.push({
           kind: "unprocessed-result",
           task: task.id,
           state: task.state,
           role,
           result: worker.result,
-          head: result.head ?? null
+          head: inspection.head
         });
       } else {
         checkMissing(worker, { kind: "worker-missing", task: task.id, role, worktree: task.worktree?.path ?? null });
@@ -6968,6 +6994,7 @@ var init_reconcile = __esm(() => {
   init_default_branch();
   init_gate();
   init_proposals();
+  init_result();
   init_state_dir();
   init_stops();
   factoryScript = join10(dirname7(fileURLToPath2(import.meta.url)), "factory.mjs");

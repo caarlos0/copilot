@@ -10,6 +10,7 @@ import { intervalMs, keepFirst, mergeRefusal, resourceId, sharesWork, type Facto
 import { defaultBranch, isAncestor } from "./default-branch.ts";
 import { hooksInactive } from "./gate.ts";
 import { scanProposals } from "./proposals.ts";
+import { inspectUnprocessedTaskResult } from "./result.ts";
 import { readJSON } from "./state-dir.ts";
 import { causeTaskValues, detectStops, recordStop, scanStops, type QuietWorker } from "./stops.ts";
 
@@ -111,19 +112,6 @@ async function quietMinutes(worker: Worker | null | undefined, resultTime: numbe
   return Math.floor((Date.now() - event.at) / 60_000);
 }
 
-function isUnprocessedResult(worker: Worker, resultUpdatedAt: string, taskUpdatedAt: string): boolean {
-  const resultAt = Date.parse(resultUpdatedAt);
-  const launchedAt = Date.parse(worker.launched_at || "");
-  const summaryAt = Date.parse(worker.summary_at || "");
-  if (Number.isFinite(summaryAt)) {
-    return resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt);
-  }
-  if (Number.isFinite(launchedAt) && worker.status !== "closed") {
-    return resultAt >= launchedAt;
-  }
-  return resultAt > Date.parse(taskUpdatedAt);
-}
-
 async function reconcile(file: string, branchOverride?: string, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
   const factory: Factory = JSON.parse(await readFile(file, "utf8"));
   const directory = dirname(file);
@@ -186,16 +174,20 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
 
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      const resultFile = worker?.result ? join(directory, worker.result) : null;
-      const result = resultFile ? await readJSON(resultFile) : null;
-      if (worker && result?.outcome === "complete" && isUnprocessedResult(worker, result.updated_at, task.updated_at)) {
+      if (!worker) continue;
+      const resultFile = worker.result ? join(directory, worker.result) : null;
+      const inspection = resultFile
+        ? inspectUnprocessedTaskResult(await readJSON(resultFile), task, role, worker)
+        : null;
+      if (inspection?.error) errors.push(`task ${task.id} (${role}) result ${worker.result}: ${inspection.error}`);
+      if (inspection && "head" in inspection) {
         findings.push({
           kind: "unprocessed-result",
           task: task.id,
           state: task.state,
           role,
           result: worker.result,
-          head: result.head ?? null,
+          head: inspection.head,
         });
       } else {
         checkMissing(worker, { kind: "worker-missing", task: task.id, role, worktree: task.worktree?.path ?? null });

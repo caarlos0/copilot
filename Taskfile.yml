@@ -95,13 +95,8 @@ tasks:
         msg: "Commit or stash changes before releasing."
     cmds:
       - task: typecheck
+      - sh scripts/check-bundles.sh
       - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
-      - |
-        set -eu
-        if [ -f "plugins/{{.PLUGIN}}/package.json" ]; then
-          bun run --cwd "plugins/{{.PLUGIN}}" build
-        fi
-        git diff --exit-code
       - |
         set -eu
         version="{{.TAG}}"

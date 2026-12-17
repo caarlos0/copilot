@@ -33,18 +33,5 @@ jobs:
             bun install --cwd "$dir" --frozen-lockfile
             bun run --cwd "$dir" typecheck
           done
+      - run: sh scripts/check-bundles.sh
       - run: node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
-      - run: |
-          set -euo pipefail
-          for pkg in plugins/*/package.json; do
-            [ -f "$pkg" ] || continue
-            dir=$(dirname "$pkg")
-            bun run --cwd "$dir" build
-          done
-          git diff --exit-code
-          untracked=$(git ls-files --others --exclude-standard -- ':(glob)plugins/**/*.mjs')
-          if [ -n "$untracked" ]; then
-            echo "Untracked generated .mjs files found:" >&2
-            printf '%s\n' "$untracked" >&2
-            exit 1
-          fi

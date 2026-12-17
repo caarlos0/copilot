@@ -92,7 +92,7 @@ function shippedSkillPaths(): string[] {
   return paths.sort();
 }
 
-function collectUniqueSkillNames(skillPaths: readonly string[]): Set<string> {
+function collectSkillPathsByName(skillPaths: readonly string[]): Map<string, string> {
   const seen = new Map<string, string>();
   for (const skillPath of skillPaths) {
     const name = basename(dirname(skillPath));
@@ -104,15 +104,17 @@ function collectUniqueSkillNames(skillPaths: readonly string[]): Set<string> {
     );
     seen.set(name, skillPath);
   }
-  return new Set(seen.keys());
+  return seen;
 }
 
-function shippedSkillNames(): Set<string> {
-  return collectUniqueSkillNames(shippedSkillPaths());
-}
-
-const externalCompanionPreloads: Record<string, ReadonlySet<string>> = {
-  "plugins/factory/agents/general.agent.md": new Set(["autonomy-dial", "progress-contract"]),
+const companionPreloads: Record<string, {
+  shipped: ReadonlyMap<string, string>;
+  external: Readonly<Record<string, readonly string[]>>;
+}> = {
+  "plugins/factory/agents/general.agent.md": {
+    shipped: new Map([["stop-slop", "coding"]]),
+    external: { "github/lever": ["autonomy-dial", "progress-contract"] },
+  },
 };
 
 function unquoteYamlScalar(raw: string): string {
@@ -527,6 +529,7 @@ function validateTaskfileReleaseTargets(taskfileYaml: string, plugins: readonly 
 }
 
 const expectedReleaseTestCmd = "node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'";
+const bundleCheckCmd = "sh scripts/check-bundles.sh";
 
 function validateTaskfileReleaseGate(taskfileYaml: string, plugins: readonly string[]) {
   const tasks = parseTaskfileTasks(taskfileYaml);
@@ -550,6 +553,13 @@ function validateTaskfileReleaseGate(taskfileYaml: string, plugins: readonly str
     testIdx,
     -1,
     `Taskfile.yml tasks.release.cmds must run "${expectedReleaseTestCmd}" without failure suppression`,
+  );
+  const bundleCheckIdx = cmds.findIndex(
+    (c) => c.kind === "shell" && c.cmd.trim() === bundleCheckCmd && !c.ignoreError,
+  );
+  assert.ok(
+    bundleCheckIdx !== -1 && bundleCheckIdx < testIdx,
+    `Taskfile.yml tasks.release.cmds must run "${bundleCheckCmd}" before tests without failure suppression`,
   );
 
   const jqIdx = cmds.findIndex(
@@ -708,7 +718,7 @@ function parseFrontmatterSkills(frontmatter: string): string[] {
   for (let i = idx + 1; i < lines.length; i++) {
     const next = lines[i];
     if (/^\s*(?:#.*)?$/.test(next)) continue;
-    const item = next.match(/^[ \t]+-[ \t]+(.+?)(?:\s+#.*)?$/);
+    const item = next.match(/^[ \t]*-[ \t]+(.+?)(?:\s+#.*)?$/);
     if (!item) break;
     const value = unquoteYamlScalar(item[1]);
     if (value) items.push(value);
@@ -719,22 +729,28 @@ function parseFrontmatterSkills(frontmatter: string): string[] {
 function validateAgentPreloads(
   agentPath: string,
   markdown: string,
-  shippedSkills: ReadonlySet<string>,
-  externalAllowed: Record<string, ReadonlySet<string>> = externalCompanionPreloads,
+  shippedSkills: ReadonlyMap<string, string>,
 ) {
   const fm = extractFrontmatter(agentPath, markdown);
-  const allowedExternal = externalAllowed[agentPath];
+  const plugin = agentPath.split("/")[1];
+  const companions = companionPreloads[agentPath];
+  const externalSkills = Object.values(companions?.external ?? {}).flat();
   for (const skill of parseFrontmatterSkills(fm)) {
     assert.ok(!skill.includes(":"), `${agentPath} preloads qualified skill "${skill}"`);
-    assert.ok(
-      shippedSkills.has(skill) || allowedExternal?.has(skill),
-      `${agentPath} preloads unknown skill "${skill}"`,
-    );
+    const owner = shippedSkills.get(skill)?.split("/")[1];
+    const expectedOwner = companions?.shipped.get(skill);
+    if (expectedOwner) {
+      assert.equal(owner, expectedOwner, `${agentPath} preload "${skill}" must come from "${expectedOwner}"`);
+    } else if (owner) {
+      assert.equal(owner, plugin, `${agentPath} preloads "${skill}" from undeclared companion "${owner}"`);
+    } else {
+      assert.ok(externalSkills.includes(skill), `${agentPath} preloads unknown skill "${skill}"`);
+    }
   }
 }
 
-test("agent skills: every preload resolves to a shipped skill or declared external companion", () => {
-  const shippedSkills = shippedSkillNames();
+test("agent skills: every preload resolves to its own plugin or a declared companion", () => {
+  const shippedSkills = collectSkillPathsByName(shippedSkillPaths());
   const agents = walk(pluginsDir, (rel) => rel.endsWith(".agent.md"));
   assert.ok(agents.length > 0);
   for (const rel of agents) {
@@ -744,18 +760,34 @@ test("agent skills: every preload resolves to a shipped skill or declared extern
   }
 });
 
-test("agent skills validation rejects typos, inline qualified preloads, and undeclared external preloads", () => {
-  const shipped = new Set(["stop-slop", "simplifier", "lifecycle"]);
+test("agent skills validation rejects typos, inline qualified preloads, and undeclared companions", () => {
+  const shipped = collectSkillPathsByName([
+    "plugins/coding/skills/stop-slop/SKILL.md",
+    "plugins/coding/skills/simplifier/SKILL.md",
+    "plugins/factory/skills/lifecycle/SKILL.md",
+  ]);
+  const factoryAgent = "plugins/factory/agents/general.agent.md";
+  const factorySkills = "---\nname: general\nskills:\n  - lifecycle\n  - stop-slop\n  - autonomy-dial\n  - progress-contract\n---\n";
 
   validateAgentPreloads(
     "plugins/coding/agents/demo.agent.md",
     "---\nname: demo\nskills: [stop-slop, 'simplifier']\n---\n",
     shipped,
   );
-  validateAgentPreloads(
-    "plugins/factory/agents/general.agent.md",
-    "---\nname: general\nskills:\n  - lifecycle\n  - autonomy-dial\n  - progress-contract\n---\n",
-    shipped,
+  validateAgentPreloads(factoryAgent, factorySkills, shipped);
+
+  assert.throws(
+    () => validateAgentPreloads(factoryAgent, factorySkills.replace("stop-slop", "simplifier"), shipped),
+    /preloads "simplifier" from undeclared companion "coding"/,
+  );
+  assert.throws(
+    () => validateAgentPreloads(factoryAgent, "---\nname: general\nskills:\n- simplifier\n---\n", shipped),
+    /preloads "simplifier" from undeclared companion "coding"/,
+  );
+  const moved = new Map(shipped).set("stop-slop", "plugins/other/skills/stop-slop/SKILL.md");
+  assert.throws(
+    () => validateAgentPreloads(factoryAgent, factorySkills, moved),
+    /preload "stop-slop" must come from "coding"/,
   );
 
   assert.throws(
@@ -941,7 +973,7 @@ test("Taskfile release validation ignores comments, command text, and unrelated 
   );
 });
 
-test("Taskfile.yml release gates typecheck and tests before mutating versions or pushing tags", () => {
+test("Taskfile.yml release gates typecheck, bundle freshness, and tests before mutating versions or pushing tags", () => {
   const taskfile = readFileSync(join(repoRoot, "Taskfile.yml"), "utf8");
   validateTaskfileReleaseGate(taskfile, pluginNames());
 });
@@ -958,16 +990,19 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
     "      - git push --atomic origin main \"refs/tags/{{.TAG}}\"",
     "",
   ].join("\n");
+  const bundleGate = `      - ${bundleCheckCmd}\n`;
 
   const valid =
     baseWrapper +
     "      - task: typecheck\n" +
+    bundleGate +
     "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
     mutationTail;
   validateTaskfileReleaseGate(valid, ["alpha"]);
 
   const missingTypecheck =
     baseWrapper +
+    bundleGate +
     "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
     mutationTail;
   assert.throws(
@@ -978,6 +1013,7 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
   const missingTests =
     baseWrapper +
     "      - task: typecheck\n" +
+    bundleGate +
     mutationTail;
   assert.throws(
     () => validateTaskfileReleaseGate(missingTests, ["alpha"]),
@@ -987,6 +1023,7 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
   const suppressedTests =
     baseWrapper +
     "      - task: typecheck\n" +
+    bundleGate +
     "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts' || true\n" +
     mutationTail;
   assert.throws(
@@ -998,6 +1035,7 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
     baseWrapper +
     "      - task: typecheck\n" +
     "        ignore_error: true\n" +
+    bundleGate +
     "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
     mutationTail;
   assert.throws(
@@ -1005,9 +1043,19 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
     /without ignore_error/,
   );
 
+  assert.throws(
+    () => validateTaskfileReleaseGate(valid.replace(bundleGate, ""), ["alpha"]),
+    /must run "sh scripts\/check-bundles\.sh" before tests/,
+  );
+  assert.throws(
+    () => validateTaskfileReleaseGate(valid.replace(bundleGate, "").replace(mutationTail, bundleGate + mutationTail), ["alpha"]),
+    /must run "sh scripts\/check-bundles\.sh" before tests/,
+  );
+
   const reorderedAfterVersionWrite =
     baseWrapper +
     "      - task: typecheck\n" +
+    bundleGate +
     "      - |\n" +
     "        set -eu\n" +
     "        jq --arg version \"$version\" '.version = $version' plugins/{{.PLUGIN}}/plugin.json > tmp\n" +
@@ -1024,6 +1072,7 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
   const commentedOutGate =
     baseWrapper +
     "      # - task: typecheck\n" +
+    bundleGate +
     "      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n" +
     mutationTail;
   assert.throws(
@@ -1031,7 +1080,7 @@ test("Taskfile release gate validation rejects missing, reordered, commented, or
     /must invoke task: typecheck/,
   );
 
-  const wrongWrapperVar = `version: "3"\n\ntasks:\n  release:alpha:\n    cmds:\n      - task: release\n        vars: {PLUGIN: beta}\n  release:\n    internal: true\n    cmds:\n      - task: typecheck\n      - node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'\n${mutationTail}`;
+  const wrongWrapperVar = valid.replace("PLUGIN: alpha", "PLUGIN: beta");
   assert.throws(
     () => validateTaskfileReleaseGate(wrongWrapperVar, ["alpha"]),
     /task "release:alpha" must invoke task: release with vars\.PLUGIN === "alpha"/,
@@ -1096,7 +1145,7 @@ test("Dependabot Bun plugin coverage rejects missing plugins, wrong ecosystems, 
 test("shipped skills and agents have valid frontmatter and unique skill names", () => {
   const skillPaths = shippedSkillPaths();
   assert.ok(skillPaths.length > 0);
-  collectUniqueSkillNames(skillPaths);
+  collectSkillPathsByName(skillPaths);
 
   for (const skillPath of skillPaths) {
     const expectedName = basename(dirname(skillPath));
@@ -1173,7 +1222,7 @@ test("frontmatter and unique skill name validation rejects malformed metadata an
   );
   assert.throws(
     () =>
-      collectUniqueSkillNames([
+      collectSkillPathsByName([
         "plugins/coding/skills/review/SKILL.md",
         "plugins/security/skills/review/SKILL.md",
       ]),

@@ -8,7 +8,7 @@ import type { TestContext } from "node:test";
 
 const hook = join(import.meta.dirname, "..", ".githooks", "pre-commit");
 
-// A repository with one plugin. A fake `bun` copies each .ts file to the .mjs file beside it and logs the call.
+// The fake Bun copies each .ts file to the .mjs file beside it and logs the call.
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "pre-commit-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -68,6 +68,32 @@ test("a staged source file rebuilds its bundle into the same commit", (t) => {
   assert.equal(git("show", "--name-only", "--format=", "HEAD").out.trim().split("\n").sort().join(","), "plugins/demo/a.mjs,plugins/demo/a.ts");
   assert.equal(git("show", "HEAD:plugins/demo/a.mjs").out, "export const a = 2;\n");
   assert.equal(git("status", "--porcelain").out, "");
+});
+
+test("the bundle check rejects missing and stale committed bundles across plugins", (t) => {
+  const { repo, env, git } = fixture(t);
+  const script = join(import.meta.dirname, "check-bundles.sh");
+  const check = () => spawnSync("sh", [script], { cwd: repo, env, encoding: "utf8" });
+  const missing = check();
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Untracked generated \.mjs files found/);
+  assert.match(missing.stderr, /plugins\/demo\/a\.mjs/);
+  assert.match(missing.stderr, /plugins\/other\/a\.mjs/);
+
+  assert.equal(git("add", "plugins/demo/a.mjs", "plugins/other/a.mjs").status, 0);
+  const bundles = git("commit", "--no-verify", "-m", "Add current bundles");
+  assert.equal(bundles.status, 0, bundles.err);
+  const fresh = check();
+  assert.equal(fresh.status, 0, fresh.stdout + fresh.stderr);
+
+  writeFileSync(join(repo, "plugins/other/a.ts"), "export const other = 2;\n");
+  assert.equal(git("add", "plugins/other/a.ts").status, 0);
+  const source = git("commit", "--no-verify", "-m", "Update only the source");
+  assert.equal(source.status, 0, source.err);
+  assert.equal(git("status", "--porcelain").out, "");
+  const stale = check();
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stdout, /plugins\/other\/a\.mjs/);
 });
 
 test("a commit with no build input does not run the build", (t) => {

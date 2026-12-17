@@ -410,6 +410,51 @@ test("dry-run publish and apply leave factory, artifact, and log byte-identical"
   assert.equal(await readFile(join(f.dir, "t1-investigation-result.json"), "utf8"), artifactBefore);
 });
 
+test("reconcile and apply agree when new feedback supersedes a saved result", async (t) => {
+  const f = await setupFixture(t);
+  const draft = join(f.dir, "draft.json");
+  const task = makeTask();
+  await f.writeFactoryFile({ tasks: [task] });
+  const publish = async (feedback_id: string | null) => {
+    await writeFile(draft, JSON.stringify(baseTaskResult({
+      verdict: "implement", feedback_id, updated_at: "2026-12-08T10:00:00Z",
+    })));
+    const result = f.run("result", "publish", f.factory, "--task", "t1", "--role", "investigation", "--input", draft);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const pendingResults = () => {
+    const result = f.run("reconcile", f.factory);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).findings.filter(({ kind }: { kind: string }) => kind === "unprocessed-result");
+  };
+  const apply = () => f.run("result", "apply", f.factory, "--task", "t1", "--role", "investigation", "--dry-run");
+  await publish(null);
+  assert.equal(pendingResults().length, 1);
+  assert.equal(apply().status, 0);
+
+  const feedbackId = "fb-123";
+  await f.writeFactoryFile({
+    tasks: [makeTask({
+      updated_at: "2026-12-08T10:01:00Z",
+      history: [
+        ...task.history,
+        { state: "investigation", at: "2026-12-08T10:01:00Z", note: "Check again", source: "dashboard", feedback_id: feedbackId },
+      ],
+      feedback: { id: feedbackId, acknowledged_id: feedbackId },
+    })],
+  });
+  const stale = apply();
+  assert.equal(stale.status, 1, stale.stderr);
+  assert.equal(JSON.parse(stale.stdout).reason, "stale-feedback");
+  assert.deepEqual(pendingResults(), []);
+
+  await publish(feedbackId);
+  assert.equal(pendingResults().length, 1);
+  const current = apply();
+  assert.equal(current.status, 0, current.stderr);
+  assert.equal(JSON.parse(current.stdout).state, "implementation");
+});
+
 test("feedback fences block pending and stale feedback_id, and launch fence blocks pre-launch results", async (t) => {
   const f = await setupFixture(t);
   const fbId = "fb-123";

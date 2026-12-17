@@ -80,14 +80,20 @@ esac
 `;
 const fakeRex = rexScript(["session:work"]);
 
+function completedResult(task: string, role: string, updated_at: string, head: string | null = null) {
+  return JSON.stringify({
+    task, role, updated_at, head, outcome: "complete", feedback_id: null, summary: "Done",
+    verdict: role === "investigation" ? "implement" : null,
+    pr: null, review: null, merge_authorization: null, merged: false, blocker: null,
+    evidence: { reproduction: "", checks: "", pushed: false, gaps: "" },
+    ...(role === "review" ? { review_disposition: "clean" } : {}),
+  });
+}
+
 test("reports a complete result newer than its task, a branch ahead, and a window of a resolved task", async (t) => {
   const f = await fixture(t, fakeRex);
-  await writeFile(join(f.directory, "stuck-result.json"), JSON.stringify({
-    outcome: "complete", updated_at: "2026-05-01T13:00:00Z", head: "a".repeat(40),
-  }));
-  await writeFile(join(f.directory, "seen-result.json"), JSON.stringify({
-    outcome: "complete", updated_at: "2026-05-01T11:00:00Z",
-  }));
+  await writeFile(join(f.directory, "stuck-result.json"), completedResult("stuck", "investigation", "2026-05-01T13:00:00Z", "a".repeat(40)));
+  await writeFile(join(f.directory, "seen-result.json"), completedResult("seen", "investigation", "2026-05-01T11:00:00Z"));
   const { findings, errors } = await f.run([
     task("stuck", "investigation", {
       workers: { investigation: { status: "running", result: "stuck-result.json" } },
@@ -118,27 +124,21 @@ test("reports a complete result newer than its task, a branch ahead, and a windo
 
 test("detects per-worker unprocessed results even when another role bumped task.updated_at", async (t) => {
   const f = await fixture(t, fakeRex);
-  await writeFile(join(f.directory, "impl-result.json"), JSON.stringify({
-    outcome: "complete", updated_at: "2026-05-01T14:00:00Z", head: "b".repeat(40),
-  }));
-  await writeFile(join(f.directory, "rev-summary-result.json"), JSON.stringify({
-    outcome: "complete", updated_at: "2026-05-01T13:30:00Z", head: "a".repeat(40),
-  }));
-  await writeFile(join(f.directory, "rev-first-result.json"), JSON.stringify({
-    outcome: "complete", updated_at: "2026-05-01T13:15:00Z", head: "c".repeat(40),
-  }));
+  await writeFile(join(f.directory, "impl-result.json"), completedResult("concurrent-summary", "implementation", "2026-05-01T14:00:00Z", "b".repeat(40)));
+  await writeFile(join(f.directory, "rev-summary-result.json"), completedResult("concurrent-summary", "review", "2026-05-01T13:30:00Z", "a".repeat(40)));
+  await writeFile(join(f.directory, "rev-first-result.json"), completedResult("concurrent-first", "review", "2026-05-01T13:15:00Z", "c".repeat(40)));
   const { findings, errors } = await f.run([
     task("concurrent-summary", "review", {
       updated_at: "2026-05-01T14:00:00Z",
       workers: {
-        implementation: { status: "running", window, result: "impl-result.json", summary_at: "2026-05-01T14:00:00Z" },
+        implementation: { status: "running", window, result: "impl-result.json", summary_at: "2026-05-01T14:00:00Z", summary: "Done" },
         review: { status: "running", window, result: "rev-summary-result.json", summary_at: "2026-05-01T13:00:00Z" },
       },
     }),
     task("concurrent-first", "review", {
       updated_at: "2026-05-01T14:00:00Z",
       workers: {
-        implementation: { status: "running", window, result: "impl-result.json", summary_at: "2026-05-01T14:00:00Z" },
+        implementation: { status: "running", window, summary_at: "2026-05-01T14:00:00Z" },
         review: { status: "running", window, result: "rev-first-result.json", launched_at: "2026-05-01T13:00:00Z" },
       },
     }),
@@ -150,6 +150,32 @@ test("detects per-worker unprocessed results even when another role bumped task.
     { kind: "unprocessed-result", task: "concurrent-first", state: "review", role: "review",
       result: "rev-first-result.json", head: "c".repeat(40) },
   ]);
+});
+
+test("ignores pre-launch results and reports malformed completed results separately", async (t) => {
+  const f = await fixture(t, fakeRex);
+  const updatedAt = "2026-05-01T13:00:00Z";
+  await writeFile(join(f.directory, "pre-launch.json"), completedResult("pre-launch", "investigation", updatedAt));
+  const incomplete = JSON.parse(completedResult("malformed", "investigation", updatedAt));
+  delete incomplete.summary;
+  await writeFile(join(f.directory, "malformed.json"), JSON.stringify(incomplete));
+  const invalidOutcome = JSON.parse(completedResult("bad-outcome", "investigation", updatedAt));
+  await writeFile(join(f.directory, "bad-outcome.json"), JSON.stringify({ ...invalidOutcome, outcome: "complet" }));
+  const { findings, errors } = await f.run([
+    task("pre-launch", "investigation", {
+      workers: { investigation: { status: "closed", result: "pre-launch.json", launched_at: "2026-05-01T14:00:00Z" } },
+    }),
+    task("malformed", "investigation", {
+      workers: { investigation: { status: "closed", result: "malformed.json" } },
+    }),
+    task("bad-outcome", "investigation", {
+      workers: { investigation: { status: "closed", result: "bad-outcome.json" } },
+    }),
+  ]);
+  assert.deepEqual(findings, []);
+  assert.equal(errors.length, 2, JSON.stringify(errors));
+  assert.match(errors[0], /task malformed \(investigation\).*summary must be a non-empty string/);
+  assert.match(errors[1], /task bad-outcome \(investigation\).*outcome must be one of/);
 });
 
 test("flags a branch ahead only for tasks that land by local merge", async (t) => {
@@ -374,7 +400,7 @@ test("flags a running worker whose window is gone, for tasks and rules", async (
   const worker = (extra: Record<string, unknown>) => ({
     status: "running", pane: "block:p1", brief: "b.md", result: "none.json", window: "window:gone", ...extra,
   });
-  await writeFile(join(f.directory, "r.json"), JSON.stringify({ outcome: "complete", updated_at: "2026-05-01T13:00:00Z" }));
+  await writeFile(join(f.directory, "r.json"), completedResult("finished", "investigation", "2026-05-01T13:00:00Z"));
   const worktree = { path: join(f.directory, "wt"), created_by_run: true };
   const { findings, errors } = await f.run([
     task("lost", "implementation", { workers: { implementation: worker({ result: "lost.json" }) }, worktree }),
@@ -576,7 +602,7 @@ test("reports a running worker that ended its turn over 10 minutes ago and saved
   await log("working", ["assistant.turn_end", 30], ["assistant.turn_start", 20]);
   await log("saved", ["assistant.turn_end", 20]);
   await log("parked", ["assistant.turn_end", 20]);
-  await writeFile(join(f.directory, "saved-result.json"), "{}");
+  await writeFile(join(f.directory, "saved-result.json"), JSON.stringify({ outcome: "working" }));
 
   const worker = (name: string, extra = {}) => ({ status: "running", session: name, window, launched_at: minutesAgo(60), ...extra });
   const { findings, errors } = await f.run([

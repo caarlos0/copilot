@@ -326,6 +326,12 @@ function validateReviewObject(value: unknown) {
   }
 }
 
+function validateResultOutcome(outcome: unknown) {
+  if (typeof outcome !== "string" || !(workerOutcomes as readonly string[]).includes(outcome)) {
+    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
+  }
+}
+
 function validateTaskResult(
   input: Record<string, unknown>,
   task: Task,
@@ -359,9 +365,7 @@ function validateTaskResult(
     }
   }
 
-  if (typeof out.outcome !== "string" || !(workerOutcomes as readonly string[]).includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
-  }
+  validateResultOutcome(out.outcome);
 
   if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
     throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
@@ -477,9 +481,7 @@ function validateRuleResult(input: Record<string, unknown>, rule: Rule, role: "i
   else if (out.feedback_id !== null) {
     throw new ResultError(2, "invalid-result", "Rule result feedback_id must be null.");
   }
-  if (typeof out.outcome !== "string" || !(workerOutcomes as readonly string[]).includes(out.outcome)) {
-    throw new ResultError(2, "invalid-result", `outcome must be one of: ${workerOutcomes.join(", ")}.`);
-  }
+  validateResultOutcome(out.outcome);
   if (out.summary !== undefined && out.summary !== null) {
     if (typeof out.summary !== "string" || !out.summary.trim() || out.summary.length > maxWorkerSummary) {
       throw new ResultError(2, "invalid-result", `summary must be a non-empty string of at most ${maxWorkerSummary} characters.`);
@@ -817,6 +819,69 @@ async function runPublish(args: {
   }
 }
 
+function checkTaskResultTiming(worker: Worker, result: ValidatedTaskResult) {
+  const resultMs = Date.parse(result.updated_at);
+  const launchedMs = Date.parse(worker.launched_at ?? "");
+  const summaryMs = Date.parse(worker.summary_at ?? "");
+  if (resultMs < launchedMs) {
+    throw new ResultError(1, "stale-worker-result", `Result updated_at ${result.updated_at} is older than worker launch ${worker.launched_at}.`);
+  }
+  if (resultMs < summaryMs) {
+    throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} is older than mirrored summary_at ${worker.summary_at}.`);
+  }
+  const replay = resultMs === summaryMs;
+  if (replay && worker.summary !== result.summary) {
+    throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} matches mirrored summary_at with different content.`);
+  }
+  return {
+    resultMs,
+    replay,
+    hasWorkerClock: Number.isFinite(summaryMs) || (worker.status !== "closed" && Number.isFinite(launchedMs)),
+  };
+}
+
+const completeResultStates: Record<WorkerRole, readonly State[]> = {
+  investigation: ["initial", "investigation"],
+  implementation: ["implementation", "review"],
+  review: ["review"],
+};
+
+function checkTaskResultState(task: Task, { role, outcome }: ValidatedTaskResult) {
+  if (task.state === "resolved") {
+    throw new ResultError(1, "task-resolved", `Task ${task.id} is already resolved. Refusing late ${role} result.`);
+  }
+  if (task.state === "blocked") {
+    throw new ResultError(1, "task-blocked", `Task ${task.id} is blocked. Unblock it before applying a ${role} result.`);
+  }
+  if (outcome === "complete" && !completeResultStates[role].includes(task.state)) {
+    const worker = role === "investigation" ? "late investigation" : role;
+    throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing ${worker} result.`);
+  }
+}
+
+export function inspectUnprocessedTaskResult(input: unknown, task: Task, workerRole: string, worker: Worker) {
+  if (input === null) return null;
+  if (!isObject(input)) return { error: "Result must be a JSON object." };
+  try {
+    if (input.outcome !== "complete") {
+      validateResultOutcome(input.outcome);
+      return null;
+    }
+    const role = workerRoles.find((role) => role === workerRole);
+    if (!role) return { error: `Unknown worker role: ${workerRole}` };
+    const result = validateTaskResult(input, task, role, { forPublish: false });
+    const { resultMs, replay, hasWorkerClock } = checkTaskResultTiming(worker, result);
+    if (replay) return null;
+    checkTaskResultState(task, result);
+    // Without a summary or active launch, use the task timestamp.
+    if (!hasWorkerClock && !(resultMs > Date.parse(task.updated_at))) return null;
+    return { head: result.head };
+  } catch (error) {
+    if (!(error instanceof ResultError)) throw error;
+    return error.exitCode === 2 ? { error: error.message } : null;
+  }
+}
+
 function planTaskApply(
   factory: Factory,
   task: Task,
@@ -824,36 +889,9 @@ function planTaskApply(
   worker: Worker,
   result: ValidatedTaskResult,
 ): { unchanged: true; reason: string } | { unchanged: false; values: Record<string, string> } {
-  // Launch & replay fences.
-  const resultMs = Date.parse(result.updated_at);
-  if (worker.launched_at) {
-    const launchedMs = Date.parse(worker.launched_at);
-    if (Number.isFinite(launchedMs) && resultMs < launchedMs) {
-      throw new ResultError(1, "stale-worker-result", `Result updated_at ${result.updated_at} is older than worker launch ${worker.launched_at}.`);
-    }
-  }
-  if (worker.summary_at) {
-    const summaryMs = Date.parse(worker.summary_at);
-    if (Number.isFinite(summaryMs)) {
-      if (resultMs < summaryMs) {
-        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} is older than mirrored summary_at ${worker.summary_at}.`);
-      }
-      if (resultMs === summaryMs) {
-        if (worker.summary === result.summary) {
-          return { unchanged: true, reason: "already-applied" };
-        }
-        throw new ResultError(1, "stale-result", `Result updated_at ${result.updated_at} matches mirrored summary_at with different content.`);
-      }
-    }
-  }
-
-  // No rollback from late results.
-  if (task.state === "resolved") {
-    throw new ResultError(1, "task-resolved", `Task ${task.id} is already resolved. Refusing late ${role} result.`);
-  }
-  if (task.state === "blocked") {
-    throw new ResultError(1, "task-blocked", `Task ${task.id} is blocked. Unblock it before applying a ${role} result.`);
-  }
+  const { resultMs, replay } = checkTaskResultTiming(worker, result);
+  if (replay) return { unchanged: true, reason: "already-applied" };
+  checkTaskResultState(task, result);
 
   const values: Record<string, string> = {
     task: task.id,
@@ -889,9 +927,6 @@ function planTaskApply(
 
   // Complete outcome by role.
   if (role === "investigation") {
-    if (task.state !== "investigation" && task.state !== "initial") {
-      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing late investigation result.`);
-    }
     if (result.verdict === "implement") {
       values.state = "implementation";
       values.note = result.summary;
@@ -909,9 +944,6 @@ function planTaskApply(
   }
 
   if (role === "implementation") {
-    if (task.state !== "implementation" && task.state !== "review") {
-      throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing implementation result.`);
-    }
     if (task.pr != null && result.pr != null && resourceId(task.pr) !== resourceId(result.pr)) {
       throw new ResultError(1, "pr-mismatch", `Result PR ${result.pr} does not match recorded task PR ${task.pr}.`);
     }
@@ -1047,9 +1079,6 @@ function planTaskApply(
   }
 
   // Review complete.
-  if (task.state !== "review") {
-    throw new ResultError(1, "stale-state", `Task ${task.id} is in ${task.state}; refusing review result.`);
-  }
   const disposition = result.review_disposition as ReviewDisposition | null | undefined;
   if (!disposition) {
     throw new ResultError(1, "missing-review-disposition", `Complete review result for ${task.id} requires explicit review_disposition (${reviewDispositions.join(", ")}).`);
