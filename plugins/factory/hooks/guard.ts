@@ -162,6 +162,7 @@ const WORKER_BASH_RULES: Rule[] = [
 ];
 
 const PR_WORKER_BASH_RULES: Rule[] = [
+  ...WORKER_BASH_RULES,
   {
     name: "worker-no-pr-watch",
     reason:
@@ -466,11 +467,8 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
   const args: ToolArgs = parsedArgs && typeof parsedArgs === "object" ? (parsedArgs as ToolArgs) : {};
   if (toolName === "bash") {
     const script = String(args.command ?? "");
-    const rules = coordinator
-      ? BASH_RULES
-      : role === "implementation" || role === "review"
-        ? [...WORKER_BASH_RULES, ...PR_WORKER_BASH_RULES]
-        : WORKER_BASH_RULES;
+    const workerRules = role === "implementation" || role === "review" ? PR_WORKER_BASH_RULES : WORKER_BASH_RULES;
+    const rules = coordinator ? BASH_RULES : workerRules;
     for (const command of commands(script)) {
       const rule = rules.find((r) => r.deny(command));
       if (rule) return rule;

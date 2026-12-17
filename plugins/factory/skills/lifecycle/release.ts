@@ -451,7 +451,7 @@ const isFactoryOwnedCommand = (command: string | null | undefined) =>
   typeof command === "string" && /\bfactory\.mjs\s+(?:serve|broker\s+wait)\b/.test(command);
 
 const hasActiveWatcherCommand = (command: string | null | undefined) =>
-  typeof command === "string" && /\b(?:factory\.mjs\s+(?:pr-watch|broker\s+wait)|pr-watch)\b/.test(command);
+  typeof command === "string" && /\b(?:factory\.mjs\s+broker\s+wait|pr-watch)\b/.test(command);
 
 type ResultCheck = { ok: true; data: Record<string, unknown> } | { ok: false; reason: string; detail: string };
 

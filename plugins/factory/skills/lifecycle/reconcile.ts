@@ -111,6 +111,19 @@ async function quietMinutes(worker: Worker | null | undefined, resultTime: numbe
   return Math.floor((Date.now() - event.at) / 60_000);
 }
 
+function isUnprocessedResult(worker: Worker, resultUpdatedAt: string, taskUpdatedAt: string): boolean {
+  const resultAt = Date.parse(resultUpdatedAt);
+  const launchedAt = Date.parse(worker.launched_at || "");
+  const summaryAt = Date.parse(worker.summary_at || "");
+  if (Number.isFinite(summaryAt)) {
+    return resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt);
+  }
+  if (Number.isFinite(launchedAt) && worker.status !== "closed") {
+    return resultAt >= launchedAt;
+  }
+  return resultAt > Date.parse(taskUpdatedAt);
+}
+
 async function reconcile(file: string, branchOverride?: string, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
   const factory: Factory = JSON.parse(await readFile(file, "utf8"));
   const directory = dirname(file);
@@ -173,31 +186,21 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
 
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
-      const result = worker?.result ? await readJSON(join(directory, worker.result)) : null;
-      const resultAt = result?.outcome === "complete" ? Date.parse(result.updated_at) : Number.NaN;
-      const launchedAt = worker?.launched_at ? Date.parse(worker.launched_at) : Number.NaN;
-      const summaryAt = worker?.summary_at ? Date.parse(worker.summary_at) : Number.NaN;
-      const unprocessed =
-        Number.isFinite(resultAt)
-        && (Number.isFinite(summaryAt)
-          ? resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt)
-          : Number.isFinite(launchedAt) && worker?.status !== "closed"
-            ? resultAt >= launchedAt
-            : resultAt > Date.parse(task.updated_at));
-      if (unprocessed) {
+      const resultFile = worker?.result ? join(directory, worker.result) : null;
+      const result = resultFile ? await readJSON(resultFile) : null;
+      if (worker && result?.outcome === "complete" && isUnprocessedResult(worker, result.updated_at, task.updated_at)) {
         findings.push({
           kind: "unprocessed-result",
           task: task.id,
           state: task.state,
           role,
-          result: worker?.result,
+          result: worker.result,
           head: result.head ?? null,
         });
       } else {
         checkMissing(worker, { kind: "worker-missing", task: task.id, role, worktree: task.worktree?.path ?? null });
       }
 
-      const resultFile = worker?.result ? join(directory, worker.result) : null;
       const resultTime = resultFile ? await stat(resultFile).then(({ mtimeMs }) => mtimeMs, () => null) : null;
       const idle = await quietMinutes(worker, resultTime);
       if (idle !== null) {
