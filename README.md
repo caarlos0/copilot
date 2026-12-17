@@ -84,9 +84,10 @@ bun install --cwd plugins/factory --frozen-lockfile
 node --test 'plugins/**/*.test.ts' 'scripts/**/*.test.ts'
 ```
 
-Run `task setup` once in each clone. It enables the pre-commit hook that
-rebuilds the generated `.mjs` bundles. Never edit those bundles by hand. Read
-[AGENTS.md](AGENTS.md) for the full rules.
+Run `task setup` once in each clone to enable the Git hooks. They rebuild
+generated `.mjs` bundles, require signed-off Conventional Commits
+(`git commit -s`), and block rebases. To bring in upstream changes, use
+`git merge --signoff -m "chore: merge origin/main" origin/main`.
 
 ## Release
 

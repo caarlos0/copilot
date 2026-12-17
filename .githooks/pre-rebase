@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "pre-rebase: merge upstream instead of rebasing." >&2
+exit 1

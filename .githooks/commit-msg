@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+if ! head -n 1 "$1" | grep -Eq '^[[:alpha:]][[:alnum:]_-]*(\([^)]+\))?!?: [^[:space:]]'; then
+  echo "commit-msg: use a Conventional Commit subject, e.g. fix(factory): handle missing input" >&2
+  exit 1
+fi
+
+committer=$(git var GIT_COMMITTER_IDENT | sed 's/> .*/>/')
+if ! git interpret-trailers --parse "$1" | grep -Fxiq "Signed-off-by: $committer"; then
+  echo "commit-msg: sign off with git commit -s or git merge --signoff." >&2
+  exit 1
+fi

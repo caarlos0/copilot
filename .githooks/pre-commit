@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild the generated bundles of each plugin whose build input is staged, and stage them.
+# Rebuild plugins with staged build inputs or bundles, and stage the results.
 # Install with `task setup`.
 set -eu
 
@@ -12,8 +12,12 @@ fi
 for package in plugins/*/package.json; do
   [ -f "$package" ] || continue
   plugin=${package%/package.json}
-  if ! $all; then
-    printf '%s\n' "$staged" | grep -E "^$plugin/(package\.json|bun\.lock|.+\.ts)$" | grep -Evq '\.test\.ts$' || continue
+  if ! $all && ! printf '%s\n' "$staged" | grep -E "^$plugin/(package\.json|bun\.lock|.+\.ts)$" | grep -Evq '\.test\.ts$'; then
+    printf '%s\n' "$staged" | grep -Eq "^$plugin/.+\.mjs$" || continue
+    if ! git diff --quiet -- ":(glob)$plugin/**/*.mjs"; then
+      echo "pre-commit: rebuilding $plugin would overwrite unstaged bundle changes." >&2
+      exit 1
+    fi
   fi
 
   if ! command -v bun >/dev/null 2>&1; then
