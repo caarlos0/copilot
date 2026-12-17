@@ -19,13 +19,14 @@ The path comes from "worktreePathTemplate" in $COPILOT_HOME/settings.json
 {branchSlug}. A leading "~" is the home directory. If the template is not set,
 the path is ~/Developer/worktrees/{repo}/{branch}.
 
-create makes a branch from local HEAD (or from --base REF). If a worktree
-already has the branch, create uses that worktree. delete removes a clean
-worktree whose tip is in the default branch or in a remote branch. --force
-skips both checks. A squash-merged branch is in neither. For that case, use
---merged-pr. Then delete asks gh if the PR is merged and if its head is the
-worktree tip or an ancestor of it. If both are true, delete removes the clean
-worktree and deletes the branch. It never asks the user.
+create fetches and branches from origin's default branch (origin/main or
+origin/master) when origin exists, falling back to local HEAD (or uses
+--base REF). If a worktree already has the branch, create uses that worktree.
+delete removes a clean worktree whose tip is in the default branch or in a
+remote branch. --force skips both checks. A squash-merged branch is in neither.
+For that case, use --merged-pr. Then delete asks gh if the PR is merged and if
+its head is the worktree tip or an ancestor of it. If both are true, delete
+removes the clean worktree and deletes the branch. It never asks the user.
 Exit codes: 1 usage, 2 refused, 3 not found, 4 git or gh failed.`;
 
 const DEFAULT_TEMPLATE = "~/Developer/worktrees/{repo}/{branch}";
@@ -59,7 +60,7 @@ function run(cmd: string, args: string[], cwd?: string) {
 const git = (cwd: string, ...args: string[]) => run("git", args, cwd);
 const gitOk = (cwd: string, ...args: string[]) => {
   try {
-    execFileSync("git", args, { cwd, stdio: "ignore" });
+    execFileSync("git", args, { cwd, stdio: "ignore", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
     return true;
   } catch {
     return false;
@@ -163,7 +164,36 @@ function repoSlug(cwd: string) {
   return url.replace(/\.git$/, "").split(/[:/]/).slice(-2).join("/");
 }
 
-function create(ctx: Context, name: string, { pr, base }: { pr?: string; base: string }) {
+function resolveCreateBase(cwd: string, explicitBase?: string): string {
+  if (explicitBase !== undefined) return explicitBase;
+  if (!gitOk(cwd, "remote", "get-url", "origin")) return "HEAD";
+
+  let originHead = "";
+  try {
+    originHead = git(cwd, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").replace(/^origin\//, "");
+  } catch {}
+  const localDefault = defaultBranch(cwd);
+  const candidates = [...new Set([originHead, localDefault, "main", "master"].filter((b): b is string => Boolean(b)))];
+
+  for (const branch of candidates) {
+    if (
+      gitOk(cwd, "fetch", "--quiet", "origin", branch) &&
+      gitOk(cwd, "show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`)
+    ) {
+      return `origin/${branch}`;
+    }
+  }
+
+  for (const branch of candidates) {
+    if (gitOk(cwd, "show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`)) {
+      return `origin/${branch}`;
+    }
+  }
+
+  return "HEAD";
+}
+
+function create(ctx: Context, name: string, { pr, base: explicitBase }: { pr?: string; base?: string }) {
   const path = templatePath(ctx, name);
   const existing = find(ctx, name, path);
   if (existing) {
@@ -193,7 +223,9 @@ function create(ctx: Context, name: string, { pr, base }: { pr?: string; base: s
     git(ctx.cwd, "worktree", "add", path, name);
     return { path: real(path), branch: name, created_by_run: true };
   }
-  git(ctx.cwd, "worktree", "add", "-b", name, path, base);
+  const base = resolveCreateBase(ctx.cwd, explicitBase);
+  const trackArgs = base.startsWith("origin/") ? ["--no-track"] : [];
+  git(ctx.cwd, "worktree", "add", ...trackArgs, "-b", name, path, base);
   return { path: real(path), branch: name, created_by_run: true, base };
 }
 
@@ -399,7 +431,7 @@ function plan(argv: string[]): Outcome {
       allowPositionals: true,
       options: {
         pr: { type: "string" },
-        base: { type: "string", default: "HEAD" },
+        base: { type: "string" },
         force: { type: "boolean", default: false },
         "default-branch": { type: "string" },
         "merged-pr": { type: "string" },
