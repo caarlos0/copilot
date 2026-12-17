@@ -415,7 +415,7 @@ test("guard applies only no-relative-escape to factory workers and skips unrelat
   assert.equal(callHook({}, escapeBash), null);
 });
 
-test("impl-no-pr-watch denies CI/PR watch commands for implementation workers only", () => {
+test("worker-no-pr-watch denies CI/PR watch commands for both implementation and review workers", () => {
   const file = join(scratch, "impl-watch-factory.json");
   writeFileSync(
     file,
@@ -426,6 +426,7 @@ test("impl-no-pr-watch denies CI/PR watch commands for implementation workers on
           workers: {
             implementation: { session: "impl-session-1" },
             review: { session: "review-session-1" },
+            investigation: { session: "inv-session-1" },
           },
         },
       ],
@@ -445,38 +446,35 @@ test("impl-no-pr-watch denies CI/PR watch commands for implementation workers on
     "gh wait 42",
     "node /abs/path/to/factory.mjs pr-watch 42",
     "node /abs/path/to/factory.mjs pr-watch 42 --role implementation",
+    "node /abs/path/to/factory.mjs pr-watch 42 --role review",
     "bun factory.mjs pr-watch 42",
     "env -u FOO GH_REPO=o/r gh run watch 123",
     "sh -c 'gh pr checks --watch 42'",
     "git status && gh pr checks --watch 42",
   ];
   for (const command of deniedCommands) {
-    denied(runWith(implEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), "impl-no-pr-watch");
+    denied(runWith(implEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), "worker-no-pr-watch");
+    denied(runWith(reviewEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), "worker-no-pr-watch");
   }
 
-  const allowedImplCommands = [
+  const allowedCommands = [
     "gh pr view 42 --json state,headRefOid",
     "gh pr checks 42",
     "gh pr checks --watch=false 42",
     "gh pr checks -R owner/watch 42",
     "gh pr checks -Rowner/watch 42",
+    "gh event list",
     'gh pr create --title "watch" --body "never run gh pr checks --watch"',
     'node -e "console.log(\'factory.mjs pr-watch\')"',
+    "node /abs/path/to/factory.mjs broker wait /tmp/f.json --task t1",
     "git status",
   ];
-  for (const command of allowedImplCommands) {
+  for (const command of allowedCommands) {
     assert.equal(runWith(implEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), null, command);
-  }
-
-  // Review workers are still allowed to run pr-watch and gh event listen.
-  for (const command of [
-    "node /abs/path/to/factory.mjs pr-watch 42 --role review",
-    "gh event listen --follow --resource https://github.com/o/r/pull/42",
-  ]) {
     assert.equal(runWith(reviewEnv, { toolName: "bash", toolArgs: { command }, cwd: worktree }), null, command);
   }
 
-  // Session-registry fallback resolves role without FACTORY_ROLE env var.
+  // Session-registry fallback resolves role without FACTORY_ROLE env var for both roles.
   const registryEnv = { FACTORY_FILE: file };
   denied(
     runWith(registryEnv, {
@@ -485,26 +483,37 @@ test("impl-no-pr-watch denies CI/PR watch commands for implementation workers on
       cwd: worktree,
       sessionId: "impl-session-1",
     }),
-    "impl-no-pr-watch",
+    "worker-no-pr-watch",
   );
-  assert.equal(
+  denied(
     runWith(registryEnv, {
       toolName: "bash",
       toolArgs: { command: "node /abs/factory.mjs pr-watch 42 --role review" },
       cwd: worktree,
       sessionId: "review-session-1",
     }),
-    null,
+    "worker-no-pr-watch",
+  );
+  denied(
+    runWith(registryEnv, {
+      toolName: "bash",
+      toolArgs: { command: "gh event listen --follow --resource https://github.com/o/r/pull/42" },
+      cwd: worktree,
+      sessionId: "review-session-1",
+    }),
+    "worker-no-pr-watch",
   );
 
-  // FACTORY_COORDINATOR=0 disables the guard for implementation workers too.
-  assert.equal(
-    runWith(
-      { ...implEnv, FACTORY_COORDINATOR: "0" },
-      { toolName: "bash", toolArgs: { command: "gh pr checks --watch 42" }, cwd: worktree },
-    ),
-    null,
-  );
+  // FACTORY_COORDINATOR=0 disables the guard for implementation and review workers too.
+  for (const env of [implEnv, reviewEnv]) {
+    assert.equal(
+      runWith(
+        { ...env, FACTORY_COORDINATOR: "0" },
+        { toolName: "bash", toolArgs: { command: "gh pr checks --watch 42" }, cwd: worktree },
+      ),
+      null,
+    );
+  }
 });
 
 test("guard denies manage_schedule and git reset for coordinator and git stash for coordinator and workers", () => {

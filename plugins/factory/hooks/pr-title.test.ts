@@ -170,7 +170,7 @@ test("gh pr create updates workers.implementation.name and emits worker.renamed 
   await installFakeGh({ number: 999, title: "Should not be called" });
   const out = run(
     payload({
-      command: 'gh pr create --title "Add retry to pr-watch" --body "Fixes #42"',
+      command: 'gh pr create --title "Add retry to broker wait" --body "Fixes #42"',
       output: "https://github.com/owner/repo/pull/57\n<exited with exit code 0>",
     }),
   );
@@ -179,7 +179,7 @@ test("gh pr create updates workers.implementation.name and emits worker.renamed 
   await assert.rejects(stat(ghCalls), { code: "ENOENT" });
 
   const factory = await readFactory();
-  assert.equal(factory.tasks[0].workers.implementation.name, "#57: Add retry to pr-watch (implement)");
+  assert.equal(factory.tasks[0].workers.implementation.name, "#57: Add retry to broker wait (implement)");
   const events = await readEvents();
   const renamed = events.filter((e: any) => e.type === "worker.renamed");
   assert.equal(renamed.length, 1);
@@ -187,9 +187,9 @@ test("gh pr create updates workers.implementation.name and emits worker.renamed 
   assert.equal(renamed[0].task, "issue-42");
   assert.deepEqual(renamed[0].data, {
     role: "implementation",
-    name: "#57: Add retry to pr-watch (implement)",
+    name: "#57: Add retry to broker wait (implement)",
     pr_number: 57,
-    pr_title: "Add retry to pr-watch",
+    pr_title: "Add retry to broker wait",
     pr: "https://github.com/owner/repo/pull/57",
     pane: "block:impl",
     window: "win:impl",

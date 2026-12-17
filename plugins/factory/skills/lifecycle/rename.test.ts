@@ -45,12 +45,12 @@ async function setup(t: TestContext, opts: SetupOptions = {}) {
     session: SESSION_ID,
     pane: PANE_ID,
     window: WINDOW_ID,
-    name: "#57: Add retry to pr-watch (implement)",
+    name: "#57: Add retry to broker wait (implement)",
     ...opts.workerOverrides,
   };
   const task: Task = {
     id: "issue-42",
-    title: "Add retry to pr-watch",
+    title: "Add retry to broker wait",
     state: "implementation",
     updated_at: now,
     revision: 1,
@@ -260,7 +260,7 @@ test("idle worker renames tab first, rechecks, then sends /rename and Return wit
 });
 
 test("tab no-op skips window rename and full no-op returns unchanged with zero Rex writes", async (t) => {
-  const tabMatches = await setup(t, { windowName: "#57: Add retry to pr-watch (implement)" });
+  const tabMatches = await setup(t, { windowName: "#57: Add retry to broker wait (implement)" });
   const r1 = await renameWorker({ file: tabMatches.file, task: "issue-42", role: "implementation" }, tabMatches.makeDeps());
   assert.equal(r1.exitCode, 0);
   assert.equal(r1.result.status, "applied");
@@ -269,8 +269,8 @@ test("tab no-op skips window rename and full no-op returns unchanged with zero R
   assert.ok(!tabMatches.rexCalls.some((c) => c[0] === "window" && c[1] === "rename"));
 
   const bothMatch = await setup(t, {
-    windowName: "#57: Add retry to pr-watch (implement)",
-    workspaceName: "#57: Add retry to pr-watch (implement)",
+    windowName: "#57: Add retry to broker wait (implement)",
+    workspaceName: "#57: Add retry to broker wait (implement)",
   });
   const r2 = await renameWorker({ file: bothMatch.file, task: "issue-42", role: "implementation" }, bothMatch.makeDeps());
   assert.equal(r2.exitCode, 0);
@@ -292,7 +292,7 @@ test("dry-run performs reads only and makes no Rex writes", async (t) => {
     reason: "dry-run",
     task: "issue-42",
     role: "implementation",
-    name: "#57: Add retry to pr-watch (implement)",
+    name: "#57: Add retry to broker wait (implement)",
     pane: PANE_ID,
     window: WINDOW_ID,
     tab_status: "would-rename",

@@ -2185,16 +2185,23 @@ test("skill documents factory.mjs brief and worker launch", () => {
 });
 
 test("the standing cost lines are defined in brief.ts and mapped in improve.md", () => {
-  const lines = standingCostLines("FACTORY");
-  assert.match(lines, /1\. Never poll.*background task.*async bash.*self-wake schedule shorter than 20\s+minutes.*native `\/pr` loop.*never\s+watch CI or run `pr-watch`.*blocking waiter/si);
-  assert.doesNotMatch(lines, /node FACTORY pr-watch/);
-  assert.match(lines, /2\. View a file before you edit it\..*edit, not create, for a file that\s+exists/s);
-  assert.match(lines, /3\. This brief has the default for every decision.*nudges in one message/s);
-  assert.doesNotMatch(lines, /closes your pane|`waiting` result/i);
+  const localLines = standingCostLines("FACTORY");
+  assert.match(localLines, /1\. Never poll.*background task.*async bash.*self-wake schedule shorter than 20\s+minutes.*blocking waiter.*never watch CI or run\s+`pr-watch`/si);
+  assert.doesNotMatch(localLines, /node FACTORY pr-watch/);
+  assert.match(localLines, /2\. View a file before you edit it\..*edit, not create, for a file that\s+exists/s);
+  assert.match(localLines, /3\. This brief has the default for every decision.*nudges in one message/s);
+  assert.doesNotMatch(localLines, /closes your pane|`waiting` result/i);
+
+  const prLines = standingCostLines("FACTORY", { prWorkflow: true });
+  assert.match(prLines, /1\. Never poll.*self-wake schedule shorter than 20 minutes.*never watch CI or run\s+`pr-watch`.*native `\/pr` loop/si);
+  assert.match(prLines, /Do not expect coordinator or reviewer nudges/s);
+  assert.doesNotMatch(prLines, /blocking waiter/i);
+
   const improve = readFileSync(join(import.meta.dirname, "improve.md"), "utf8");
   for (const signal of ["tools.manage_schedule.calls", "tools.create.failures", "tools.edit.failures"]) {
     assert.ok(improve.includes(signal), signal);
   }
+  assert.doesNotMatch(improve, /low `gh_wait`/);
 });
 
 test("the worker deny flags are defined in launch.ts", () => {

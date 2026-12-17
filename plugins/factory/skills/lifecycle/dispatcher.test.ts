@@ -31,7 +31,6 @@ const commands: [string[], number, RegExp][] = [
   [["shot", "--help"], 0, /Screenshot the factory dashboard/],
   [["archive"], 2, /Usage: node factory\.mjs archive clean/],
   [["session-metrics", "--help"], 0, /Measure Copilot sessions/],
-  [["pr-watch", "--help"], 0, /Usage: node factory\.mjs pr-watch/],
   [["land", "--help"], 0, /Verify a task landing/],
 ];
 
@@ -64,6 +63,12 @@ test("unknown or missing worker subcommand exits 2", () => {
   const unknown = run(["worker", "nope"]);
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /Unknown worker command "nope"/);
+});
+
+test("pr-watch is retired and rejected as an unknown command", () => {
+  const res = run(["pr-watch", "--help"]);
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /Unknown command "pr-watch"/);
 });
 
 test("no command exits 2 and --help exits 0, both with the command list", () => {

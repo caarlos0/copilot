@@ -7,7 +7,7 @@ import writeFileAtomic from "write-file-atomic";
 import { resolveFactory } from "./broker.ts";
 import {
   artifactName, isObject, modelRoles, validate,
-  type Factory, type Rule, type Task, type Worker, type WorkerRole,
+  type Factory, type LeverSpend, type Rule, type Task, type Worker, type WorkerRole,
 } from "./factory-data.ts";
 import { withWriteLock } from "./tasks.ts";
 
@@ -28,14 +28,50 @@ export const REX_RULES = `Rex rules:
 export const INVESTIGATION_HARD_LINE =
   "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.";
 
-export function standingCostLines(_factoryScript?: string) {
+export type ReviewTier = "standard" | "precision" | "panel";
+
+export function resolveReviewTier(reviewMode?: string, spend?: LeverSpend | null): ReviewTier {
+  if (reviewMode) {
+    if (/\b(?:panel|max)\b/i.test(reviewMode)) return "panel";
+    if (/\b(?:precision|high)\b/i.test(reviewMode)) return "precision";
+    if (/\b(?:standard|single)\b/i.test(reviewMode)) return "standard";
+  }
+  if (spend === "max") return "panel";
+  if (spend === "standard") return "standard";
+  return "precision";
+}
+
+const PR_REVIEW_COMMON_RULES =
+  "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.";
+
+export function prReviewPrompt(tier: ReviewTier): string {
+  if (tier === "standard") {
+    return `Review this PR as a single reviewer on request for correctness, security, and regressions. ${PR_REVIEW_COMMON_RULES}`;
+  }
+  if (tier === "panel") {
+    return `Use the cross-model-review skill in panel mode (2-3 blind independent models from different providers, at most 5 agreed or proof-checked findings). ${PR_REVIEW_COMMON_RULES}`;
+  }
+  return `Use the cross-model-review skill in precision mode (1 reviewer, at most 2 proven P1-P3 findings). ${PR_REVIEW_COMMON_RULES}`;
+}
+
+export function standingCostLines(_factoryScript?: string, options?: { prWorkflow?: boolean }) {
+  if (options?.prWorkflow) {
+    return `Standing cost lines:
+1. Never poll, never wait in a sync shell call, never use sleep loops, never
+   use a self-wake schedule shorter than 20 minutes, and never watch CI or run
+   \`pr-watch\`. Run ONLY the native \`/pr\` loop command named in this brief.
+2. View a file before you edit it. Use edit, not create, for a file that
+   exists.
+3. This brief has the default for every decision you may face. Use it and do
+   not ask. Do not expect coordinator or reviewer nudges; the native \`/pr\`
+   loops handle review and CI cycles directly on GitHub.`;
+  }
   return `Standing cost lines:
 1. Never poll, and always wait in a background task (async bash, mode async).
    Never wait in a sync shell call, never in the foreground, never with sleep
-   loops, and never with a self-wake schedule shorter than 20 minutes. On a PR
-   task, run ONLY the native \`/pr\` loop command named in this brief and never
-   watch CI or run \`pr-watch\`; otherwise use the blocking waiter in an attached
-   async shell.
+   loops, and never with a self-wake schedule shorter than 20 minutes. Use the
+   blocking waiter in an attached async shell; never watch CI or run
+   \`pr-watch\`.
 2. View a file before you edit it. Use edit, not create, for a file that
    exists.
 3. This brief has the default for every decision you may face. Use it and do
@@ -329,6 +365,7 @@ export type RenderContext = {
   title: string;
   issue: string | null;
   pr: string | null;
+  spend?: LeverSpend | null;
   feedbackId: string | null;
   briefPath: string;
   resultPath: string;
@@ -532,11 +569,14 @@ export function renderBrief(ctx: RenderContext) {
     lines.push("", "## Evidence required", formatList(evidence));
   }
 
+  const canOpenPr = pr !== null || issue !== null || permissions.open_pr;
   if (role === "implementation") {
     lines.push(
       "",
       "## Implementation rules",
-      "- Update your branch from main before you report. Do it again each time the factory tells you that main moved. If the task has no PR, run `git rebase main` (never merge main). If the task has a PR, run `git merge main` and push, never rebase and never force-push.",
+      canOpenPr
+        ? `- Update your branch from main before you open or report the PR using \`git merge main\` and push (never rebase and never force-push). Once the PR is open, let \`${permissions.merge ? "/pr agentmerge" : "/pr auto"}\` handle base updates and conflicts on the PR branch without coordinator nudges.`
+        : "- Update your branch from main before you report, and again each time the factory tells you that main moved, using `git rebase main` (never merge main).",
       permissions.merge
         ? "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never force-push, mark ready or request reviewers; merge only after verifying Lever authority (`autonomy-dial` / `may_merge`). (A task without a PR has no push: commit locally.)"
         : "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)",
@@ -546,11 +586,10 @@ export function renderBrief(ctx: RenderContext) {
         ? [`- For a UI change, when a browser is available, run \`node ${factoryScript} shot\` and name the screenshot path in the result, or save a partial result that says what was not seen.`]
         : []),
       "",
-      standingCostLines(factoryScript),
+      standingCostLines(factoryScript, { prWorkflow: canOpenPr }),
     );
   }
 
-  const canOpenPr = pr !== null || issue !== null || permissions.open_pr;
   if (canOpenPr && role === "implementation") {
     lines.push(
       "",
@@ -571,15 +610,16 @@ export function renderBrief(ctx: RenderContext) {
       "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.",
     );
   } else if (pr && role === "review") {
-    const watchCmd = `node ${shellQuote(factoryScript)} pr-watch ${shellQuote(pr)} --role review`;
+    const tier = resolveReviewTier(input.review_mode, ctx.spend);
+    const reviewCmd = `/pr changed ${prReviewPrompt(tier)}`;
     lines.push(
       "",
       "## PR monitoring",
-      `- Watcher command: \`${watchCmd}\` (uses \`gh event listen\` for head and state changes; pass \`--head <SHA>\` with the last reviewed SHA when re-arming so pushes during review are not missed).`,
-      "- Post actionable findings directly as GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never message, nudge, or relay review findings to the implementer or coordinator.",
-      "- Start the watcher in a background task (attached async bash, `mode: \"async\"`). Never wait in a sync shell call, never in the foreground, and never with sleep loops.",
-      "- On each new `head` event, review the new head, post GitHub PR review feedback when findings exist, save the result, emit `worker.result`, then start the watcher again with `--head <reviewed-sha>`. Stop when the PR merges or closes.",
-      "- On a GitHub rate-limit error (or watcher exit 3), do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.",
+      `- PR review loop command: \`${reviewCmd}\``,
+      "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher.",
+      "- Post actionable findings directly as comment-only GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never approve, request changes, edit code, push, merge, or message, nudge, or relay findings to the implementer or coordinator.",
+      "- After each reviewed head, save the result and emit `worker.result`. Stay in `/pr changed` until the PR merges or closes, then stop and become idle.",
+      "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.",
     );
   } else if (monitoring.length) {
     lines.push("", "## Monitoring", formatList(monitoring));
@@ -699,17 +739,18 @@ export function validateBriefContent(
   if (!content.includes("worker.result") || !content.includes("worker.blocked")) {
     throw new RefusalError("Brief must include both worker.result and worker.blocked broker emit commands.");
   }
+  if (
+    /Fallback only if.*(?:pr-watch|gh\s+event)/i.test(content)
+    || /Watcher command:.*(?:pr-watch|gh\s+event)/i.test(content)
+    || /\bpr-watch\b[^\n]*--role\s+(?:implementation|review)\b/i.test(content)
+    || /\b(?:node|bun)\s+\S*factory\.mjs\s+pr-watch\b/i.test(content)
+    || /\bgh\s+event\s+listen\s+--/i.test(content)
+  ) {
+    throw new RefusalError("Brief must not instruct pr-watch or gh event listen; use native /pr auto, /pr agentmerge, or /pr changed.");
+  }
   if (expected.role === "implementation") {
     if (!content.includes("Standing cost lines:") || !content.includes("View a file before you edit it.")) {
       throw new RefusalError("Implementation brief must include the verbatim Standing cost lines.");
-    }
-    if (
-      /Fallback only if.*pr-watch/i.test(content)
-      || /Watcher command:.*pr-watch/i.test(content)
-      || /\bpr-watch\b[^\n]*--role\s+implementation\b/i.test(content)
-      || /\b(?:node|bun)\s+\S*factory\.mjs\s+pr-watch\b/i.test(content)
-    ) {
-      throw new RefusalError("Implementation brief must not instruct pr-watch or a watcher fallback; use /pr auto or /pr agentmerge.");
     }
     const prWorkflow = Boolean(expected.pr || expected.issue || expected.openPr);
     if (
@@ -720,8 +761,8 @@ export function validateBriefContent(
       throw new RefusalError("Implementation brief for a PR task must include pr.merged and the dedicated /pr auto or /pr agentmerge contract.");
     }
   }
-  if (expected.role === "review" && expected.pr && !content.includes("pr-watch")) {
-    throw new RefusalError("Review brief for a PR task must include the pr-watch command.");
+  if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
+    throw new RefusalError("Review brief for a PR task must include the /pr changed review loop command.");
   }
   if (expected.role === "investigation" && !content.includes(INVESTIGATION_HARD_LINE)) {
     throw new RefusalError("Investigation brief must include the read-only investigation hard line.");
@@ -826,6 +867,7 @@ export async function generateBrief(options: {
       title,
       issue,
       pr,
+      spend: factory.lever?.spend ?? null,
       feedbackId,
       briefPath: paths.brief,
       resultPath: paths.result,

@@ -26,8 +26,8 @@ test("maps each role to its lowercase label in parentheses", async () => {
 test("keeps #N, owner/repo#N and task-ID refs, and reads a bare number as #N", async () => {
   const workerName = await load();
   assert.equal(
-    workerName({ role: "review", ref: "#57", summary: "Add retry to pr-watch" }),
-    "#57: Add retry to pr-watch (review)",
+    workerName({ role: "review", ref: "#57", summary: "Add retry to broker wait" }),
+    "#57: Add retry to broker wait (review)",
   );
   assert.equal(workerName({ role: "review", ref: "octo/api#9", summary: "Fix" }), "octo/api#9: Fix (review)");
   assert.equal(workerName({ role: "review", ref: "42", summary: "Fix" }), "#42: Fix (review)");

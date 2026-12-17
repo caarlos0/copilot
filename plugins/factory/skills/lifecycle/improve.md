@@ -30,7 +30,7 @@ The brief provides `WINDOW_START` and absolute paths for:
    available):
    - **Spend:** `usage.cost`, tokens, low `cache_read_tokens` -> narrow briefs, lower caps, fewer review models.
    - **Speed / Idle:** `wall_minutes`, `turns`, `idle.minutes` -> remove steps, start workers sooner. (Event logs omit tool runtimes; `idle` includes user/notification waits.)
-   - **Polling:** high `commands.sleep` / `commands.status_reads` / `tools.manage_schedule.calls`, low `gh_wait`.
+   - **Polling:** high `commands.sleep` / `commands.status_reads` / `tools.manage_schedule.calls`.
    - **Failures:** `tools.<name>.failures` (e.g. `tools.create.failures`, `tools.edit.failures`).
    - **User waits / steering:** `tools.ask_user.calls`, `user_messages`, `attention.requested` -> `attention.resolved` latency in `<owner.repo>-factory-events.jsonl`.
    - Note: `commands.sleep`/`commands.status_reads`/`tools.manage_schedule.calls`, `tools.create.failures`/`tools.edit.failures`, and worker steering (`user_messages`) are already covered by `standingCostLines` in `brief.ts`. If still high, report whether the brief omitted the line or the worker ignored it — do not re-propose the line.

@@ -1,9 +1,9 @@
 // preToolUse guard for the factory coordinator and workers. Reads the hook
 // payload on stdin and prints a deny decision only when a rule matches.
 // Coordinator sessions get coordinator rules; factory workers (see gate.ts)
-// get worker rules (and implementation workers also get impl-no-pr-watch) plus
-// no-relative-escape. Anything else, including any parse error, prints nothing,
-// which allows the call.
+// get worker rules (and implementation/review workers also get
+// worker-no-pr-watch) plus no-relative-escape. Anything else, including any
+// parse error, prints nothing, which allows the call.
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -81,7 +81,7 @@ const GH_VALUE_FLAGS = new Set([
 const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"]);
 const NODE_EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
 
-function isImplWatchCommand(command: string): boolean {
+function isPrWatchCommand(command: string): boolean {
   const words = tokenizeShell(command)
     .filter((t) => !t.redirect && !t.skip)
     .map((t) => t.value);
@@ -161,12 +161,12 @@ const WORKER_BASH_RULES: Rule[] = [
   GIT_STASH_RULE,
 ];
 
-const IMPLEMENTATION_BASH_RULES: Rule[] = [
+const PR_WORKER_BASH_RULES: Rule[] = [
   {
-    name: "impl-no-pr-watch",
+    name: "worker-no-pr-watch",
     reason:
-      "Implementation workers never watch CI or run pr-watch. Run /pr auto (or /pr agentmerge when authorized) and let /pr handle CI, review comments, conflicts, and merges.",
-    deny: isImplWatchCommand,
+      "Implementation and review workers never watch CI or run pr-watch. Use /pr auto or /pr agentmerge (implementation) or /pr changed <review prompt> (review).",
+    deny: isPrWatchCommand,
   },
 ];
 
@@ -468,8 +468,8 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
     const script = String(args.command ?? "");
     const rules = coordinator
       ? BASH_RULES
-      : role === "implementation"
-        ? [...WORKER_BASH_RULES, ...IMPLEMENTATION_BASH_RULES]
+      : role === "implementation" || role === "review"
+        ? [...WORKER_BASH_RULES, ...PR_WORKER_BASH_RULES]
         : WORKER_BASH_RULES;
     for (const command of commands(script)) {
       const rule = rules.find((r) => r.deny(command));

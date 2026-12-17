@@ -18,7 +18,6 @@ const commands: Record<string, Command> = {
   shot: () => import("./shot.ts"),
   archive: () => import("./archive.ts"),
   "session-metrics": () => import("./session-metrics.ts"),
-  "pr-watch": () => import("./pr-watch.ts"),
   land: () => import("./land.ts"),
 };
 
@@ -57,7 +56,6 @@ Commands:
   shot                      Screenshot the dashboard
   archive clean FILE        Delete old task artifacts
   session-metrics FILE      Count the events of the factory sessions
-  pr-watch                  Watch a pull request for review (head/state via gh event)
   land verify FILE --task ID
                             Verify a PR or local landing and resolve the task as merged
   hook guard|attention|stop|pr-title

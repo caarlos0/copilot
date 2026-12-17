@@ -92,23 +92,29 @@ and `--split=right` placement.
 - **Investigation (`coding:scout`):** read-only. Release the pane once its
   result is verified complete and the worker is idle.
 - **Implementation:** runs in its own task worktree (never the primary
-  checkout). Updates from `main` before reporting and when `main` moves
-  (`git rebase main` without a PR; `git merge main` and push with a PR;
-  never use `git stash`). Commits and pushes its task branch itself. For PR
-  tasks, runs only `/pr auto` (or `/pr agentmerge` when authorized) and never
-  watches CI or runs `pr-watch` (enforced by the `impl-no-pr-watch` guard).
-  Keep its pane open until the task is `resolved` or the user asks to close it.
+  checkout). For local-only tasks (no PR), updates from `main` before
+  reporting and when `main` moves (`git rebase main`; never use `git stash`).
+  For PR tasks, merges `main` before opening/reporting the PR (`git merge main`
+  and push, never rebase or force-push), then runs only `/pr auto` (or
+  `/pr agentmerge` when authorized) and never watches CI or runs `pr-watch`
+  (enforced by the `worker-no-pr-watch` guard) — no coordinator or reviewer
+  nudges. Keep its pane open until the task is `resolved` or the user asks to
+  close it.
 - **Review (`coding:caarlos0` + `cross-model-review`):** read-only, governed by
-  resolved spend (standard: on request; high: one precision reviewer; max or
-  requested: panel). Launched beside the implementation worker with
-  `--split=right` (or in its own tab for external PRs). For PR tasks, posts
-  findings directly as GitHub PR review feedback without messaging or nudging
-  the implementation worker or coordinator, then watches for head/state changes
-  with `factory.mjs pr-watch PR --role review --head <reviewed-sha>` in an
-  attached async bash shell. PR review findings keep the task in `review`
-  (clearing `reviewed_head` and `merge`) while `/pr` addresses the review and
-  pushes a new head; local-only tasks (no PR) still return to `implementation`
-  on findings. Keep its pane open until `resolved`.
+  resolved spend (standard: on request, single reviewer; high:
+  `cross-model-review` precision mode, 1 reviewer, at most 2 proven P1-P3
+  findings; max or requested: `cross-model-review` panel mode, 2-3 blind
+  independent models, at most 5 agreed/proof-checked findings). Launched beside
+  the implementation worker with `--split=right` (or in its own tab for
+  external PRs). For PR tasks, runs only `/pr changed <review prompt>` to watch
+  and review each new PR head automatically (never `pr-watch`, `gh event
+  listen`, or CI watchers — enforced by `worker-no-pr-watch`), posting
+  comment-only GitHub PR review feedback without approving, requesting changes,
+  editing, pushing, merging, or relaying findings to the implementation worker
+  or coordinator. PR review findings keep the task in `review` (clearing
+  `reviewed_head` and `merge`) while `/pr` addresses the review and pushes a
+  new head; local-only tasks (no PR) still return to `implementation` on
+  findings. Keep its pane open until `resolved`.
 
 ### Never park a worker-fixable task
 
@@ -145,8 +151,9 @@ For each abnormal `stop` finding from `factory.mjs reconcile`:
 - For local-only tasks (no PR), the implementation worker rebases onto the
   default branch and lands with `git merge --ff-only` (never create a merge
   commit; never `git reset` on the default branch).
-- **Landing queue:** overlapping tasks land one at a time. Notify only the next
-  task in queue when `main` moves.
+- **Landing queue:** overlapping tasks land one at a time. For local-only
+  tasks (no PR), notify only the next task in queue when `main` moves; PR
+  tasks rely on `/pr auto` or `/pr agentmerge` for base updates.
 - On `pr.merged` or local landing, in the same turn:
   1. Run `factory.mjs land verify` to confirm the merge on GitHub or locally.
   2. Mirror the final worker result with `factory.mjs write`.

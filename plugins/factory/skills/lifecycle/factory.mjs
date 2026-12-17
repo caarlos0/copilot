@@ -3693,8 +3693,10 @@ __export(exports_brief, {
   defaultFactoryScript: () => defaultFactoryScript,
   generateBrief: () => generateBrief,
   main: () => main4,
+  prReviewPrompt: () => prReviewPrompt,
   renderBrief: () => renderBrief,
   renderInstructions: () => renderInstructions,
+  resolveReviewTier: () => resolveReviewTier,
   shellQuote: () => shellQuote,
   standingCostLines: () => standingCostLines,
   validateBriefContent: () => validateBriefContent,
@@ -3706,14 +3708,48 @@ import { mkdir as mkdir2, readFile as readFile6 } from "node:fs/promises";
 import { basename as basename5, dirname as dirname4, extname as extname5, isAbsolute, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as parseArgs4 } from "node:util";
-function standingCostLines(_factoryScript) {
+function resolveReviewTier(reviewMode, spend) {
+  if (reviewMode) {
+    if (/\b(?:panel|max)\b/i.test(reviewMode))
+      return "panel";
+    if (/\b(?:precision|high)\b/i.test(reviewMode))
+      return "precision";
+    if (/\b(?:standard|single)\b/i.test(reviewMode))
+      return "standard";
+  }
+  if (spend === "max")
+    return "panel";
+  if (spend === "standard")
+    return "standard";
+  return "precision";
+}
+function prReviewPrompt(tier) {
+  if (tier === "standard") {
+    return `Review this PR as a single reviewer on request for correctness, security, and regressions. ${PR_REVIEW_COMMON_RULES}`;
+  }
+  if (tier === "panel") {
+    return `Use the cross-model-review skill in panel mode (2-3 blind independent models from different providers, at most 5 agreed or proof-checked findings). ${PR_REVIEW_COMMON_RULES}`;
+  }
+  return `Use the cross-model-review skill in precision mode (1 reviewer, at most 2 proven P1-P3 findings). ${PR_REVIEW_COMMON_RULES}`;
+}
+function standingCostLines(_factoryScript, options) {
+  if (options?.prWorkflow) {
+    return `Standing cost lines:
+1. Never poll, never wait in a sync shell call, never use sleep loops, never
+   use a self-wake schedule shorter than 20 minutes, and never watch CI or run
+   \`pr-watch\`. Run ONLY the native \`/pr\` loop command named in this brief.
+2. View a file before you edit it. Use edit, not create, for a file that
+   exists.
+3. This brief has the default for every decision you may face. Use it and do
+   not ask. Do not expect coordinator or reviewer nudges; the native \`/pr\`
+   loops handle review and CI cycles directly on GitHub.`;
+  }
   return `Standing cost lines:
 1. Never poll, and always wait in a background task (async bash, mode async).
    Never wait in a sync shell call, never in the foreground, never with sleep
-   loops, and never with a self-wake schedule shorter than 20 minutes. On a PR
-   task, run ONLY the native \`/pr\` loop command named in this brief and never
-   watch CI or run \`pr-watch\`; otherwise use the blocking waiter in an attached
-   async shell.
+   loops, and never with a self-wake schedule shorter than 20 minutes. Use the
+   blocking waiter in an attached async shell; never watch CI or run
+   \`pr-watch\`.
 2. View a file before you edit it. Use edit, not create, for a file that
    exists.
 3. This brief has the default for every decision you may face. Use it and do
@@ -4069,10 +4105,10 @@ ${JSON.stringify(input.budget, null, 2)}
   if (evidence.length) {
     lines.push("", "## Evidence required", formatList(evidence));
   }
-  if (role === "implementation") {
-    lines.push("", "## Implementation rules", "- Update your branch from main before you report. Do it again each time the factory tells you that main moved. If the task has no PR, run `git rebase main` (never merge main). If the task has a PR, run `git merge main` and push, never rebase and never force-push.", permissions.merge ? "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never force-push, mark ready or request reviewers; merge only after verifying Lever authority (`autonomy-dial` / `may_merge`). (A task without a PR has no push: commit locally.)" : "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)", "- Never use `git stash`: all worktrees share the stash list. To compare against the base, use a scratch worktree or `git diff > $TMPDIR/x.patch`.", "- Tests that run git in a temp repo must ignore the global git config (`GIT_CONFIG_GLOBAL=/dev/null`, signing, hooks, templates).", ...input.ui_change ? [`- For a UI change, when a browser is available, run \`node ${factoryScript} shot\` and name the screenshot path in the result, or save a partial result that says what was not seen.`] : [], "", standingCostLines(factoryScript));
-  }
   const canOpenPr = pr !== null || issue !== null || permissions.open_pr;
+  if (role === "implementation") {
+    lines.push("", "## Implementation rules", canOpenPr ? `- Update your branch from main before you open or report the PR using \`git merge main\` and push (never rebase and never force-push). Once the PR is open, let \`${permissions.merge ? "/pr agentmerge" : "/pr auto"}\` handle base updates and conflicts on the PR branch without coordinator nudges.` : "- Update your branch from main before you report, and again each time the factory tells you that main moved, using `git rebase main` (never merge main).", permissions.merge ? "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never force-push, mark ready or request reviewers; merge only after verifying Lever authority (`autonomy-dial` / `may_merge`). (A task without a PR has no push: commit locally.)" : "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)", "- Never use `git stash`: all worktrees share the stash list. To compare against the base, use a scratch worktree or `git diff > $TMPDIR/x.patch`.", "- Tests that run git in a temp repo must ignore the global git config (`GIT_CONFIG_GLOBAL=/dev/null`, signing, hooks, templates).", ...input.ui_change ? [`- For a UI change, when a browser is available, run \`node ${factoryScript} shot\` and name the screenshot path in the result, or save a partial result that says what was not seen.`] : [], "", standingCostLines(factoryScript, { prWorkflow: canOpenPr }));
+  }
   if (canOpenPr && role === "implementation") {
     lines.push("", "## PR monitoring", ...permissions.merge ? [
       "- PR loop command: `/pr agentmerge` (once the PR is open, verify Lever authority with `autonomy-dial` / `may_merge` on the exact current head first).",
@@ -4086,8 +4122,9 @@ ${JSON.stringify(input.budget, null, 2)}
       "- Emit `worker.result` after pushes and milestones, and hand off when green. Stop when the PR merges or closes. On an external merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop the `/pr` loop, and become idle."
     ], "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.");
   } else if (pr && role === "review") {
-    const watchCmd = `node ${shellQuote(factoryScript)} pr-watch ${shellQuote(pr)} --role review`;
-    lines.push("", "## PR monitoring", `- Watcher command: \`${watchCmd}\` (uses \`gh event listen\` for head and state changes; pass \`--head <SHA>\` with the last reviewed SHA when re-arming so pushes during review are not missed).`, "- Post actionable findings directly as GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never message, nudge, or relay review findings to the implementer or coordinator.", '- Start the watcher in a background task (attached async bash, `mode: "async"`). Never wait in a sync shell call, never in the foreground, and never with sleep loops.', "- On each new `head` event, review the new head, post GitHub PR review feedback when findings exist, save the result, emit `worker.result`, then start the watcher again with `--head <reviewed-sha>`. Stop when the PR merges or closes.", "- On a GitHub rate-limit error (or watcher exit 3), do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.");
+    const tier = resolveReviewTier(input.review_mode, ctx.spend);
+    const reviewCmd = `/pr changed ${prReviewPrompt(tier)}`;
+    lines.push("", "## PR monitoring", `- PR review loop command: \`${reviewCmd}\``, "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher.", "- Post actionable findings directly as comment-only GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never approve, request changes, edit code, push, merge, or message, nudge, or relay findings to the implementer or coordinator.", "- After each reviewed head, save the result and emit `worker.result`. Stay in `/pr changed` until the PR merges or closes, then stop and become idle.", "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.");
   } else if (monitoring.length) {
     lines.push("", "## Monitoring", formatList(monitoring));
   }
@@ -4157,20 +4194,20 @@ function validateBriefContent(content, expected) {
   if (!content.includes("worker.result") || !content.includes("worker.blocked")) {
     throw new RefusalError("Brief must include both worker.result and worker.blocked broker emit commands.");
   }
+  if (/Fallback only if.*(?:pr-watch|gh\s+event)/i.test(content) || /Watcher command:.*(?:pr-watch|gh\s+event)/i.test(content) || /\bpr-watch\b[^\n]*--role\s+(?:implementation|review)\b/i.test(content) || /\b(?:node|bun)\s+\S*factory\.mjs\s+pr-watch\b/i.test(content) || /\bgh\s+event\s+listen\s+--/i.test(content)) {
+    throw new RefusalError("Brief must not instruct pr-watch or gh event listen; use native /pr auto, /pr agentmerge, or /pr changed.");
+  }
   if (expected.role === "implementation") {
     if (!content.includes("Standing cost lines:") || !content.includes("View a file before you edit it.")) {
       throw new RefusalError("Implementation brief must include the verbatim Standing cost lines.");
-    }
-    if (/Fallback only if.*pr-watch/i.test(content) || /Watcher command:.*pr-watch/i.test(content) || /\bpr-watch\b[^\n]*--role\s+implementation\b/i.test(content) || /\b(?:node|bun)\s+\S*factory\.mjs\s+pr-watch\b/i.test(content)) {
-      throw new RefusalError("Implementation brief must not instruct pr-watch or a watcher fallback; use /pr auto or /pr agentmerge.");
     }
     const prWorkflow = Boolean(expected.pr || expected.issue || expected.openPr);
     if (prWorkflow && (!content.includes("pr.merged") || !/PR loop command:\s*`\/pr (?:auto|agentmerge)`/.test(content))) {
       throw new RefusalError("Implementation brief for a PR task must include pr.merged and the dedicated /pr auto or /pr agentmerge contract.");
     }
   }
-  if (expected.role === "review" && expected.pr && !content.includes("pr-watch")) {
-    throw new RefusalError("Review brief for a PR task must include the pr-watch command.");
+  if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
+    throw new RefusalError("Review brief for a PR task must include the /pr changed review loop command.");
   }
   if (expected.role === "investigation" && !content.includes(INVESTIGATION_HARD_LINE)) {
     throw new RefusalError("Investigation brief must include the read-only investigation hard line.");
@@ -4263,6 +4300,7 @@ async function generateBrief(options) {
       title,
       issue,
       pr,
+      spend: factory.lever?.spend ?? null,
       feedbackId,
       briefPath: paths.brief,
       resultPath: paths.result,
@@ -4409,7 +4447,7 @@ Never use a relative path that leaves the working directory. Never use \`..\` to
 - Wrong: \`../../../../$TMPDIR/out.diff\`
 - Right: \`/var/folders/xx/T/out.diff\``, REX_RULES = `Rex rules:
 - Never rename the Rex session (\`rex session rename\`).
-- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
+- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", PR_REVIEW_COMMON_RULES = "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
 
 Usage:
   node factory.mjs brief FILE (--task ID | --rule ID) --role ROLE --input ABS_JSON [--dry-run]
@@ -6701,7 +6739,11 @@ async function reconcile(file, branchOverride, blockedAfter = intervalMs("24h"),
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
       const result = worker?.result ? await readJSON(join10(directory, worker.result)) : null;
-      if (result?.outcome === "complete" && Date.parse(result.updated_at) > Date.parse(task.updated_at)) {
+      const resultAt = result?.outcome === "complete" ? Date.parse(result.updated_at) : Number.NaN;
+      const launchedAt = worker?.launched_at ? Date.parse(worker.launched_at) : Number.NaN;
+      const summaryAt = worker?.summary_at ? Date.parse(worker.summary_at) : Number.NaN;
+      const unprocessed = Number.isFinite(resultAt) && (Number.isFinite(summaryAt) ? resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt) : Number.isFinite(launchedAt) && worker?.status !== "closed" ? resultAt >= launchedAt : resultAt > Date.parse(task.updated_at));
+      if (unprocessed) {
         findings.push({
           kind: "unprocessed-result",
           task: task.id,
@@ -10673,373 +10715,15 @@ var init_shot = __esm(() => {
   ];
 });
 
-// plugins/factory/skills/lifecycle/pr-watch.ts
-var exports_pr_watch = {};
-__export(exports_pr_watch, {
-  main: () => main14
-});
-import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
-import { parseArgs as parseArgs14, promisify as promisify4 } from "node:util";
-function usageError(message) {
-  process.stderr.write(`pr-watch: ${message}
-${USAGE}
-`);
-  process.exit(2);
-}
-function parseOptions(argv) {
-  const opts = { pr: null, repo: null, mode: "review", head: null, timeout: null };
-  let merge = false;
-  let role = null;
-  const number = (flag, value) => {
-    const n = Number(value);
-    if (typeof value !== "string" || !Number.isFinite(n) || n <= 0) {
-      usageError(`${flag} needs a number of seconds greater than 0`);
-    }
-    return n;
-  };
-  const { tokens } = parseArgs14({
-    args: argv,
-    strict: false,
-    allowPositionals: true,
-    tokens: true,
-    options: {
-      help: { type: "boolean", short: "h" },
-      merge: { type: "boolean" },
-      role: { type: "string" },
-      head: { type: "string" },
-      repo: { type: "string", short: "R" },
-      timeout: { type: "string" }
-    }
-  });
-  for (const token of tokens) {
-    if (token.kind === "option-terminator")
-      usageError("unknown flag --");
-    if (token.kind === "positional") {
-      if (token.value.startsWith("-"))
-        usageError(`unknown flag ${token.value}`);
-      if (opts.pr !== null)
-        usageError("only one PR is allowed");
-      opts.pr = token.value;
-      continue;
-    }
-    const { name, rawName, value } = token;
-    const known = ["help", "merge", "role", "head", "repo", "timeout"].includes(name);
-    const boolean = name === "help" || name === "merge";
-    if (!known || boolean && token.inlineValue)
-      usageError(`unknown flag ${rawName}${token.inlineValue ? `=${value}` : ""}`);
-    if (name === "help") {
-      process.stdout.write(`${USAGE}
-`);
-      process.exit(0);
-    } else if (name === "merge")
-      merge = true;
-    else if (name === "role") {
-      if (value === "implementation") {
-        usageError("--role implementation is not supported; implementation workers must run /pr auto or /pr agentmerge instead of pr-watch");
-      }
-      if (value !== "review")
-        usageError(`${rawName} must be review`);
-      role = value;
-    } else if (name === "head") {
-      if (typeof value !== "string" || !value.trim())
-        usageError(`${rawName} needs a commit SHA`);
-      opts.head = value.trim();
-    } else if (name === "repo") {
-      if (typeof value !== "string" || !value)
-        usageError(`${rawName} needs OWNER/REPO`);
-      opts.repo = value;
-    } else
-      opts.timeout = number(rawName, value);
-  }
-  if (merge && role !== null)
-    usageError("--merge cannot be used with --role");
-  opts.mode = merge ? "merge" : role ?? "review";
-  return opts;
-}
-async function gh(args) {
-  try {
-    return (await run3("gh", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })).stdout;
-  } catch (error) {
-    const failure = error;
-    const text = [failure.stderr, failure.stdout].filter(Boolean).join(`
-`).trim() || failure.message;
-    if (RATE_LIMIT.test(text))
-      throw new RateLimited(text.split(`
-`)[0], retryAt(text));
-    if (failure.code === "ENOENT")
-      throw new Error("gh is not installed or is not on PATH");
-    throw new ((TRANSIENT.test(text)) ? Transient : Error)(text);
-  }
-}
-function retryAt(text) {
-  const after = /retry-after:?\s*(\d+)/i.exec(text);
-  const reset = /x-ratelimit-reset:?\s*(\d+)/i.exec(text);
-  const seconds = after ? Number(after[1]) : reset ? Number(reset[1]) - Date.now() / 1000 : RETRY_AFTER;
-  return new Date(Date.now() + Math.max(seconds, 1) * 1000).toISOString();
-}
-async function resolve12({ pr, repo }) {
-  const args = ["pr", "view", ...pr ? [pr] : [], ...repo ? ["--repo", repo] : [], "--json", "number,url"];
-  const { number, url } = JSON.parse(await gh(args));
-  const { hostname, pathname } = new URL(url);
-  const [owner, name] = pathname.split("/").filter(Boolean);
-  return { host: hostname, owner, repo: name, number, url };
-}
-async function fetchSnapshot(target) {
-  const out = await gh([
-    "api",
-    "graphql",
-    "--hostname",
-    target.host,
-    "-f",
-    `query=${QUERY}`,
-    "-f",
-    `owner=${target.owner}`,
-    "-f",
-    `repo=${target.repo}`,
-    "-F",
-    `number=${target.number}`
-  ]);
-  const { data } = JSON.parse(out);
-  const pr = data.repository.pullRequest;
-  return {
-    snapshot: {
-      state: pr.state,
-      merged: pr.merged,
-      mergeCommit: pr.mergeCommit?.oid ?? null,
-      head: pr.headRefOid
-    },
-    limit: data.rateLimit
-  };
-}
-function detect(base, now, mode) {
-  if (now.state === "MERGED")
-    return { event: "merged" };
-  if (now.state === "CLOSED")
-    return { event: "closed" };
-  if (mode === "merge")
-    return null;
-  return now.head !== base.head ? { event: "head", previous_head: base.head } : null;
-}
-function startupEvent(snapshot, mode, expectedHead) {
-  if (snapshot.state === "MERGED" || snapshot.state === "CLOSED")
-    return detect(snapshot, snapshot, mode);
-  if (mode === "review" && expectedHead !== null && snapshot.head !== expectedHead) {
-    return { event: "head", previous_head: expectedHead };
-  }
-  return null;
-}
-function report2(target, snapshot, extra) {
-  const out = {
-    ...extra,
-    pr: target?.number ?? null,
-    url: target?.url ?? null,
-    head: snapshot?.head ?? null,
-    state: snapshot?.state ?? null,
-    at: new Date().toISOString()
-  };
-  if (extra.event === "merged")
-    out.merge_commit = snapshot?.mergeCommit;
-  if (extra.event === "closed" || extra.event === "merged")
-    out.merged = snapshot?.merged;
-  process.stdout.write(`${JSON.stringify(out)}
-`);
-}
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-class Listener {
-  alive = true;
-  attached = false;
-  pending = false;
-  error = "";
-  child;
-  #wake = null;
-  constructor(url, events) {
-    this.child = spawn3("gh", ["event", "listen", "--follow", "--resource", url, "--event", events], {
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    this.child.stdout?.on("data", () => {
-      this.pending = true;
-      this.#wake?.();
-    });
-    this.child.stderr?.on("data", (chunk) => {
-      this.error ||= String(chunk).trim().split(`
-`)[0];
-      this.attached = true;
-      this.#wake?.();
-    });
-    const end = (error) => {
-      this.alive = false;
-      this.error ||= error?.message ?? "";
-      this.#wake?.();
-    };
-    this.child.on("error", end);
-    this.child.on("exit", () => end());
-  }
-  async until(ready, ms) {
-    if (ready() || !this.alive)
-      return;
-    let timer;
-    await new Promise((resolve) => {
-      this.#wake = resolve;
-      timer = setTimeout(resolve, ms);
-    });
-    clearTimeout(timer);
-    this.#wake = null;
-  }
-  async wait(ms) {
-    await this.until(() => this.pending, ms);
-    this.pending = false;
-  }
-  stop() {
-    this.child.kill();
-  }
-}
-async function watch2(opts) {
-  const deadline = opts.timeout === null ? Infinity : Date.now() + opts.timeout * 1000;
-  const rawRetry = process.env.PR_WATCH_RETRY_MS;
-  const transientRetryMs = rawRetry !== undefined && Number.isFinite(Number(rawRetry)) && Number(rawRetry) >= 0 ? Number(rawRetry) : DEFAULT_TRANSIENT_RETRY_MS;
-  let target = null;
-  let base = null;
-  let last = null;
-  let failures = 0;
-  let listener;
-  try {
-    for (;; ) {
-      let fetched = null;
-      try {
-        target ??= await resolve12(opts);
-        if (listener === undefined) {
-          listener = target.host === "github.com" ? new Listener(target.url, EVENTS_BY_MODE[opts.mode]) : null;
-          await listener?.until(() => listener.attached, Math.min(deadline - Date.now(), SAFETY_CHECK));
-        }
-        fetched = await fetchSnapshot(target);
-        failures = 0;
-      } catch (error) {
-        if (!(error instanceof Transient) || ++failures >= MAX_TRANSIENT)
-          throw error;
-        process.stderr.write(`pr-watch: transient failure ${failures}/${MAX_TRANSIENT}: ${error.message.split(`
-`)[0]}
-`);
-      }
-      if (fetched) {
-        const { snapshot, limit } = fetched;
-        last = snapshot;
-        let event;
-        if (base === null) {
-          base = snapshot;
-          event = startupEvent(snapshot, opts.mode, opts.head);
-        } else {
-          event = detect(base, snapshot, opts.mode);
-        }
-        if (event)
-          return report2(target, snapshot, event);
-        if (limit.remaining < limit.cost * 2) {
-          throw new RateLimited(`only ${limit.remaining} GraphQL points left`, new Date(limit.resetAt).toISOString());
-        }
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0)
-        return report2(target, last, { event: "timeout", timeout: true });
-      if (!listener) {
-        throw new Error(`gh event listen requires github.com (got ${target?.host ?? "unknown host"})`);
-      }
-      if (!listener.alive) {
-        throw new Error(`gh event listen is unavailable: ${listener.error.split(`
-`)[0] || "exited"}`);
-      }
-      if (failures > 0) {
-        await sleep(Math.min(transientRetryMs, remaining));
-      } else {
-        await listener.wait(Math.min(SAFETY_CHECK, remaining));
-        if (!listener.alive) {
-          throw new Error(`gh event listen exited: ${listener.error.split(`
-`)[0] || "unavailable"}`);
-        }
-      }
-    }
-  } finally {
-    listener?.stop();
-  }
-}
-async function main14(argv) {
-  const opts = parseOptions(argv);
-  try {
-    await watch2(opts);
-  } catch (error) {
-    if (error instanceof RateLimited) {
-      process.stdout.write(`${JSON.stringify({ event: "rate_limited", retry_at: error.retryAt, reason: error.message })}
-`);
-      process.exitCode = 3;
-    } else {
-      const { message } = error;
-      process.stdout.write(`${JSON.stringify({ event: "error", message })}
-`);
-      process.stderr.write(`pr-watch: ${message}
-`);
-      process.exitCode = 1;
-    }
-  }
-}
-var run3, USAGE = `Usage: node factory.mjs pr-watch [PR] [--repo OWNER/REPO] [--role review] [--head SHA] [--merge] [--timeout S]
-
-Watch a pull request for review via "gh event listen". Print one JSON line at the first event.
-
-  PR               number or URL. Default: the PR of the current branch
-  --repo, -R REPO  repository, OWNER/REPO (the command also reads GH_REPO)
-  --role ROLE      review (default). Implementation workers must use /pr auto
-                   or /pr agentmerge instead of pr-watch
-  --head SHA       last reviewed head SHA; exits immediately if the live head
-                   already differs so pushes between review and re-arm are not missed
-  --merge          report only merged or closed (cannot be used with --role)
-  --timeout S      after S seconds, print a timeout event and exit 0
-  -h, --help       print this help
-
-Events: head, merged, closed, timeout, rate_limited, error.
-Exit codes: 0 event, 1 error, 2 usage, 3 rate limited (retry_at in the JSON).
-The next check retries a transient GraphQL failure (HTTP 502/503/504, connection
-reset, timeout, EOF). The fifth failure in a row is an error.
-If the PR is already merged or closed, or differs from --head in review mode,
-the command exits at once.
-Requires "gh event listen" on github.com; never falls back to interval polling.`, QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
-  rateLimit { cost remaining resetAt }
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      state merged mergeCommit { oid } headRefOid
-    }
-  }
-}`, RATE_LIMIT, TRANSIENT, MAX_TRANSIENT = 5, RETRY_AFTER, SAFETY_CHECK, DEFAULT_TRANSIENT_RETRY_MS = 5000, eventTypes2 = (types) => types.map((type) => `com.github.pull_request.${type}`).join(","), EVENTS_BY_MODE, RateLimited, Transient;
-var init_pr_watch = __esm(() => {
-  run3 = promisify4(execFile4);
-  RATE_LIMIT = /rate limit|abuse detection|HTTP 429|RATE_LIMITED/i;
-  TRANSIENT = /HTTP 50[234]\b|bad gateway|service unavailable|gateway time-?out|ECONNRESET|connection reset|ETIMEDOUT|timed? ?out|\bEOF\b/i;
-  RETRY_AFTER = 5 * 60;
-  SAFETY_CHECK = 5 * 60 * 1000;
-  EVENTS_BY_MODE = {
-    review: eventTypes2(["head.changed.v1", "state.changed.v1"]),
-    merge: eventTypes2(["state.changed.v1"])
-  };
-  RateLimited = class RateLimited extends Error {
-    retryAt;
-    constructor(message, retryAt) {
-      super(message);
-      this.retryAt = retryAt;
-    }
-  };
-  Transient = class Transient extends Error {
-  };
-});
-
 // plugins/factory/skills/lifecycle/land.ts
 var exports_land = {};
 __export(exports_land, {
-  main: () => main15
+  main: () => main14
 });
-import { execFile as execFile5, execFileSync as execFileSync7, spawn as spawn4 } from "node:child_process";
+import { execFile as execFile4, execFileSync as execFileSync7, spawn as spawn3 } from "node:child_process";
 import { readFile as readFile12, realpath as realpath5 } from "node:fs/promises";
-import { resolve as resolve13 } from "node:path";
-import { parseArgs as parseArgs15, promisify as promisify5 } from "node:util";
+import { resolve as resolve12 } from "node:path";
+import { parseArgs as parseArgs14, promisify as promisify4 } from "node:util";
 function emitResult(result) {
   console.log(JSON.stringify(result));
   if (result.status === "refused" || result.status === "error") {
@@ -11075,13 +10759,13 @@ function currentBranch(cwd) {
 }
 async function gitCommonDir(cwd) {
   const dir = git5(cwd, "rev-parse", "--git-common-dir");
-  return realpath5(resolve13(cwd, dir));
+  return realpath5(resolve12(cwd, dir));
 }
 function runRootTests(root) {
   return new Promise((resolveRun, rejectRun) => {
     const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" };
     delete env.NODE_TEST_CONTEXT;
-    const child = spawn4(process.execPath, ["--test"], {
+    const child = spawn3(process.execPath, ["--test"], {
       cwd: root,
       env,
       stdio: "ignore"
@@ -11538,7 +11222,7 @@ async function verifyLocal(file, task, revision, expectedMergeCommit, dryRun, al
     };
   }
 }
-async function main15(argv) {
+async function main14(argv) {
   const [subcommand, ...rest] = argv;
   if (subcommand === "-h" || subcommand === "--help") {
     console.log(usage11);
@@ -11558,7 +11242,7 @@ ${usage11}`);
   let runTests = false;
   let dryRun = false;
   try {
-    const { values, positionals } = parseArgs15({
+    const { values, positionals } = parseArgs14({
       args: rest,
       options: {
         help: { type: "boolean", short: "h" },
@@ -11594,7 +11278,7 @@ Run with --help for usage.`);
     process.exitCode = 2;
     return;
   }
-  const file = resolve13(fileArg);
+  const file = resolve12(fileArg);
   let factory;
   try {
     const parsed = JSON.parse(await readFile12(file, "utf8"));
@@ -11691,7 +11375,7 @@ var init_land = __esm(() => {
   init_default_branch();
   init_factory_data();
   init_tasks();
-  execFileAsync2 = promisify5(execFile5);
+  execFileAsync2 = promisify4(execFile4);
   shaPattern = /^[a-f0-9]{40}$/;
 });
 
@@ -11700,14 +11384,14 @@ var exports_launch = {};
 __export(exports_launch, {
   WORKER_DENY_FLAGS: () => WORKER_DENY_FLAGS,
   launchWorker: () => launchWorker,
-  main: () => main16
+  main: () => main15
 });
 import { execFileSync as execFileSync8 } from "node:child_process";
 import { accessSync, constants as constants2, existsSync as existsSync7, realpathSync as realpathSync3, statSync as statSync2 } from "node:fs";
 import { readFile as readFile13 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import { basename as basename10, delimiter, dirname as dirname11, isAbsolute as isAbsolute3, join as join17 } from "node:path";
-import { parseArgs as parseArgs16 } from "node:util";
+import { parseArgs as parseArgs15 } from "node:util";
 function safeRealpath(path) {
   try {
     return realpathSync3(path);
@@ -12284,11 +11968,11 @@ async function launchWorker(options) {
     });
   }
 }
-async function main16(argv) {
+async function main15(argv) {
   let values;
   let positionals;
   try {
-    ({ values, positionals } = parseArgs16({
+    ({ values, positionals } = parseArgs15({
       args: argv,
       strict: true,
       allowPositionals: true,
@@ -12437,15 +12121,15 @@ var init_launch = __esm(() => {
 // plugins/factory/skills/lifecycle/rename.ts
 var exports_rename = {};
 __export(exports_rename, {
-  main: () => main17,
+  main: () => main16,
   renameWorker: () => renameWorker,
   resolveDesiredName: () => resolveDesiredName,
   validateName: () => validateName
 });
-import { execFile as execFile6 } from "node:child_process";
+import { execFile as execFile5 } from "node:child_process";
 import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
 import { join as join18 } from "node:path";
-import { parseArgs as parseArgs17, promisify as promisify6 } from "node:util";
+import { parseArgs as parseArgs16, promisify as promisify5 } from "node:util";
 function validateName(value) {
   if (!value.trim())
     return "Name must not be blank.";
@@ -12894,11 +12578,11 @@ async function renameWorker(options, deps = {}) {
     exitCode: 0
   };
 }
-async function main17(argv) {
+async function main16(argv) {
   let values;
   let positionals;
   try {
-    const parsed = parseArgs17({
+    const parsed = parseArgs16({
       args: argv,
       allowPositionals: true,
       strict: true,
@@ -12993,7 +12677,7 @@ var init_rename = __esm(() => {
   init_sessions();
   init_state_dir();
   init_worker_name();
-  execFileAsync3 = promisify6(execFile6);
+  execFileAsync3 = promisify5(execFile5);
   REX_SESSION_RE = /^session:[\w-]+$/;
   REX_WINDOW_RE = /^(?:window|win):[\w-]+$/;
   REX_BLOCK_RE = /^block:[\w-]+$/;
@@ -13248,12 +12932,12 @@ function tokenizeShell(cmd) {
 // plugins/factory/hooks/guard.ts
 var exports_guard = {};
 __export(exports_guard, {
-  main: () => main18
+  main: () => main17
 });
 import { existsSync as existsSync8, realpathSync as realpathSync4 } from "node:fs";
 import { homedir as homedir7, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename11, dirname as dirname12, join as join19, resolve as resolve14, sep } from "node:path";
-function isImplWatchCommand(command) {
+import { basename as basename11, dirname as dirname12, join as join19, resolve as resolve13, sep } from "node:path";
+function isPrWatchCommand(command) {
   const words = tokenizeShell(command).filter((t) => !t.redirect && !t.skip).map((t) => t.value);
   if (words.length === 0)
     return false;
@@ -13358,10 +13042,10 @@ function writeRoots() {
     join19(process.env.COPILOT_HOME || join19(home, ".copilot"), "session-state"),
     process.env.TMPDIR || tmpdir2()
   ];
-  return roots.flatMap((r) => [resolve14(r), real4(resolve14(r))]);
+  return roots.flatMap((r) => [resolve13(r), real4(resolve13(r))]);
 }
 function varBase(name) {
-  return name === "TMPDIR" ? resolve14(process.env.TMPDIR || tmpdir2()) : resolve14(homedir7());
+  return name === "TMPDIR" ? resolve13(process.env.TMPDIR || tmpdir2()) : resolve13(homedir7());
 }
 function expandLeadingVar(p) {
   if (/^~(?=$|\/)/.test(p))
@@ -13382,7 +13066,7 @@ function denyEscape(raw, suggested) {
     reason: `${raw} leaves the working directory. Use the absolute path ${suggested} instead.`
   };
 }
-function escapeDecision(raw, cwd, curDir = resolve14(cwd)) {
+function escapeDecision(raw, cwd, curDir = resolve13(cwd)) {
   const parentMatch = raw.match(PARENT_SEG);
   if (!parentMatch || parentMatch.index === undefined)
     return null;
@@ -13391,14 +13075,14 @@ function escapeDecision(raw, cwd, curDir = resolve14(cwd)) {
     if (m.index !== undefined && m.index > parentMatch.index) {
       const base = varBase(m[1] || m[2]);
       const rest = raw.slice(m.index + m[0].length).replace(/^\/+/, "");
-      return denyEscape(raw, rest ? resolve14(base, rest) : base);
+      return denyEscape(raw, rest ? resolve13(base, rest) : base);
     }
   }
-  const root = resolve14(cwd);
+  const root = resolve13(cwd);
   const realRoot = real4(root);
   const expanded = expandLeadingVar(raw);
-  const fromCwd = resolve14(root, expanded);
-  const fromCur = resolve14(curDir, expanded);
+  const fromCwd = resolve13(root, expanded);
+  const fromCur = resolve13(curDir, expanded);
   if (isInsideRoot(fromCwd, root, realRoot) && isInsideRoot(fromCur, root, realRoot))
     return null;
   return denyEscape(raw, fromCur);
@@ -13436,7 +13120,7 @@ function checkSegment(seg, cwd, state) {
       break;
     }
     if (!target) {
-      state.curDir = resolve14(homedir7());
+      state.curDir = resolve13(homedir7());
       return null;
     }
     if (target === "-")
@@ -13444,7 +13128,7 @@ function checkSegment(seg, cwd, state) {
     const hit = escapeDecision(target, cwd, state.curDir);
     if (hit)
       return hit;
-    state.curDir = resolve14(state.curDir, expandLeadingVar(target));
+    state.curDir = resolve13(state.curDir, expandLeadingVar(target));
     return null;
   }
   const isFactoryCli = (cmd === "node" || cmd === "bun") && words.find((w, idx) => idx > 0 && !w.startsWith("-"))?.endsWith("factory.mjs");
@@ -13506,7 +13190,7 @@ function checkSegment(seg, cwd, state) {
   }
   return null;
 }
-function bashEscape(script, cwd, startDir = resolve14(cwd)) {
+function bashEscape(script, cwd, startDir = resolve13(cwd)) {
   const { segs, subs } = splitShell(script);
   for (const sub of subs) {
     const hit = bashEscape(sub, cwd, startDir);
@@ -13550,7 +13234,7 @@ function rawTargets(tool, args) {
   return paths;
 }
 function targets(tool, args, cwd) {
-  return rawTargets(tool, args).map((p) => resolve14(cwd, p.replace(/^~(?=$|\/)/, homedir7())));
+  return rawTargets(tool, args).map((p) => resolve13(cwd, p.replace(/^~(?=$|\/)/, homedir7())));
 }
 function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }, coordinator, role) {
   const toolName = typeof rawToolName === "string" ? rawToolName : "";
@@ -13568,7 +13252,7 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }, coordinator, r
   const args = parsedArgs && typeof parsedArgs === "object" ? parsedArgs : {};
   if (toolName === "bash") {
     const script = String(args.command ?? "");
-    const rules = coordinator ? BASH_RULES : role === "implementation" ? [...WORKER_BASH_RULES, ...IMPLEMENTATION_BASH_RULES] : WORKER_BASH_RULES;
+    const rules = coordinator ? BASH_RULES : role === "implementation" || role === "review" ? [...WORKER_BASH_RULES, ...PR_WORKER_BASH_RULES] : WORKER_BASH_RULES;
     for (const command of commands(script)) {
       const rule = rules.find((r) => r.deny(command));
       if (rule)
@@ -13599,7 +13283,7 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }, coordinator, r
   }
   return null;
 }
-function main18(_argv) {
+function main17(_argv) {
   try {
     const input = readHookInput();
     if (!input)
@@ -13614,7 +13298,7 @@ function main18(_argv) {
     }
   } catch {}
 }
-var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, GH_VALUE_FLAGS, NODE_VALUE_FLAGS, NODE_EVAL_FLAGS, GIT_STASH_RULE, WORKER_BASH_RULES, IMPLEMENTATION_BASH_RULES, BASH_RULES;
+var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, GH_VALUE_FLAGS, NODE_VALUE_FLAGS, NODE_EVAL_FLAGS, GIT_STASH_RULE, WORKER_BASH_RULES, PR_WORKER_BASH_RULES, BASH_RULES;
 var init_guard = __esm(() => {
   init_gate();
   DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
@@ -13694,11 +13378,11 @@ var init_guard = __esm(() => {
     },
     GIT_STASH_RULE
   ];
-  IMPLEMENTATION_BASH_RULES = [
+  PR_WORKER_BASH_RULES = [
     {
-      name: "impl-no-pr-watch",
-      reason: "Implementation workers never watch CI or run pr-watch. Run /pr auto (or /pr agentmerge when authorized) and let /pr handle CI, review comments, conflicts, and merges.",
-      deny: isImplWatchCommand
+      name: "worker-no-pr-watch",
+      reason: "Implementation and review workers never watch CI or run pr-watch. Use /pr auto or /pr agentmerge (implementation) or /pr changed <review prompt> (review).",
+      deny: isPrWatchCommand
     }
   ];
   BASH_RULES = [
@@ -13739,7 +13423,7 @@ var init_guard = __esm(() => {
 // plugins/factory/hooks/attention.ts
 var exports_attention = {};
 __export(exports_attention, {
-  main: () => main19
+  main: () => main18
 });
 import { createHash as createHash3 } from "node:crypto";
 import { readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync } from "node:fs";
@@ -13834,7 +13518,7 @@ function describe(input, note) {
 Sandbox bypass: ${note.reason}` : "";
   return { kind: bypass ? "sandbox-bypass" : "permission", text: message + reason, options: [] };
 }
-async function run4() {
+async function run3() {
   const input = readHookInput();
   if (!input)
     return;
@@ -13863,9 +13547,9 @@ async function run4() {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(who.file), { type: "attention.requested", source: "attention", data });
 }
-async function main19(_argv) {
+async function main18(_argv) {
   try {
-    await run4();
+    await run3();
   } catch {}
 }
 var import_write_file_atomic8, MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
@@ -13881,7 +13565,7 @@ var init_attention2 = __esm(() => {
 // plugins/factory/hooks/stop-hook.ts
 var exports_stop_hook = {};
 __export(exports_stop_hook, {
-  main: () => main20
+  main: () => main19
 });
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
@@ -13951,7 +13635,7 @@ async function blockOnce(statePath, session, keys, reason) {
 `, { mode: 384 });
   block(reason);
 }
-async function run5() {
+async function run4() {
   const input = readHookInput() ?? {};
   const file = factoryFile(typeof input.cwd === "string" ? input.cwd : process.cwd());
   if (!file || !isCoordinator(input) || !statSync3(file, { throwIfNoEntry: false }))
@@ -13984,9 +13668,9 @@ async function run5() {
   }
   await blockOnce(statePath, session, actionable.map((finding) => findingKey(finding, factory)).sort(), `factory.mjs reconcile reports ${actionable.length} finding(s). Act on each finding with factory.mjs write. Keep the waiter armed. Then end the turn. If a finding needs the user, report it. Do not act on it. Findings: ${JSON.stringify(actionable)}`);
 }
-async function main20(_argv) {
+async function main19(_argv) {
   try {
-    await run5();
+    await run4();
   } catch {}
 }
 var import_write_file_atomic9, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
@@ -14004,7 +13688,7 @@ var init_stop_hook = __esm(() => {
 var exports_pr_title = {};
 __export(exports_pr_title, {
   extractPrFromOutput: () => extractPrFromOutput,
-  main: () => main21,
+  main: () => main20,
   parseGhPrCommand: () => parseGhPrCommand
 });
 import { execFileSync as execFileSync9 } from "node:child_process";
@@ -14162,7 +13846,7 @@ function viewPr(cwd, ref, repo) {
     return null;
   }
 }
-async function run6(env = process.env) {
+async function run5(env = process.env) {
   if (env.FACTORY_COORDINATOR === "0")
     return;
   const taskId = env.FACTORY_TASK;
@@ -14250,9 +13934,9 @@ async function run6(env = process.env) {
   await Promise.resolve().then(() => init_broker());
   await emit(await resolveFactory(file), { type: "worker.renamed", task: taskId, source: "pr-title", data });
 }
-async function main21(_argv) {
+async function main20(_argv) {
   try {
-    await run6();
+    await run5();
   } catch {}
 }
 var TASK_ROLES, WRAPPERS, VALUE_FLAGS;
@@ -14310,7 +13994,6 @@ var commands2 = {
   shot: () => Promise.resolve().then(() => (init_shot(), exports_shot)),
   archive: () => Promise.resolve().then(() => (init_archive(), exports_archive)),
   "session-metrics": () => Promise.resolve().then(() => (init_session_metrics(), exports_session_metrics)),
-  "pr-watch": () => Promise.resolve().then(() => (init_pr_watch(), exports_pr_watch)),
   land: () => Promise.resolve().then(() => (init_land(), exports_land))
 };
 var workerCommands = {
@@ -14346,7 +14029,6 @@ Commands:
   shot                      Screenshot the dashboard
   archive clean FILE        Delete old task artifacts
   session-metrics FILE      Count the events of the factory sessions
-  pr-watch                  Watch a pull request for review (head/state via gh event)
   land verify FILE --task ID
                             Verify a PR or local landing and resolve the task as merged
   hook guard|attention|stop|pr-title
@@ -14365,7 +14047,7 @@ Commands:
 
 Every command takes --help.
 Exit: 2 for invalid usage.`;
-async function main22(argv) {
+async function main21(argv) {
   const [name, ...rest] = argv;
   if (name === undefined || name === "-h" || name === "--help") {
     (name === undefined ? console.error : console.log)(usage14);
@@ -14411,4 +14093,4 @@ ${usage14}`);
   }
   await (await load()).main(rest);
 }
-await main22(process.argv.slice(2));
+await main21(process.argv.slice(2));

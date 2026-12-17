@@ -174,7 +174,17 @@ async function reconcile(file: string, branchOverride?: string, blockedAfter = i
   for (const task of open) {
     for (const [role, worker] of Object.entries(task.workers ?? {})) {
       const result = worker?.result ? await readJSON(join(directory, worker.result)) : null;
-      if (result?.outcome === "complete" && Date.parse(result.updated_at) > Date.parse(task.updated_at)) {
+      const resultAt = result?.outcome === "complete" ? Date.parse(result.updated_at) : Number.NaN;
+      const launchedAt = worker?.launched_at ? Date.parse(worker.launched_at) : Number.NaN;
+      const summaryAt = worker?.summary_at ? Date.parse(worker.summary_at) : Number.NaN;
+      const unprocessed =
+        Number.isFinite(resultAt)
+        && (Number.isFinite(summaryAt)
+          ? resultAt > summaryAt && (!Number.isFinite(launchedAt) || resultAt >= launchedAt)
+          : Number.isFinite(launchedAt) && worker?.status !== "closed"
+            ? resultAt >= launchedAt
+            : resultAt > Date.parse(task.updated_at));
+      if (unprocessed) {
         findings.push({
           kind: "unprocessed-result",
           task: task.id,

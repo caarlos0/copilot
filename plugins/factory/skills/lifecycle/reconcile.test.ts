@@ -116,6 +116,42 @@ test("reports a complete result newer than its task, a branch ahead, and a windo
   ]);
 });
 
+test("detects per-worker unprocessed results even when another role bumped task.updated_at", async (t) => {
+  const f = await fixture(t, fakeRex);
+  await writeFile(join(f.directory, "impl-result.json"), JSON.stringify({
+    outcome: "complete", updated_at: "2026-05-01T14:00:00Z", head: "b".repeat(40),
+  }));
+  await writeFile(join(f.directory, "rev-summary-result.json"), JSON.stringify({
+    outcome: "complete", updated_at: "2026-05-01T13:30:00Z", head: "a".repeat(40),
+  }));
+  await writeFile(join(f.directory, "rev-first-result.json"), JSON.stringify({
+    outcome: "complete", updated_at: "2026-05-01T13:15:00Z", head: "c".repeat(40),
+  }));
+  const { findings, errors } = await f.run([
+    task("concurrent-summary", "review", {
+      updated_at: "2026-05-01T14:00:00Z",
+      workers: {
+        implementation: { status: "running", window, result: "impl-result.json", summary_at: "2026-05-01T14:00:00Z" },
+        review: { status: "running", window, result: "rev-summary-result.json", summary_at: "2026-05-01T13:00:00Z" },
+      },
+    }),
+    task("concurrent-first", "review", {
+      updated_at: "2026-05-01T14:00:00Z",
+      workers: {
+        implementation: { status: "running", window, result: "impl-result.json", summary_at: "2026-05-01T14:00:00Z" },
+        review: { status: "running", window, result: "rev-first-result.json", launched_at: "2026-05-01T13:00:00Z" },
+      },
+    }),
+  ]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(findings, [
+    { kind: "unprocessed-result", task: "concurrent-summary", state: "review", role: "review",
+      result: "rev-summary-result.json", head: "a".repeat(40) },
+    { kind: "unprocessed-result", task: "concurrent-first", state: "review", role: "review",
+      result: "rev-first-result.json", head: "c".repeat(40) },
+  ]);
+});
+
 test("flags a branch ahead only for tasks that land by local merge", async (t) => {
   const f = await fixture(t, fakeRex);
   const worktree = { path: f.repo, created_by_run: true };
