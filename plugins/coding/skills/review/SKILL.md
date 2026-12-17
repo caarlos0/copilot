@@ -197,10 +197,8 @@ skills only when relevant.
 
 ## Validation and result
 
-Do not build locally. Assume the build is green for the review, but do not claim
-it was verified. Run the smallest non-build command that can confirm or reject
-a finding. Before local tests, check `uptime`; stop when load average exceeds
-about 12.
+Do not build locally or claim verification you did not perform. Run the
+smallest non-build command that can confirm or reject a finding.
 
 List findings by severity with evidence, impact, and smallest fix or alternative.
 Include file/line, trigger, and needed test where applicable. Do not add praise,
@@ -261,6 +259,10 @@ Read the PR discussion before choosing the review event:
 - A review is incomplete only when you could not read the full diff at the
   current head, or an unresolved finding or open question remains. Then post
   `COMMENT`, disclose the gaps, and do not approve.
+- Never wait for CI or withhold approval based on the status of CI or other
+  merge checks. Mention pending or failing checks as context if relevant.
+  GitHub branch rules enforce required checks at merge time. If a failure
+  reveals a concrete regression in the diff, report the regression as a finding.
 - Not building or running tests, an unavailable independent check, and an
   unverified platform claim are disclosed gaps, not incompleteness. They never
   block approval of a PR with no findings. Say "no high-confidence findings"
