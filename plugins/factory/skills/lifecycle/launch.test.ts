@@ -42,19 +42,25 @@ interface FixtureOpts {
 async function setupFixture(t: test.TestContext, opts: FixtureOpts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "factory-launch-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const copilotHome = join(dir, ".copilot");
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, COPILOT_HOME: copilotHome };
   const bin = join(dir, "bin");
   const repo = join(dir, "repo");
-  const wtRoot = join(dir, "worktrees");
-  const wt = join(wtRoot, "proj", "fix-login");
+  const wtRoot = join(dir, "worktrees", "proj");
+  const wt = join(wtRoot, "fix-login");
   const stateDir = join(dir, "state");
   const logsDir = join(dir, "logs");
   await Promise.all([
+    mkdir(copilotHome),
     mkdir(bin, { recursive: true }),
     mkdir(repo, { recursive: true }),
     mkdir(wtRoot, { recursive: true }),
     mkdir(stateDir, { recursive: true }),
     mkdir(logsDir, { recursive: true }),
   ]);
+  await writeFile(join(copilotHome, "settings.json"), JSON.stringify({
+    worktreePathTemplate: join(wtRoot, "{branch}"),
+  }));
 
   git(repo, "init", "-q", "-b", "main");
   await writeFile(join(repo, "README.md"), "hello\n");
@@ -111,7 +117,7 @@ async function setupFixture(t: test.TestContext, opts: FixtureOpts = {}) {
     await writeFile(inputPath, JSON.stringify(payload));
     const res = spawnSync(process.execPath, [
       FACTORY_MJS, "brief", factoryFile, targetFlag, id, "--role", role, "--input", inputPath,
-    ], { encoding: "utf8" });
+    ], { encoding: "utf8", env });
     assert.equal(res.status, 0, `brief failed: ${res.stdout}\n${res.stderr}`);
     return JSON.parse(res.stdout) as { brief: string; result: string; instructions: string };
   };
@@ -170,9 +176,8 @@ printf '%s\\n' "$FAKE_COPILOT_SOURCES"
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
-        PATH: [bin, process.env.PATH ?? ""].join(delimiter),
-        HOME: dir,
+        ...env,
+        PATH: [bin, env.PATH ?? ""].join(delimiter),
         REX_SESSION: "session:work",
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_CONFIG_NOSYSTEM: "1",
@@ -187,6 +192,7 @@ printf '%s\\n' "$FAKE_COPILOT_SOURCES"
     dir,
     repo,
     wt,
+    wtRoot,
     stateDir,
     factoryFile,
     rexLog,
@@ -226,6 +232,7 @@ test("first worker opens a new Rex tab, reserves unknown before Rex, and records
   assert.ok(rexArgs.includes("FACTORY_TASK=fix-login"));
   assert.ok(rexArgs.includes("FACTORY_ROLE=implementation"));
   assert.ok(rexArgs.includes(`FACTORY_FILE=${await realpath(f.factoryFile)}`));
+  assert.equal(rexArgs[rexArgs.indexOf("--add-dir") + 1], f.wtRoot);
   for (const flag of WORKER_DENY_FLAGS) {
     assert.ok(rexArgs.includes(flag), `missing deny flag ${flag}`);
   }
