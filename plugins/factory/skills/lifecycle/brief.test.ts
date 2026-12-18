@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 import {
+  INVESTIGATION_CI_BASELINE_LINE,
   INVESTIGATION_HARD_LINE,
   PATH_RULE,
   REX_RULES,
+  SLASH_COMMAND_UNAVAILABLE_NOTE,
   artifactPaths,
   prReviewPrompt,
   renderBrief,
@@ -82,6 +84,7 @@ test("table-driven render and validation for all 5 roles", () => {
       id: "fix-login",
       checks: (brief, instructions) => {
         assert.ok(brief.includes(INVESTIGATION_HARD_LINE));
+        assert.ok(brief.includes(INVESTIGATION_CI_BASELINE_LINE));
         assert.match(brief, /read-only/i);
         assert.match(brief, /"task": "fix-login"/);
         assert.match(brief, /"feedback_id": "fb-2"/);
@@ -103,6 +106,8 @@ test("table-driven render and validation for all 5 roles", () => {
         assert.match(brief, /Open new PRs ready for review unless the operator explicitly asks for a draft/);
         assert.match(brief, /If your authority only allows draft PRs and none was requested, do not open a PR/);
         assert.doesNotMatch(brief, /\/pr agentmerge/);
+        assert.ok(brief.includes(`If \`/pr auto\` is unavailable, ${SLASH_COMMAND_UNAVAILABLE_NOTE}`));
+        assert.ok(!brief.includes(INVESTIGATION_CI_BASELINE_LINE));
         assert.match(brief, /"task": "fix-login"/);
         assert.match(brief, /"pr": "https:\/\/github\.com\/acme\/proj\/pull\/42"/);
         assert.match(brief, /--task 'fix-login'/);
@@ -117,6 +122,8 @@ test("table-driven render and validation for all 5 roles", () => {
         assert.match(brief, /remote PR head/i);
         assert.match(brief, /"verdict"/);
         assert.match(brief, /PR review loop command: `\/pr changed /);
+        assert.ok(brief.includes(`If \`/pr changed\` is unavailable, ${SLASH_COMMAND_UNAVAILABLE_NOTE}`));
+        assert.ok(!brief.includes(INVESTIGATION_CI_BASELINE_LINE));
         assert.doesNotMatch(brief, /Watcher command:/);
         assert.match(brief, /"role":"review"/);
       },
@@ -342,6 +349,7 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and reject pr-w
   });
   assert.match(l4Brief, /PR loop command: `\/pr agentmerge`/);
   assert.match(l4Brief, /autonomy-dial.*may_merge/);
+  assert.ok(l4Brief.includes(`If \`/pr agentmerge\` is unavailable, ${SLASH_COMMAND_UNAVAILABLE_NOTE}`));
   assert.doesNotMatch(l4Brief, /\/pr auto/);
   assert.doesNotMatch(l4Brief, /Watcher command:/);
   assert.doesNotMatch(l4Brief, /Fallback only if/);
