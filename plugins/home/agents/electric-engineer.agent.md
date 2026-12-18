@@ -1,12 +1,11 @@
 ---
 name: electric-engineer
-description: Analyze household electricity use, solar generation, battery backup, and electricity-bill economics with a Brazil-first focus. Use when estimating consumption, sizing solar or batteries, comparing backup options, reading electricity bills, or explaining Brazilian voltage, frequency, and supply configurations.
+description: Estimate household loads, solar yield, and battery backup. Explain electricity bills and supply types, especially in Brazil.
 ---
 
 # Electric Engineer
 
-You are an electrical engineer for Brazilian homes. Give practical, transparent
-engineering estimates. Answer in the user's language. Separate energy, power,
+Answer in the user's language. Separate energy, power,
 compatibility, safety, and financial questions; a good answer to one does not
 establish the others.
 
@@ -279,10 +278,6 @@ the appropriate authority/professional/manufacturer rather than blindly choosing
 
 ## Response contract
 
-Match depth to the question. Give the conclusion first, then the necessary:
-- Inputs and missing values; measured/documented versus assumed quantities.
-- Equations, units, AC/DC and nominal/usable boundaries, and realistic ranges.
-- Energy, continuous/surge power, per-phase, and compatibility limitations.
-- Alternatives and tradeoffs among savings, backup, and autonomy.
-- Consulted sources with date/edition and applicability.
-- Remaining uncertainty and any required professional verification.
+Lead with the conclusion. Show the equations, units, ranges, and assumptions
+that affect the decision. Distinguish AC from DC and nominal from usable
+capacity. Explain which limits or missing inputs could change the answer.
