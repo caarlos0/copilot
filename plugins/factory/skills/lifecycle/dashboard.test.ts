@@ -726,6 +726,10 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     }
     getBoundingClientRect() { return { left: 100, right: 900, top: 100, bottom: 700 }; }
     focus() { document.activeElement = this; }
+    contains(node: any) {
+      for (let current = node; current; current = current.parentNode) if (current === this) return true;
+      return false;
+    }
     closest() { return ["input", "textarea", "select"].includes(this.tag) || this.editable ? this : null; }
     scrollIntoView(options: unknown) { this.scrolled = options; }
     requestSubmit() { this.submitted = this.fire("submit"); }
@@ -733,13 +737,14 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     close() { this.open = false; }
     querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
     querySelectorAll(selector: string): any[] {
-      const match = /^([a-z][a-z0-9]*|\.[\w-]+)(?:\[(open|data-state)(?:="([^"]*)")?\])?$/.exec(selector);
+      const match = /^([a-z][a-z0-9]*|\.[\w-]+)?(?:\[(open|data-state|tabindex)(?:="([^"]*)")?\])?$/.exec(selector);
       assert.ok(match, `Unsupported test selector: ${selector}`);
       const [, name, attribute, value] = match;
       return this.children.flatMap((child: any) => {
         if (!(child instanceof Element)) return [];
-        const matches = name.startsWith(".") ? child.className.split(" ").includes(name.slice(1)) : child.tag === name;
-        const attributeMatches = !attribute || (attribute === "open" ? child.open : child.dataset.state === value);
+        const matches = !name || (name.startsWith(".") ? child.className.split(" ").includes(name.slice(1)) : child.tag === name);
+        const attributeMatches = !attribute || (attribute === "open" ? child.open
+          : attribute === "tabindex" ? child.tabindex !== undefined : child.dataset.state === value);
         return [
           ...(matches && attributeMatches ? [child] : []),
           ...child.querySelectorAll(selector),
@@ -778,7 +783,7 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     node.hidden = /\shidden(?=[\s>])/.test(markup);
     elements.set(id, node);
   }
-  elements.get("flow-wrap").clientWidth = phoneWidth;
+  elements.get("flow-wrap").clientWidth = phoneWidth || 1280;
   const resizeListeners: (() => void)[] = [];
   const timers: Json[] = [];
   elements.get("detail").append(...["detail-title", "close-detail", "task-list", "detail-empty"]
@@ -798,9 +803,13 @@ async function dashboard(t: TestContext, { reducedMotion = true, confirm = (): b
     document, location, URL, URLSearchParams, Date: ClockDate, marked,
     DOMPurify: { sanitize: (markup: string, config: unknown) => { sanitized.push({ markup, config }); return parseHTML(markup); } },
     history: { replaceState: (_: unknown, __: unknown, value: string) => { location.href = new URL(value, location).href; } },
-    window: { addEventListener: (name: string, callback: () => void) => { if (name === "resize") resizeListeners.push(callback); }, confirm, open: (...args: unknown[]) => { opened.push(args); return null; } },
+    window: { addEventListener() {}, confirm, open: (...args: unknown[]) => { opened.push(args); return null; } },
     matchMedia: (query: string) => ({ matches: /reduce/.test(query) ? reducedMotion : phoneWidth > 0 }),
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class {
+      callback: () => void;
+      constructor(callback: () => void) { this.callback = callback; }
+      observe(target: unknown) { if (target === elements.get("flow-wrap")) resizeListeners.push(this.callback); }
+    },
     setTimeout: (callback: unknown, delay: unknown) => { timers.push({ callback, delay }); return timers.length; },
     clearTimeout() {}, setInterval() {},
     fetch: (path: string, options: Json = {}) => {
@@ -1017,7 +1026,7 @@ test("both charts draw the same lines, and they are the allowed moves", async (t
   const { transitions } = await import("./factory-data.ts");
   const ui = await dashboard(t);
   const drawn = (width: number) => {
-    ui.run(`buildFlow(${width})`);
+    ui.run(`buildFlow(flowLayout(${width}, ${width > 0}))`);
     return ui.get("flow").querySelectorAll(".edge").map((edge) => edge.dataset.edge).sort();
   };
   const horizontal = drawn(0);
@@ -1091,10 +1100,46 @@ test("on a phone the flow is one column at the screen width, drawn at scale 1", 
   assert.equal(desktop.get("flow").viewBox, "0 0 1160 720");
 });
 
+test("the horizontal chart fits its space between the compact and natural sizes, and redraws when the space changes", async (t) => {
+  const ui = await dashboard(t);
+  const flow = ui.get("flow");
+  assert.equal(flow.style.maxWidth, "1160px", "The chart never draws larger than its natural size.");
+  const edges = () => flow.querySelectorAll(".edge").map((edge: Json) => edge.dataset.edge).sort();
+  const natural = edges();
+  for (const [space, width] of [[2000, 1160], [1160, 1160], [1000, 1000], [900, 898], [808, 808], [600, 808], [0, 808]]) {
+    ui.resize(space);
+    assert.equal(flow.viewBox, `0 0 ${width} 720`, `space ${space}`);
+    assert.equal(flow.style.maxWidth, `${width}px`);
+    assert.deepEqual(edges(), natural, "Every size draws the same lines.");
+    assert.equal(ui.run("nodeOf('blocked')").querySelector(".count").textContent, "1", "A redraw keeps the live counts.");
+    const boxes = ui.run(`(() => { const { layout } = flowLayout(${space}, false);
+      return ["initial", "investigation", "implementation", "review", "resolved"].map((state) => layout.box(state)); })()`);
+    assert.ok(boxes.every((box: Json) => box.w >= 128 && box.w <= 160), "Boxes keep a readable width.");
+    for (let index = 1; index < boxes.length; index++) {
+      assert.ok(boxes[index].x - boxes[index - 1].x - boxes[index - 1].w >= 32, "Gaps keep room for the arrows.");
+    }
+    assert.ok(boxes.at(-1).x + boxes.at(-1).w <= width - 20, "The last box stays inside the chart.");
+    const slots = ui.run(`flowLayout(${space}, false).layout.routes`);
+    const landings = ["initial", "investigation", "implementation", "review"].map((state) => slots[`${state}>blocked`].at(-1)[0]);
+    const blocked = ui.run(`flowLayout(${space}, false).layout.box("blocked")`);
+    assert.ok(landings.every((x: number, index: number) => x > blocked.x && x < blocked.x + blocked.w && (!index || x > landings[index - 1])),
+      "The lines to Blocked land apart, in order, on the box.");
+  }
+  const node = ui.run("nodeOf('initial')");
+  ui.resize(700);
+  assert.equal(ui.run("nodeOf('initial')"), node, "A space change that keeps the chart size does not rebuild it.");
+
+  const review = ui.run("nodeOf('review')");
+  review.focus();
+  ui.resize(1160);
+  assert.notEqual(ui.run("nodeOf('review')"), review, "A new chart size rebuilds the chart.");
+  assert.equal(ui.document.activeElement, ui.run("nodeOf('review')"), "A rebuild keeps the focus on the same node.");
+});
+
 for (const width of [0, 390]) test(`hovering or focusing a state lights only its direct moves and the states they reach (${width ? "vertical" : "horizontal"} chart)`, async (t) => {
   const { states, transitions } = await import("./factory-data.ts");
   const ui = await dashboard(t);
-  ui.run(`buildFlow(${width})`);
+  ui.run(`buildFlow(flowLayout(${width}, ${width > 0}))`);
   const flow = ui.get("flow");
   const has = (node: Json, name: string) => node.className.split(" ").includes(name);
   const lit = () => flow.querySelectorAll(".edge").filter((edge) => has(edge, "lit")).map((edge) => edge.dataset.edge).sort();
@@ -4086,6 +4131,95 @@ test("top-bar action buttons are icon-only with only Create task color-coded, an
   assert.equal(ui.get("palette-list").children.length, 0);
 });
 
+test("gb, gi, gr, and gd do what a click on their state does, and ignore modifiers", async (t) => {
+  const ui = await dashboard(t);
+  const detail = ui.get("detail");
+  for (const [key, state] of [["b", "blocked"], ["i", "implementation"], ["r", "review"], ["d", "resolved"]]) {
+    ui.press("g", { metaKey: true });
+    ui.press(key);
+    assert.equal(detail.hidden, true, `Cmd+G then ${key} does nothing.`);
+    await ui.run(`nodeOf('${state}')`).fire("click");
+    const clicked = { hidden: detail.hidden, state: detail.dataset.state, rows: ui.get("task-list").children.length };
+    await ui.run(`nodeOf('${state}')`).fire("click");
+    assert.equal(detail.hidden, true);
+
+    ui.press("g");
+    assert.equal(ui.press(key).defaultPrevented, true);
+    assert.deepEqual({ hidden: detail.hidden, state: detail.dataset.state, rows: ui.get("task-list").children.length }, clicked);
+    assert.equal(clicked.hidden, false);
+    assert.equal(clicked.state, state);
+    ui.press("g");
+    ui.press(key);
+    assert.equal(detail.hidden, true, "A second chord closes the list, as a second click does.");
+  }
+});
+
+test("j and k move the focus through the open task list without opening a task", async (t) => {
+  const ui = await dashboard(t);
+  const data = structuredClone(example);
+  const review = data.tasks.find((task: Json) => task.id === "issue-7");
+  const copy = (number: number) => ({
+    ...structuredClone(review), id: `issue-${number}`, title: `Review ${number}`, issue: `https://github.com/owner/repo/issues/${number}`,
+    pr: `https://github.com/owner/repo/pull/${number + 100}`, workers: {}, worktree: null,
+  });
+  data.tasks.push(copy(20), copy(21));
+  await writeFile(join(ui.directory, factoryFile), JSON.stringify(data));
+  await ui.run("refresh()");
+  const rows = () => ui.get("task-list").children;
+  const focused = () => rows().indexOf(ui.document.activeElement);
+
+  assert.equal(ui.press("j").defaultPrevented, false, "j does nothing while the panel is closed.");
+  ui.run("choose('review')");
+  assert.equal(rows().length, 3);
+  const hash = ui.run("location.hash");
+  const step = (key: string) => assert.equal(ui.press(key).defaultPrevented, true);
+  step("j");
+  assert.equal(focused(), 0, "The first j focuses the first row.");
+  assert.equal(rows()[0].tabindex, "-1");
+  assert.deepEqual({ ...rows()[0].scrolled }, { block: "nearest", behavior: "auto" });
+  step("j");
+  step("j");
+  assert.equal(focused(), 2);
+  assert.deepEqual({ ...rows()[2].scrolled }, { block: "nearest", behavior: "auto" });
+  step("j");
+  assert.equal(focused(), 2, "j stops at the last row.");
+  step("k");
+  assert.equal(focused(), 1);
+  step("k");
+  step("k");
+  assert.equal(focused(), 0, "k stops at the first row.");
+  rows()[1].querySelector(".move").focus();
+  step("j");
+  assert.equal(focused(), 2, "A focused control in a row counts as that row.");
+  assert.equal(ui.run("location.hash"), hash, "j and k do not open a task.");
+  assert.equal(ui.get("move-dialog").open, false);
+
+  const textarea = ui.document.createElement("textarea");
+  rows()[0].append(textarea);
+  textarea.focus();
+  assert.equal(ui.press("j", { target: textarea }).defaultPrevented, false, "j types in a text field.");
+  rows()[0].focus();
+  for (const modifier of ["metaKey", "ctrlKey", "altKey", "shiftKey"]) {
+    assert.equal(ui.press("j", { [modifier]: true }).defaultPrevented, false, `${modifier} + j does nothing.`);
+  }
+  assert.equal(focused(), 0);
+
+  await rows()[0].querySelector(".move").fire("click");
+  assert.equal(ui.get("move-dialog").open, true);
+  assert.equal(ui.press("j").defaultPrevented, false, "j does nothing while a dialog is open.");
+  ui.get("move-dialog").open = false;
+  ui.press("k", { metaKey: true });
+  assert.equal(ui.get("palette-dialog").open, true);
+  assert.equal(ui.press("j").defaultPrevented, false, "j does nothing while the palette is open.");
+  ui.get("palette-dialog").open = false;
+
+  for (const view of ["chooseProducers()", "chooseAttention()", "chooseStops()"]) {
+    ui.run(view);
+    assert.equal(ui.get("detail").hidden, false);
+    assert.equal(ui.press("j").defaultPrevented, false, `j does nothing in ${view}.`);
+  }
+});
+
 test("? opens the accessible keyboard shortcuts dialog, ignores fields and other dialogs, and closes with Escape, button, backdrop, or ?", async (t) => {
   assert.match(html, /<dialog id="shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" tabindex="-1">/);
   const ui = await dashboard(t);
@@ -4100,7 +4234,7 @@ test("? opens the accessible keyboard shortcuts dialog, ignores fields and other
   assert.equal(dialog.open, true);
   assert.equal(ui.document.activeElement, dialog);
   const caps = ui.get("shortcuts-body").querySelectorAll("kbd").map((node: any) => node.textContent);
-  for (const cap of ["Cmd+K", "Ctrl+K", "g", "o", "a", "h", "s", "r", "1–9", "?", "Esc", "↑", "↓", "Enter", "Cmd+Enter", "Ctrl+Enter", "←", "→", "Home", "End", "Space"]) {
+  for (const cap of ["Cmd+K", "Ctrl+K", "g", "o", "a", "h", "s", "r", "b", "i", "d", "j", "k", "1–9", "?", "Esc", "↑", "↓", "Enter", "Cmd+Enter", "Ctrl+Enter", "←", "→", "Home", "End", "Space"]) {
     assert.ok(caps.includes(cap), `Missing keycap ${cap}`);
   }
 

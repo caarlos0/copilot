@@ -86,7 +86,6 @@ type GlyphKind = keyof typeof GLYPHS;
 const errorMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 const SVG = "http://www.w3.org/2000/svg";
-const NODE = { w: 160, h: 110 };
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const sentence = (key: string) => key[0].toUpperCase() + key.slice(1).replaceAll("-", " ");
 const outcomeTitles = Object.fromEntries(outcomes.map((outcome) => [outcome, sentence(outcome)])) as Record<Outcome, string>;
@@ -98,72 +97,87 @@ const classTitles = {
   none: "No class",
 } as Record<BlockerKey, string>;
 const sublists: Partial<Record<State, readonly string[]>> = { resolved: outcomes, blocked: blockerKeys };
-// Nodes sit on a grid: columns 240 apart, an 80 gap between boxes.
-const places: Record<State, { x: number; y: number; title: string }> = {
-  initial: { x: 20, y: 210, title: "Initial" },
-  investigation: { x: 260, y: 210, title: "Investigation" },
-  implementation: { x: 500, y: 210, title: "Implementation" },
-  review: { x: 740, y: 210, title: "Review" },
-  resolved: { x: 980, y: 210, title: "Resolved" },
-  blocked: { x: 500, y: 430, title: "Blocked" },
+const titles: Record<State, string> = {
+  initial: "Initial",
+  investigation: "Investigation",
+  implementation: "Implementation",
+  review: "Review",
+  resolved: "Resolved",
+  blocked: "Blocked",
 };
-const centre = (state: State) => ({ x: places[state].x + NODE.w / 2, y: places[state].y + NODE.h / 2 });
-const SOURCE: Box = { x: 20, y: 20, w: NODE.w, h: NODE.h };
 // Routes are lists of points joined by straight segments, so every corner is square.
 const pathOf = (points: Point[]) => `M${points.map(([x, y]) => `${x},${y}`).join(" L")}`;
-const row = centre("initial").y;
-const rowTop = places.initial.y;
-const bottom = rowTop + NODE.h;
-const across = (from: State, to: State, y = row): Point[] => [[places[from].x + NODE.w, y], [places[to].x, y]];
-// Each state with a direct move to Resolved gets its own line over the top. Lines nest: the one that
-// starts farthest left takes the highest lane and lands farthest right, so they never cross.
-const overTheTop = (startX: number, lane: number, endX: number): Point[] => [
-  [startX, rowTop], [startX, rowTop - lane], [endX, rowTop - lane], [endX, rowTop],
-];
-const resolvedX = centre("resolved").x;
-const SOURCE_ROUTE: Point[] = [[centre("initial").x, SOURCE.y + SOURCE.h], [centre("initial").x, rowTop]];
-const flowRoutes: Record<string, Point[]> = {
-  "initial>investigation": across("initial", "investigation"),
-  "initial>review": [
-    [places.initial.x + NODE.w - 30, rowTop], [places.initial.x + NODE.w - 30, rowTop - 60],
-    [centre("review").x, rowTop - 60], [centre("review").x, rowTop],
-  ],
-  "investigation>implementation": across("investigation", "implementation"),
-  "implementation>review": across("implementation", "review"),
-  "review>resolved": across("review", "resolved"),
-  "initial>resolved": overTheTop(places.initial.x + NODE.w - 50, 70, resolvedX + 20),
-  "investigation>resolved": overTheTop(centre("investigation").x, 40, resolvedX),
-  "implementation>resolved": overTheTop(centre("implementation").x, 20, resolvedX - 20),
-};
 // Moves out of each box, as the page draws them: the table plus Initial to Review (only with a PR),
 // and the "Find work" box, which feeds Initial.
 const flowMoves: Record<FlowNodeKey, readonly State[]> = { ...transitions, source: ["initial"], initial: [...transitions.initial, "review"] };
-// One line joins each state to Blocked. Slots on Blocked are 20 apart in the same order as
-// the states, and the farther a state is from Blocked, the lower its bus, so no line crosses another.
-const blockedLanes: Partial<Record<State, { bus?: number; slot: number }>> = {
-  initial: { bus: bottom + 70, slot: 540 },
-  investigation: { bus: bottom + 40, slot: 560 },
-  implementation: { slot: centre("blocked").x },
-  review: { bus: bottom + 40, slot: 600 },
-};
-for (const [state, lane] of Object.entries(blockedLanes) as [State, { bus?: number; slot: number }][]) {
-  const { bus, slot } = lane;
-  const x = centre(state).x;
-  flowRoutes[`${state}>blocked`] = bus === undefined
-    ? [[x, bottom], [x, places.blocked.y]]
-    : [[x, bottom], [x, bus], [slot, bus], [slot, places.blocked.y]];
+// The states with a line to Blocked, in column order.
+const blockedFrom: readonly State[] = ["initial", "investigation", "implementation", "review"];
+
+// The horizontal chart has five columns of boxes. It is drawn at its natural size when the page has room. In less
+// room the gaps shrink first and then the boxes, so the text keeps its size. Below the compact size the page scales it.
+const NATURAL = { node: 160, gap: 80 };
+const COMPACT = { node: 128, gap: 32 };
+const chartWidth = ({ node, gap }: { node: number; gap: number }) => 40 + 5 * node + 4 * gap;
+function horizontalLayout(width: number): Layout {
+  const fit = Math.min(Math.max(width, chartWidth(COMPACT)), chartWidth(NATURAL));
+  const gap = Math.max(COMPACT.gap, Math.floor((fit - chartWidth({ node: NATURAL.node, gap: 0 })) / 4));
+  const node = Math.min(NATURAL.node, Math.floor((fit - chartWidth({ node: 0, gap })) / 5));
+  const H = 110;
+  const column: Record<State, number> = { initial: 0, investigation: 1, implementation: 2, review: 3, resolved: 4, blocked: 2 };
+  const box = (state: State): Box => ({ x: 20 + column[state] * (node + gap), y: state === "blocked" ? 430 : 210, w: node, h: H });
+  const centreX = (state: State) => box(state).x + node / 2;
+  const source: Box = { x: 20, y: 20, w: node, h: H };
+  const rowTop = box("initial").y;
+  const row = rowTop + H / 2;
+  const bottom = rowTop + H;
+  const across = (from: State, to: State): Point[] => [[box(from).x + node, row], [box(to).x, row]];
+  // Each state with a direct move to Resolved gets its own line over the top. Lines nest: the one that
+  // starts farthest left takes the highest lane and lands farthest right, so they never cross.
+  const overTheTop = (startX: number, lane: number, endX: number): Point[] => [
+    [startX, rowTop], [startX, rowTop - lane], [endX, rowTop - lane], [endX, rowTop],
+  ];
+  const resolvedX = centreX("resolved");
+  const routes: Record<string, Point[]> = {
+    "initial>investigation": across("initial", "investigation"),
+    "initial>review": [
+      [box("initial").x + node - 30, rowTop], [box("initial").x + node - 30, rowTop - 60],
+      [centreX("review"), rowTop - 60], [centreX("review"), rowTop],
+    ],
+    "investigation>implementation": across("investigation", "implementation"),
+    "implementation>review": across("implementation", "review"),
+    "review>resolved": across("review", "resolved"),
+    "initial>resolved": overTheTop(box("initial").x + node - 50, 70, resolvedX + 20),
+    "investigation>resolved": overTheTop(centreX("investigation"), 40, resolvedX),
+    "implementation>resolved": overTheTop(centreX("implementation"), 20, resolvedX - 20),
+  };
+  // One line joins each state to Blocked. Slots on Blocked are 20 apart in the same order as
+  // the states, and the farther a state is from Blocked, the lower its bus, so no line crosses another.
+  const blockedLanes: Record<string, { bus?: number; slot: number }> = {
+    initial: { bus: bottom + 70, slot: -40 },
+    investigation: { bus: bottom + 40, slot: -20 },
+    implementation: { slot: 0 },
+    review: { bus: bottom + 40, slot: 20 },
+  };
+  for (const state of blockedFrom) {
+    const { bus, slot } = blockedLanes[state];
+    const x = centreX(state);
+    const top = box("blocked").y;
+    routes[`${state}>blocked`] = bus === undefined
+      ? [[x, bottom], [x, top]]
+      : [[x, bottom], [x, bus], [centreX("blocked") + slot, bus], [centreX("blocked") + slot, top]];
+  }
+  return {
+    width: chartWidth({ node, gap }),
+    height: 720,
+    source,
+    sourceRoute: [[centreX("initial"), source.y + H], [centreX("initial"), rowTop]],
+    routes,
+    box,
+    labels: ({ x, y, w }) => ({ name: [x + w / 2, y + 28], count: [x + w / 2, y + 76], sub: [x + w / 2, y + 98] }),
+    outcome: (index) => ({ x: box("resolved").x, y: bottom + index * 28, w: node, h: 28 }),
+    blockerClass: (index) => ({ x: box("blocked").x, y: box("blocked").y + H + index * 28, w: node, h: 28 }),
+  };
 }
-const horizontalLayout: Layout = {
-  width: 1160,
-  height: 720,
-  source: SOURCE,
-  sourceRoute: SOURCE_ROUTE,
-  routes: flowRoutes,
-  box: (state) => ({ ...places[state], w: NODE.w, h: NODE.h }),
-  labels: ({ x, y, w }) => ({ name: [x + w / 2, y + 28], count: [x + w / 2, y + 76], sub: [x + w / 2, y + 98] }),
-  outcome: (index) => ({ x: places.resolved.x, y: places.resolved.y + NODE.h + index * 28, w: NODE.w, h: 28 }),
-  blockerClass: (index) => ({ x: places.blocked.x, y: places.blocked.y + NODE.h + index * 28, w: NODE.w, h: 28 }),
-};
 
 // Phones: the states stack in flow order, full width, at scale 1 so the text keeps its real size. The edge
 // set matches the horizontal chart. Neighbours join with short connectors. The skips go down the sides: the
@@ -192,9 +206,8 @@ function verticalLayout(width: number): Layout {
     "implementation>resolved": detour(right, east(1), "implementation", 34, "resolved", 16),
   };
   // The upper the state, the farther left its lane and the lower it lands on Blocked, so these lines never cross.
-  const lanes = Object.keys(blockedLanes) as State[];
-  lanes.forEach((state, index) => {
-    routes[`${state}>blocked`] = detour(GUTTER, 5 + LANE * index, state, H / 2, "blocked", 14 + 12 * (lanes.length - 1 - index));
+  blockedFrom.forEach((state, index) => {
+    routes[`${state}>blocked`] = detour(GUTTER, 5 + LANE * index, state, H / 2, "blocked", 14 + 12 * (blockedFrom.length - 1 - index));
   });
   return {
     width,
@@ -211,9 +224,10 @@ function verticalLayout(width: number): Layout {
 
 const phone = matchMedia("(max-width: 700px)");
 const flowWrap = document.getElementById("flow-wrap")!;
-// 0 draws the horizontal chart; a width draws the vertical one at that width.
-const flowWidth = () => (phone.matches ? Math.round(flowWrap.clientWidth) : 0);
-let flowBuiltFor = 0;
+// Phones get the vertical chart at the screen width. Other screens get the horizontal chart fitted to its space.
+const flowLayout = (width = Math.round(flowWrap.clientWidth), vertical = phone.matches) =>
+  ({ vertical, layout: vertical ? verticalLayout(width) : horizontalLayout(width) });
+let flowBuiltFor = "";
 
 let selection = new URLSearchParams(location.search).get("file") ?? "";
 let snapshot: FactorySnapshot | null = null;
@@ -403,11 +417,15 @@ function activateOnKey(node: Element, action: () => void) {
   });
 }
 
-function buildFlow(width = flowWidth()) {
-  flowBuiltFor = width;
-  const layout = width ? verticalLayout(width) : horizontalLayout;
+const flowKey = ({ vertical, layout }: ReturnType<typeof flowLayout>) => `${vertical} ${layout.width} ${layout.height}`;
+
+function buildFlow(chart = flowLayout()) {
+  const { vertical, layout } = chart;
+  flowBuiltFor = flowKey(chart);
   flow.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-  flow.classList.toggle("vertical", width > 0);
+  // The chart never grows past its natural size.
+  flow.style.maxWidth = `${layout.width}px`;
+  flow.classList.toggle("vertical", vertical);
   const edges = svg("g", { id: "edges" });
   const ports = svg("g", { id: "ports" });
   const edge = (key: string, route: Point[]) => {
@@ -448,7 +466,7 @@ function buildFlow(width = flowWidth()) {
       class: "node", tabindex: 0, role: "button", style: `--c: var(--${state})`,
     });
     group.dataset.state = state;
-    group.append(...nodeParts(layout.box(state), places[state].title));
+    group.append(...nodeParts(layout.box(state), titles[state]));
     activateOnKey(group, () => choose(state));
     lightOnHover(group, state);
     nodes.append(group);
@@ -486,10 +504,13 @@ function buildFlow(width = flowWidth()) {
 }
 
 function relayoutFlow() {
-  const width = flowWidth();
-  if (width === flowBuiltFor) return;
-  buildFlow(width);
+  const chart = flowLayout();
+  if (flowKey(chart) === flowBuiltFor) return;
+  // The rebuild replaces every node. The focus moves to the node in the same place.
+  const focused = [...flow.querySelectorAll<SVGElement>("[tabindex]")].indexOf(document.activeElement as SVGElement);
+  buildFlow(chart);
   draw();
+  if (focused >= 0) flow.querySelectorAll<SVGElement>("[tabindex]")[focused].focus({ preventScroll: true });
 }
 
 // Lights the moves out of a state, and the states they reach, while it has the pointer or focus.
@@ -534,7 +555,7 @@ function draw() {
     const idle = idleLabels[state] ?? "waiting";
     group.querySelector(".sub")!.textContent = stateTasks.length ? idle : "";
     group.setAttribute("aria-label",
-      `${places[state].title}: ${stateTasks.length} ${stateTasks.length === 1 ? "task" : "tasks"}`);
+      `${titles[state]}: ${stateTasks.length} ${stateTasks.length === 1 ? "task" : "tasks"}`);
   }
   for (const group of flow.querySelectorAll<SVGGElement>(".outcome")) {
     const outcome = group.dataset.outcome as Outcome;
@@ -975,6 +996,23 @@ const keybindGroups: KeybindGroup[] = [
     ],
   },
   {
+    title: "Flow and task list",
+    items: [
+      ...([["implementation", "i"], ["review", "r"], ["resolved", "d"], ["blocked", "b"]] as const).map(([state, key]): KeybindItem => ({
+        id: `open-${state}`,
+        label: `Open or close ${titles[state]} tasks`,
+        keys: [["g", key]],
+        chord: ["g", key],
+        run: () => { if (snapshot) choose(state); },
+      })),
+      {
+        id: "task-step",
+        label: "Focus next or previous task in the list",
+        keys: [["j"], ["k"]],
+      },
+    ],
+  },
+  {
     title: "Dialogs and lists",
     items: [
       {
@@ -1180,6 +1218,19 @@ function clearChord() {
   chordTimer = undefined;
 }
 
+// Moves the focus to the next or previous live row of an open task list and scrolls to it. The ends clamp.
+function stepTask(step: number) {
+  if (panel.hidden || document.getElementById("task-view")!.hidden) return false;
+  const rows = [...document.getElementById("task-list")!.children].filter((row): row is HTMLElement => !(row as HTMLElement).inert);
+  if (!rows.length) return false;
+  const current = rows.findIndex((row) => row.contains(document.activeElement));
+  const row = rows[current < 0 ? 0 : Math.min(Math.max(current + step, 0), rows.length - 1)];
+  row.setAttribute("tabindex", "-1");
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
+  return true;
+}
+
 function onGlobalKey(event: KeyboardEvent) {
   if (event.key === "Escape" && !projectMenu.hidden) {
     clearChord();
@@ -1236,6 +1287,10 @@ function onGlobalKey(event: KeyboardEvent) {
   if (plain && chordPrefixes.has(event.key)) {
     chordKey = event.key;
     chordTimer = setTimeout(clearChord, 1000);
+    return;
+  }
+  if (plain && (event.key === "j" || event.key === "k") && stepTask(event.key === "j" ? 1 : -1)) {
+    event.preventDefault();
     return;
   }
   const index = digitIndex(event, sidebar.length);
@@ -1848,7 +1903,7 @@ function moveForm(task: Task) {
     const previous = state.value;
     const choices = operatorStates(current);
     state.replaceChildren(...choices.map((value) => {
-      const option = element("option", places[value].title);
+      const option = element("option", titles[value]);
       option.value = value;
       return option;
     }));
@@ -1932,7 +1987,7 @@ function moveForm(task: Task) {
       current = latest;
       setChoices();
       save.disabled = !state.options.length;
-      notice.textContent = `Current state: ${places[current.state].title}. The page kept your comment. Check the destination. Then save again.`;
+      notice.textContent = `Current state: ${titles[current.state]}. The page kept your comment. Check the destination. Then save again.`;
       error.hidden = true;
       if (selection === file) load(data, file);
     } catch (cause) {
@@ -2318,7 +2373,7 @@ function renderDetail(state: State | null) {
   const tasks = byRecency(snapshot!.tasks.filter(inList));
   const title = document.getElementById("detail-title")!;
   title.textContent = outcome ? `Resolved: ${outcomeTitles[outcome]}`
-    : byClass ? `Blocked: ${classTitles[byClass]}` : places[state].title;
+    : byClass ? `Blocked: ${classTitles[byClass]}` : titles[state];
   title.append(element("span", String(tasks.length), "counter"));
   const signature = JSON.stringify([selection, state, outcome, byClass,
     tasks.map((task) => [task.id, task.revision, task.updated_at, task.history.length, snapshot!.usage?.[task.id], snapshot!.briefs?.[task.id]])]);
@@ -3091,7 +3146,8 @@ wireDismiss(paletteDialog, "close-palette", () => paletteDialog.close());
 wireDismiss(shortcutsDialog, "close-shortcuts", closeShortcuts);
 
 (document.getElementById("logo") as HTMLImageElement).src = (document.getElementById("icon") as HTMLLinkElement).href;
-window.addEventListener("resize", relayoutFlow);
+// The flow space changes with the window and when the task list opens or closes.
+new ResizeObserver(relayoutFlow).observe(flowWrap);
 const namesObserver = new ResizeObserver(fitNames);
 namesObserver.observe(document.getElementById("factories")!);
 namesObserver.observe(projectMenu);
