@@ -36,7 +36,7 @@ export const INVESTIGATION_HARD_LINE =
   "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.";
 
 export const INVESTIGATION_CI_BASELINE_LINE =
-  "- For test baselines, when the sandbox blocks Bazel or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.";
+  "- For test baselines, when the sandbox blocks build or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.";
 
 export const SLASH_COMMAND_UNAVAILABLE_NOTE =
   "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.";
