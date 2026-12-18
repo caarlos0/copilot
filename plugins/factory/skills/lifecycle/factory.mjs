@@ -1047,7 +1047,7 @@ function countByState(tasks) {
     counts[task.state] += 1;
   return counts;
 }
-var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, workerSessionScans, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
+var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, workerSessionScans, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, ownsPr = (task) => task.workers?.implementation != null, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
 var init_factory_data = __esm(() => {
   states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"];
   transitions = {
@@ -3684,9 +3684,12 @@ var init_tasks = __esm(() => {
 // plugins/factory/skills/lifecycle/brief.ts
 var exports_brief = {};
 __export(exports_brief, {
+  INVESTIGATION_CI_BASELINE_LINE: () => INVESTIGATION_CI_BASELINE_LINE,
   INVESTIGATION_HARD_LINE: () => INVESTIGATION_HARD_LINE,
+  ONE_TIME_REVIEW_LINE: () => ONE_TIME_REVIEW_LINE,
   PATH_RULE: () => PATH_RULE,
   REX_RULES: () => REX_RULES,
+  SLASH_COMMAND_UNAVAILABLE_NOTE: () => SLASH_COMMAND_UNAVAILABLE_NOTE,
   artifactPaths: () => artifactPaths,
   buildEmitCommands: () => buildEmitCommands,
   buildResultSkeleton: () => buildResultSkeleton,
@@ -4080,7 +4083,7 @@ function renderBrief(ctx) {
   if (role === "implementation") {
     lines.push(`- Assigned worktree (ONLY writable root): \`${input.cwd}\`.`, `- Other writable paths: \`${resultPath}\` and \`$TMPDIR\`.`, "- Keep file discovery inside your assigned worktree and its descendants. Pass this boundary to subagents.", "- Never create a worktree, switch or check out a branch in another checkout, or edit/commit on the primary checkout or default branch.", "- Before the first edit, run `pwd` and `git branch --show-current`. If either differs from this brief, stop, write a `blocked` result, and do not edit.", ...hasAgentsMd ? ["- Read `plugins/factory/AGENTS.md` before the first edit."] : []);
   } else if (role === "investigation") {
-    lines.push(INVESTIGATION_HARD_LINE, `- Primary checkout (read-only): \`${input.cwd}\`.`, `- Writable paths: \`${resultPath}\` and \`$TMPDIR\` only.`, "- Keep file discovery inside the checkout and its descendants. Pass this boundary to subagents.");
+    lines.push(INVESTIGATION_HARD_LINE, `- Primary checkout (read-only): \`${input.cwd}\`.`, `- Writable paths: \`${resultPath}\` and \`$TMPDIR\` only.`, "- Keep file discovery inside the checkout and its descendants. Pass this boundary to subagents.", INVESTIGATION_CI_BASELINE_LINE);
   } else if (role === "review") {
     lines.push(`- Read-only checkout: \`${input.cwd}\`. No writable repo root.`, `- Writable paths: \`${resultPath}\` and \`$TMPDIR\` only.`, "- Never check out, switch, reset, or clean a shared implementation worktree. Read the exact remote PR head (or recorded local head for a task without a PR).", "- Keep file discovery inside the checkout and its descendants. Pass this boundary to subagents.");
   } else {
@@ -4108,7 +4111,7 @@ ${JSON.stringify(input.budget, null, 2)}
     lines.push("", "## Implementation rules", `- ${READY_PR_RULE}`, canOpenPr ? `- Update your branch from main before you open or report the PR using \`git merge main\` and push (never rebase and never force-push). Once the PR is open, let \`${implementationLoop}\` handle base updates and conflicts on the PR branch without coordinator nudges.` : "- Update your branch from main before you report, and again each time the factory tells you that main moved, using `git rebase main` (never merge main).", permissions.merge ? "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never force-push, mark ready or request reviewers; merge only after verifying Lever authority (`autonomy-dial` / `may_merge`). (A task without a PR has no push: commit locally.)" : "- Commit and push your task branch yourself, then record the full head and emit it. Do not wait for the factory or the user. Never merge, force-push, mark ready or request reviewers. (A task without a PR has no push: commit locally.)", "- Never use `git stash`: all worktrees share the stash list. To compare against the base, use a scratch worktree or `git diff > $TMPDIR/x.patch`.", "- Tests that run git in a temp repo must ignore the global git config (`GIT_CONFIG_GLOBAL=/dev/null`, signing, hooks, templates).", ...input.ui_change ? [`- For a UI change, when a browser is available, run \`node ${factoryScript} shot\` and name the screenshot path in the result, or save a partial result that says what was not seen.`] : [], "", standingCostLines(factoryScript, { prWorkflow: canOpenPr }));
   }
   if (canOpenPr && role === "implementation") {
-    const noWatcher = `- Never watch CI or run a substitute watcher (\`gh pr checks --watch\`, \`gh run watch\`, \`gh event listen\`, \`gh wait\`, \`factory.mjs pr-watch\`, or polling). If \`${implementationLoop}\` is unavailable or stops abnormally, publish a \`waiting\` or \`blocked\` result rather than starting a watcher.`;
+    const noWatcher = `- Never watch CI or run a substitute watcher (\`gh pr checks --watch\`, \`gh run watch\`, \`gh event listen\`, \`gh wait\`, \`factory.mjs pr-watch\`, or polling). If \`${implementationLoop}\` is unavailable or stops abnormally, publish a \`waiting\` or \`blocked\` result rather than starting a watcher. If \`${implementationLoop}\` is unavailable, ${SLASH_COMMAND_UNAVAILABLE_NOTE}`;
     lines.push("", "## PR monitoring", ...permissions.merge ? [
       "- PR loop command: `/pr agentmerge` (once the PR is open, verify Lever authority with `autonomy-dial` / `may_merge` on the exact current head first).",
       "- Run ONLY `/pr agentmerge` to handle CI, review comments, conflicts, and landing on the PR branch. Keep `mergeStrategy=merge` and never force-push on a PR branch.",
@@ -4120,10 +4123,12 @@ ${JSON.stringify(input.budget, null, 2)}
       noWatcher,
       "- Emit `worker.result` after pushes and milestones, and hand off when green. Stop when the PR merges or closes. On an external merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop the `/pr` loop, and become idle."
     ], PR_RATE_LIMIT_LINE);
+  } else if (pr && role === "review" && ctx.ownPr === false) {
+    lines.push("", "## One-time review", `- ${ONE_TIME_REVIEW_LINE}`, "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).", "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.", "- Save the result with the reviewed `head` and `review_disposition`, emit `worker.result`, and become idle. The factory resolves the task and closes your pane.", PR_RATE_LIMIT_LINE);
   } else if (pr && role === "review") {
     const tier = resolveReviewTier(input.review_mode, ctx.spend);
     const reviewCmd = `/pr changed ${prReviewPrompt(tier)}`;
-    lines.push("", "## PR monitoring", `- PR review loop command: \`${reviewCmd}\``, "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher.", "- Post actionable findings directly as comment-only GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never approve, request changes, edit code, push, merge, or message, nudge, or relay findings to the implementer or coordinator.", "- After each reviewed head, save the result and emit `worker.result`. Stay in `/pr changed` until the PR merges or closes, then stop and become idle.", PR_RATE_LIMIT_LINE);
+    lines.push("", "## PR monitoring", `- PR review loop command: \`${reviewCmd}\``, "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher. If `/pr changed` is unavailable, " + SLASH_COMMAND_UNAVAILABLE_NOTE, "- Post actionable findings directly as comment-only GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never approve, request changes, edit code, push, merge, or message, nudge, or relay findings to the implementer or coordinator.", "- After each reviewed head, save the result and emit `worker.result`. Stay in `/pr changed` until the PR merges or closes, then stop and become idle.", PR_RATE_LIMIT_LINE);
   } else if (monitoring.length) {
     lines.push("", "## Monitoring", formatList(monitoring));
   }
@@ -4217,7 +4222,11 @@ function validateBriefContent(content, expected) {
   if (expected.role === "improve" && (!content.includes(IMPROVE_SCOPE) || !content.includes(" result publish "))) {
     throw new RefusalError("Improve brief must restrict proposals to the factory rules file and use result publish. Regenerate the brief.");
   }
-  if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
+  if (expected.role === "review" && expected.pr && expected.ownPr === false) {
+    if (!content.includes(ONE_TIME_REVIEW_LINE) || /PR review loop command:/.test(content)) {
+      throw new RefusalError("Review brief for a PR the factory does not own must be a one-time review without /pr changed. Regenerate the brief.");
+    }
+  } else if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
     throw new RefusalError("Review brief for a PR task must include the /pr changed review loop command.");
   }
   if (expected.role === "investigation" && !content.includes(INVESTIGATION_HARD_LINE)) {
@@ -4260,6 +4269,7 @@ async function generateBrief(options) {
     let title;
     let issue = null;
     let pr = null;
+    let ownPr = true;
     let feedbackId = null;
     let existingWorker;
     if (taskId !== undefined) {
@@ -4281,6 +4291,7 @@ async function generateBrief(options) {
       title = task.title;
       issue = task.issue ?? null;
       pr = task.pr ?? null;
+      ownPr = ownsPr(task);
       existingWorker = task.workers?.[role];
     } else {
       if (!ruleRoles.includes(role)) {
@@ -4311,6 +4322,7 @@ async function generateBrief(options) {
       title,
       issue,
       pr,
+      ownPr,
       spend: factory.lever?.spend ?? null,
       feedbackId,
       briefPath: paths.brief,
@@ -4330,7 +4342,8 @@ async function generateBrief(options) {
       feedbackId,
       pr,
       issue,
-      openPr: input.authority?.permissions?.open_pr
+      openPr: input.authority?.permissions?.open_pr,
+      ownPr
     });
     if (dryRun) {
       return {
@@ -4458,7 +4471,7 @@ Never use a relative path that leaves the working directory. Never use \`..\` to
 - Wrong: \`../../../../$TMPDIR/out.diff\`
 - Right: \`/var/folders/xx/T/out.diff\``, REX_RULES = `Rex rules:
 - Never rename the Rex session (\`rex session rename\`).
-- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", PR_REVIEW_COMMON_RULES = "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.", PR_RATE_LIMIT_LINE = "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
+- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", INVESTIGATION_CI_BASELINE_LINE = "- For test baselines, when the sandbox blocks Bazel or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.", SLASH_COMMAND_UNAVAILABLE_NOTE = "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.", ONE_TIME_REVIEW_LINE = "This PR is not ours: review its current head once, then stop.", PR_REVIEW_COMMON_RULES = "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.", PR_RATE_LIMIT_LINE = "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
 
 Usage:
   node factory.mjs brief FILE (--task ID | --rule ID) --role ROLE --input ABS_JSON [--dry-run]
@@ -5979,6 +5992,14 @@ function planTaskApply(factory, task, role, worker, result) {
     throw new ResultError(1, "review-commit-mismatch", `Posted review.commit ${result.review.commit} does not match head ${result.head}.`);
   }
   values.head = liveHead;
+  if (task.pr != null && !ownsPr(task)) {
+    values["reviewed-head"] = liveHead;
+    values.state = "resolved";
+    values.resolution = "completed";
+    values.note = result.summary;
+    values["next-action"] = "Task resolved";
+    return { unchanged: false, values };
+  }
   if (disposition === "findings") {
     values["reviewed-head"] = "null";
     values.merge = "null";
@@ -7133,6 +7154,12 @@ function repoSlug(cwd) {
   const url = git4(cwd, "remote", "get-url", "origin");
   return url.replace(/\.git$/, "").split(/[:/]/).slice(-2).join("/");
 }
+function checkPrRepo(ctx, pr) {
+  const info = JSON.parse(run2("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
+  if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
+    throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
+  }
+}
 function resolveCreateBase(cwd, explicitBase) {
   if (explicitBase !== undefined)
     return explicitBase;
@@ -7156,9 +7183,14 @@ function resolveCreateBase(cwd, explicitBase) {
   }
   return "HEAD";
 }
-function create(ctx, name, { pr, base: explicitBase }) {
+function create(ctx, name, { pr, detach, base: explicitBase }) {
   const path = templatePath(ctx, name);
   const existing = find(ctx, name, path);
+  if (existing && detach && existing.branch == null) {
+    checkPrRepo(ctx, pr);
+    run2("gh", ["pr", "checkout", pr, "--detach", "--force"], existing.path);
+    return { path: existing.path, branch: null, created_by_run: false };
+  }
   if (existing) {
     if (existing.branch !== name) {
       throw new Fail("refused", `${existing.path} is a worktree of ${existing.branch ?? "a detached HEAD"}, not ${name}.`);
@@ -7168,18 +7200,15 @@ function create(ctx, name, { pr, base: explicitBase }) {
   if (existsSync4(path))
     throw new Fail("refused", `${path} exists and is not a worktree of ${name}.`);
   if (pr) {
-    const info = JSON.parse(run2("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
-    if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
-      throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
-    }
+    checkPrRepo(ctx, pr);
     git4(ctx.cwd, "worktree", "add", "--detach", path);
     try {
-      run2("gh", ["pr", "checkout", pr, "--branch", name, "--force"], path);
+      run2("gh", ["pr", "checkout", pr, ...detach ? ["--detach"] : ["--branch", name], "--force"], path);
     } catch (error) {
       git4(ctx.cwd, "worktree", "remove", "--force", path);
       throw error;
     }
-    return { path: real2(path), branch: name, created_by_run: true };
+    return { path: real2(path), branch: detach ? null : name, created_by_run: true };
   }
   if (gitOk(ctx.cwd, "show-ref", "--verify", "--quiet", `refs/heads/${name}`)) {
     git4(ctx.cwd, "worktree", "add", path, name);
@@ -7210,6 +7239,7 @@ function preflightRemoveByPath(projectCwd, targetPath, {
   defaultBranch: override,
   mergedPr,
   exactMergedPrTip = false,
+  detachedReview = false,
   callerCwd = process.cwd()
 } = {}) {
   const canonicalTarget = real2(targetPath);
@@ -7252,6 +7282,9 @@ function preflightRemoveByPath(projectCwd, targetPath, {
       return { ok: false, error: "refused", reason: "dirty", message: `${path} has uncommitted changes.`, path, branch };
     }
     const tip = git4(path, "rev-parse", "HEAD");
+    if (detachedReview && branch === null) {
+      return { ok: true, path, branch, tip, merged: false, prMerged: false, repoPath: ctx.repoPath };
+    }
     const target = defaultBranch(ctx.cwd, override);
     const merged = target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target) || git4(path, "branch", "-r", "--contains", tip) !== "";
     let prMerged = false;
@@ -7345,6 +7378,7 @@ function plan(argv) {
       allowPositionals: true,
       options: {
         pr: { type: "string" },
+        detach: { type: "boolean", default: false },
         base: { type: "string" },
         force: { type: "boolean", default: false },
         "default-branch": { type: "string" },
@@ -7367,6 +7401,8 @@ function plan(argv) {
     throw new Fail("usage", "-- CMD works only with create.");
   if (values.pr !== undefined && !/^\d+$/.test(values.pr))
     throw new Fail("usage", "--pr needs a PR number.");
+  if (values.detach && (subcommand !== "create" || values.pr === undefined))
+    throw new Fail("usage", "--detach works only with create --pr.");
   const cwd = process.cwd();
   const ctx = context(cwd);
   validName(cwd, name);
@@ -7382,7 +7418,7 @@ function plan(argv) {
       mergedPr: values["merged-pr"]
     }) };
   }
-  const result = create(ctx, name, { pr: values.pr, base: values.base });
+  const result = create(ctx, name, { pr: values.pr, detach: values.detach, base: values.base });
   return { result, command };
 }
 function exitWith(error) {
@@ -7424,7 +7460,7 @@ function main8(argv) {
   }
 }
 var usage7 = `Usage:
-  node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
+  node factory.mjs worktree create NAME [--pr N [--detach]] [--base REF] [-- CMD...]
   node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
   node factory.mjs worktree path NAME
 
@@ -7440,6 +7476,9 @@ the path is ~/Developer/worktrees/{repo}/{branch}.
 create fetches and branches from origin's default branch (origin/main or
 origin/master) when origin exists, falling back to local HEAD (or uses
 --base REF). If a worktree already has the branch, create uses that worktree.
+--pr N --detach checks out the PR head on a detached HEAD, for review-only
+PRs; NAME only names the path, and an existing detached worktree there is
+updated to the current PR head.
 delete removes a clean worktree whose tip is in the default branch or in a
 remote branch. --force skips both checks. A squash-merged branch is in neither.
 For that case, use --merged-pr. Then delete asks gh if the PR is merged and if
@@ -8206,6 +8245,7 @@ async function planRelease(canonicalFile, factory, parsed, snapshot, deps) {
         const pre = deps.preflightWorktree(projectCwd, wtPath, {
           mergedPr: task.resolution?.outcome === "merged" && task.pr ? task.pr : undefined,
           exactMergedPrTip: true,
+          detachedReview: task.pr != null && !ownsPr(task),
           callerCwd: deps.cwd
         });
         if (pre.ok) {
@@ -11823,7 +11863,8 @@ async function launchWorker(options) {
     resultName: paths.resultName,
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null,
-    issue: task?.issue ?? null
+    issue: task?.issue ?? null,
+    ownPr: task ? ownsPr(task) : true
   });
   const instructionsContent = await readFile13(realInstructions, "utf8");
   validateInstructionsContent(instructionsContent, { briefPath });

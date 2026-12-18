@@ -394,6 +394,10 @@ export function cyclesOf(task: Task) {
     item.state === "implementation" && task.history[index - 1]?.state === "review").length;
 }
 
+// The factory owns a PR when one of its implementation workers opened or
+// worked it, so it has the local branch. Any other PR is review-only.
+export const ownsPr = (task: Pick<Task, "workers">) => task.workers?.implementation != null;
+
 // A task without an issue follows the local flow: it can review and merge without a PR.
 const needsPR = (task: { issue?: unknown; pr?: unknown }) => task.issue != null && task.pr == null;
 
