@@ -29,7 +29,7 @@ const maxTimer = 2 ** 31 - 1;
 const maxLine = 64 * 1024;
 const reconcileEvery = "5m";
 const reconcileMs = 5 * 60_000;
-export const coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "improve", "stops"] as const;
+export const coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "reconciler", "improve", "stops"] as const;
 export const workerOutcomes = ["working", "waiting", "complete", "blocked"] as const;
 const attentionKinds = ["permission", "sandbox-bypass", "ask-user", "other"];
 const maxAttentionText = 2000;
@@ -60,6 +60,7 @@ const eventTypes = {
   "improve.decided": { task: false, data: ["proposal_id", "decision"] },
   "stop.recorded": { task: false, data: ["stop_id", "cause", "class"] },
   "stop.dismissed": { task: false, data: ["stop_id"] },
+  "reconcile.findings": { task: false, data: ["findings"] },
 };
 
 export const eventsFile = (file: string) =>
@@ -94,6 +95,21 @@ export const waiterExitFile = (file: string) =>
   join(dirname(file), `${basename(file, extname(file))}-waiter-exit.json`);
 
 export const waiterExitGraceMs = 30_000;
+
+// The dashboard server sweeps each active factory every few seconds and stamps
+// this file; while it is fresh, the broker leaves reconcile to the server.
+export const reconcilerHeartbeatFile = (file: string) =>
+  join(dirname(file), `${basename(file, extname(file))}-reconciler.json`);
+const reconcilerFreshMs = 60_000;
+
+export async function reconcilerAlive(file: string, now = Date.now()) {
+  try {
+    const { at } = JSON.parse(await readFile(reconcilerHeartbeatFile(file), "utf8"));
+    return now - Date.parse(at) < reconcilerFreshMs;
+  } catch {
+    return false;
+  }
+}
 
 export class UsageError extends Error {}
 
@@ -515,6 +531,8 @@ async function armedWait(factory: string, { since, timeout, exclude, due, reconc
               if (data.status === "active" && hasActiveWork(data)) {
                 if (reconcileAt === null) {
                   armReconcile(tick + reconcile);
+                } else if (tick >= reconcileAt && await reconcilerAlive(factory, tick)) {
+                  armReconcile(tick + reconcile);
                 } else if (tick >= reconcileAt) {
                   events.push({ id: null, at: new Date(now).toISOString(), type: "reconcile.due", task: null, source: "broker", data: { every: reconcileEvery } });
                   armReconcile(tick + reconcile);
@@ -575,7 +593,7 @@ wait    Waits until an event exists after the cursor, prints {"events":[...],"cu
         and exits. Give the printed cursor to the next wait. Then no event is lost between calls.
         Without --since, wait starts at the current end of the log ("cursor" prints that end).
         --coordinator applies the coordinator preset: excludes sources coordinator, attention,
-        reconcile, improve, and stops (unioned with any --exclude-source), and enables --due.
+        reconcile, reconciler, improve, and stops (unioned with any --exclude-source), and enables --due.
         --no-due disables both rule.due and reconcile.due, even with --coordinator or --due.
         Use --no-due when no backlog slot is free for a scheduled rule.
         --exclude-source skips events from a source (repeatable), so the factory ignores its
@@ -589,8 +607,9 @@ wait    Waits until an event exists after the cursor, prints {"events":[...],"cu
         --due also returns a synthetic reconcile.due event (data.every = "5m") every 5 minutes
         after the waiter starts, while the run is active and has active work (a non-resolved,
         non-blocked task or any running task/rule worker). An idle factory skips it until work
-        appears. The window is per waiter, so a wake does not start it at once. After this event,
-        run factory.mjs reconcile and arm the waiter again.
+        appears. The window is per waiter, so a wake does not start it at once. It is skipped
+        while factory.mjs serve reconciles the factory (its heartbeat is under 1 minute old).
+        After this event, start serve, run factory.mjs reconcile, and arm the waiter again.
 emit    Appends one event and prints it. Types: ${Object.keys(eventTypes).join(", ")}.
         Needed data keys: ${Object.entries(eventTypes).map(([type, { data }]) => `${type}: ${data.join(", ")}`).join("; ")}.
         worker.result outcome: ${workerOutcomes.join(", ")}. --source defaults to worker.

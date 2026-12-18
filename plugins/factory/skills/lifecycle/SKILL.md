@@ -65,7 +65,14 @@ Re-arm immediately after handling each event batch while the factory is active.
   never answer the prompt, never type or send keys into the pane — only the
   user's click in the dashboard (or direct user input) answers an attention
   prompt.
-- **`reconcile.due`:** run `factory.mjs reconcile` and act on findings.
+- **`reconcile.findings`:** the dashboard server reconciles every 5 seconds.
+  It already closed worker records whose Rex pane is gone, released finished
+  panes and worktrees, and woke you if your waiter was missing. Act only on the
+  findings in the event; each one arrives once. A `worker-missing` worker is
+  already `closed`: relaunch it if its task still needs it.
+- **`reconcile.due`:** the server is not reconciling (it stopped or never
+  started). Start the shared `serve` (see below), then run `factory.mjs
+  reconcile` once and act on its findings.
 - **`models.updated` / `efforts.updated`:** apply to future launches only;
   never stop or restart running workers.
 - **`dashboard.feedback` / `task.*` / `rule.changed` / `improve.decided`:**
@@ -177,7 +184,9 @@ For each abnormal `stop` finding from `factory.mjs reconcile`:
 ## Dashboard and tool discipline
 
 - Run one shared `node /abs/path/to/factory.mjs serve` (never in a worker
-  pane). Share the printed HTTP URL; do not open the browser for the user.
+  pane). It serves the dashboard and runs the reconcile loop, so keep it
+  running while the factory is active. Share the printed HTTP URL; do not open
+  the browser for the user.
 - Verify worker results against Git and GitHub before reporting complete.
 - Report only changes, actionable blockers, and decisions. Stay silent when
   nothing changed.

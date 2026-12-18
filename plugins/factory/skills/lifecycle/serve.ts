@@ -23,6 +23,7 @@ import { update } from "./tasks.ts";
 import { decideProposal, scanProposals } from "./proposals.ts";
 import type { Proposal } from "./proposals.ts";
 import { registryFile, sessionID, sessionStateDirectory } from "./sessions.ts";
+import { createReconciler } from "./reconciler.ts";
 import { causeTaskId, causeTaskValues, dismissStop, scanStops, stopStatus } from "./stops.ts";
 import { factoryUsageWithProof } from "./usage.ts";
 import { candidates, readJSON, stateDirectories } from "./state-dir.ts";
@@ -59,7 +60,7 @@ function matchesImageSignature(buffer: Buffer, mime: string) {
   return false;
 }
 
-type Options = { help?: boolean; directory?: string; port: string };
+type Options = { help?: boolean; directory?: string; port: string; "reconcile-every"?: string };
 export type ServeHooks = {
   now?: () => number;
   onBeforeCommitSnapshot?: () => void | Promise<void>;
@@ -147,6 +148,15 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
   return results;
 }
 
+// "0" turns reconcile off; otherwise 1s to 1h, in seconds or minutes.
+function reconcileMs(every: string | undefined) {
+  if (every === undefined || every === "0") return 0;
+  const match = /^([1-9]\d{0,3})(s|m)$/.exec(every);
+  const ms = match ? Number(match[1]) * (match[2] === "s" ? 1000 : 60_000) : NaN;
+  if (!(ms <= 3_600_000)) throw new Error(`--reconcile-every must look like 5s or 1m (at most 1h), or 0 to turn it off, not ${JSON.stringify(every)}.`);
+  return ms;
+}
+
 class HttpError extends Error {
   status: number;
 
@@ -165,8 +175,10 @@ async function serve(argv: string[]) {
         help: { type: "boolean", short: "h" },
         directory: { type: "string" },
         port: { type: "string", default: "8766" },
+        "reconcile-every": { type: "string", default: "5s" },
       },
     }).values;
+    reconcileMs(options["reconcile-every"]);
     if (!/^\d+$/.test(options.port) || Number(options.port) > 65535) {
       throw new Error("--port must be an integer from 0 to 65535.");
     }
@@ -186,9 +198,16 @@ Usage: node factory.mjs serve [--directory PATH] [--port PORT]
                     ~/.local/state/copilot-coordinator, if they exist.
                     The new directory wins when a name is in both.
   --port PORT       Port to listen on (default: 8766; 0 chooses a free port)
+  --reconcile-every DURATION
+                    Reconcile each active factory with Rex this often
+                    (default: 5s; 0 turns it off)
   -h, --help        Show this help
 
 Open the printed HTTP URL. The page lists every <owner.repo>-factory.json in the directories.
+While it runs, the server also reconciles each active factory: it closes worker
+records whose Rex pane is gone, releases finished panes and worktrees, wakes a
+coordinator with no waiter, and emits reconcile.findings for anything that needs
+a decision.
 To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
@@ -1324,7 +1343,25 @@ export async function startServer(options: Options, hooks: ServeHooks = {}) {
     server.listen(Number(options.port), "127.0.0.1", () => ready(undefined));
   });
   const port = (server.address() as AddressInfo).port;
+  // Reconcile is off unless asked for, so embedded servers and tests never touch Rex.
+  const every = options["reconcile-every"];
+  let reconcileTimer: ReturnType<typeof setInterval> | undefined;
+  if (every && reconcileMs(every) > 0) {
+    const reconciler = createReconciler({ wake: (file) => wakeCoordinator(file) });
+    reconcileTimer = setInterval(() => {
+      void factoryNames().then((names) => Promise.all(names.map(async (name) => {
+        try {
+          const report = await reconciler.tick(await localFile(name));
+          for (const error of report?.errors ?? []) console.error(`reconcile ${name}: ${error}`);
+        } catch (error) {
+          console.error(`reconcile ${name}: ${errorMessage(error)}`);
+        }
+      }))).catch(() => {});
+    }, reconcileMs(every));
+    reconcileTimer.unref();
+  }
   server.on("close", () => {
+    if (reconcileTimer) clearInterval(reconcileTimer);
     for (const timer of wakeTimers.values()) clearTimeout(timer);
     wakeTimers.clear();
   });

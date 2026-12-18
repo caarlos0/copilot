@@ -1640,6 +1640,8 @@ __export(exports_broker, {
   readEventLog: () => readEventLog,
   readEvents: () => readEvents,
   recentWaiterExit: () => recentWaiterExit,
+  reconcilerAlive: () => reconcilerAlive,
+  reconcilerHeartbeatFile: () => reconcilerHeartbeatFile,
   recordRefusal: () => recordRefusal,
   resolveFactory: () => resolveFactory,
   stopCauses: () => stopCauses,
@@ -1678,6 +1680,14 @@ async function readEventLog(file, filters) {
     }
   }
   return events;
+}
+async function reconcilerAlive(file, now = Date.now()) {
+  try {
+    const { at } = JSON.parse(await readFile3(reconcilerHeartbeatFile(file), "utf8"));
+    return now - Date.parse(at) < reconcilerFreshMs;
+  } catch {
+    return false;
+  }
 }
 function isWaiter(pid) {
   if (!alive(pid))
@@ -2081,6 +2091,8 @@ async function armedWait(factory, { since, timeout, exclude, due, reconcile }) {
               if (data.status === "active" && hasActiveWork(data)) {
                 if (reconcileAt === null) {
                   armReconcile(tick + reconcile);
+                } else if (tick >= reconcileAt && await reconcilerAlive(factory, tick)) {
+                  armReconcile(tick + reconcile);
                 } else if (tick >= reconcileAt) {
                   events.push({ id: null, at: new Date(now).toISOString(), type: "reconcile.due", task: null, source: "broker", data: { every: reconcileEvery } });
                   armReconcile(tick + reconcile);
@@ -2242,7 +2254,7 @@ async function recordRefusal(factory, { task, data }, error) {
     });
   } catch {}
 }
-var import_write_file_atomic2, maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, coordinatorExcludeSources, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), waiterExitFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter-exit.json`), waiterExitGraceMs = 30000, UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
+var import_write_file_atomic2, maxTimer, maxLine, reconcileEvery = "5m", reconcileMs, coordinatorExcludeSources, workerOutcomes, attentionKinds, maxAttentionText = 2000, changeKinds, answers, decisions, stopCauses, stopClasses, maxStopDetail = 300, eventTypes, eventsFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-events.jsonl`), waiterFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter.pid`), waiterExitFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-waiter-exit.json`), waiterExitGraceMs = 30000, reconcilerHeartbeatFile = (file) => join3(dirname2(file), `${basename2(file, extname2(file))}-reconciler.json`), reconcilerFreshMs = 60000, UsageError, RefusedError, git2 = (cwd, ...args) => execFileSync2("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(), usage2;
 var init_broker = __esm(() => {
   init_default_branch();
   init_factory_data();
@@ -2251,7 +2263,7 @@ var init_broker = __esm(() => {
   maxTimer = 2 ** 31 - 1;
   maxLine = 64 * 1024;
   reconcileMs = 5 * 60000;
-  coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "improve", "stops"];
+  coordinatorExcludeSources = ["coordinator", "attention", "reconcile", "reconciler", "improve", "stops"];
   workerOutcomes = ["working", "waiting", "complete", "blocked"];
   attentionKinds = ["permission", "sandbox-bypass", "ask-user", "other"];
   changeKinds = ["rule", "limit", "budget", "process", "skill", "grant"];
@@ -2277,7 +2289,8 @@ var init_broker = __esm(() => {
     "improve.proposed": { task: false, data: ["rule", "change", "title", "evidence", "recommended", "proposal_id", "result"] },
     "improve.decided": { task: false, data: ["proposal_id", "decision"] },
     "stop.recorded": { task: false, data: ["stop_id", "cause", "class"] },
-    "stop.dismissed": { task: false, data: ["stop_id"] }
+    "stop.dismissed": { task: false, data: ["stop_id"] },
+    "reconcile.findings": { task: false, data: ["findings"] }
   };
   UsageError = class UsageError extends Error {
   };
@@ -2303,7 +2316,7 @@ wait    Waits until an event exists after the cursor, prints {"events":[...],"cu
         and exits. Give the printed cursor to the next wait. Then no event is lost between calls.
         Without --since, wait starts at the current end of the log ("cursor" prints that end).
         --coordinator applies the coordinator preset: excludes sources coordinator, attention,
-        reconcile, improve, and stops (unioned with any --exclude-source), and enables --due.
+        reconcile, reconciler, improve, and stops (unioned with any --exclude-source), and enables --due.
         --no-due disables both rule.due and reconcile.due, even with --coordinator or --due.
         Use --no-due when no backlog slot is free for a scheduled rule.
         --exclude-source skips events from a source (repeatable), so the factory ignores its
@@ -2317,8 +2330,9 @@ wait    Waits until an event exists after the cursor, prints {"events":[...],"cu
         --due also returns a synthetic reconcile.due event (data.every = "5m") every 5 minutes
         after the waiter starts, while the run is active and has active work (a non-resolved,
         non-blocked task or any running task/rule worker). An idle factory skips it until work
-        appears. The window is per waiter, so a wake does not start it at once. After this event,
-        run factory.mjs reconcile and arm the waiter again.
+        appears. The window is per waiter, so a wake does not start it at once. It is skipped
+        while factory.mjs serve reconciles the factory (its heartbeat is under 1 minute old).
+        After this event, start serve, run factory.mjs reconcile, and arm the waiter again.
 emit    Appends one event and prints it. Types: ${Object.keys(eventTypes).join(", ")}.
         Needed data keys: ${Object.entries(eventTypes).map(([type, { data }]) => `${type}: ${data.join(", ")}`).join("; ")}.
         worker.result outcome: ${workerOutcomes.join(", ")}. --source defaults to worker.
@@ -6679,7 +6693,8 @@ var init_proposals = __esm(() => {
 // plugins/factory/skills/lifecycle/reconcile.ts
 var exports_reconcile = {};
 __export(exports_reconcile, {
-  main: () => main7
+  main: () => main7,
+  reconcile: () => reconcile
 });
 import { execFile as execFile2, execFileSync as execFileSync4 } from "node:child_process";
 import { existsSync as existsSync3 } from "node:fs";
@@ -6687,7 +6702,15 @@ import { readFile as readFile9, stat as stat6 } from "node:fs/promises";
 import { dirname as dirname7, join as join10 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs7, promisify as promisify2 } from "node:util";
-async function closedIssues(pr) {
+function closedIssues(pr) {
+  const cached = closedIssuesCache.get(pr);
+  if (cached && Date.now() - cached.at < closedIssuesTTL)
+    return cached.urls;
+  const urls = fetchClosedIssues(pr);
+  closedIssuesCache.set(pr, { at: Date.now(), urls });
+  return urls;
+}
+async function fetchClosedIssues(pr) {
   try {
     const { stdout } = await promisify2(execFile2)("gh", ["pr", "view", pr, "--json", "closingIssuesReferences,body"], { timeout: 1e4 });
     const { closingIssuesReferences, body } = JSON.parse(stdout);
@@ -7026,7 +7049,7 @@ async function main7(argv) {
 var usage6 = "Usage: node factory.mjs reconcile FACTORY_FILE [--default-branch NAME] [--blocked-after 24h] [--attention-after 30m]", git3 = (cwd, ...args) => execFileSync4("git", ["-C", cwd, ...args], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "ignore"]
-}).trim(), factoryScript, closes, rexJSON = (...args) => JSON.parse(execFileSync4("rex", ["--autostart=false", ...args, "--json"], {
+}).trim(), factoryScript, closes, closedIssuesTTL, closedIssuesCache, rexJSON = (...args) => JSON.parse(execFileSync4("rex", ["--autostart=false", ...args, "--json"], {
   encoding: "utf8",
   stdio: ["ignore", "pipe", "pipe"],
   timeout: 1e4
@@ -7043,6 +7066,8 @@ var init_reconcile = __esm(() => {
   init_stops();
   factoryScript = join10(dirname7(fileURLToPath2(import.meta.url)), "factory.mjs");
   closes = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)/gi;
+  closedIssuesTTL = 5 * 60000;
+  closedIssuesCache = new Map;
   quietAfter = intervalMs("10m");
 });
 
@@ -8773,6 +8798,126 @@ var init_release = __esm(() => {
   };
 });
 
+// plugins/factory/skills/lifecycle/reconciler.ts
+import { readFile as readFile11 } from "node:fs/promises";
+function compact(f) {
+  const out = {};
+  for (const [key, value] of Object.entries(f)) {
+    out[key] = typeof value === "string" && value.length > 300 ? `${value.slice(0, 300)}…` : value;
+  }
+  return out;
+}
+function createReconciler(deps = {}) {
+  const sweep = deps.sweep ?? ((file) => reconcile(file));
+  const release = deps.release ?? runRelease2;
+  const now = deps.now ?? Date.now;
+  const seen = new Map;
+  const missing = new Map;
+  const running = new Set;
+  const releaseRetryMs = 5 * 60000;
+  const retryAt = new Map;
+  const kept = new Map;
+  const releaseKey = (file, f) => f.rule ? `${file}|rule|${f.rule}` : f.task ? `${file}|task|${f.task}` : null;
+  async function fix(file, f, missingBefore) {
+    switch (f.kind) {
+      case "worker-missing":
+        if (!missingBefore.has(fingerprint(f)))
+          return false;
+      case "stale-running": {
+        if (!f.task)
+          return false;
+        if (!f.role)
+          return false;
+        await update(file, { task: f.task, workers: JSON.stringify({ [f.role]: { status: "closed" } }) }, { source: reconcilerSource });
+        return true;
+      }
+      case "open-window":
+      case "merged-worktree":
+      case "rule-worker-done": {
+        const selector = f.rule ? { kind: "rule", id: f.rule } : f.task ? { kind: "task", id: f.task } : null;
+        const key = releaseKey(file, f);
+        if (!selector || !key)
+          return false;
+        if ((retryAt.get(key) ?? 0) > now())
+          return false;
+        const { output } = await release({ help: false, file, selector, roles: [], forceClose: false, dryRun: false });
+        const done = output.status === "released" || output.status === "noop";
+        if (done) {
+          retryAt.delete(key);
+          kept.delete(key);
+        } else {
+          retryAt.set(key, now() + releaseRetryMs);
+          kept.set(key, { kind: "release-kept", task: f.task, rule: f.rule, status: output.status, reason: output.reason });
+        }
+        return done;
+      }
+      case "no-waiter":
+        deps.wake?.(file);
+        return true;
+      default:
+        return false;
+    }
+  }
+  async function tick(rawFile) {
+    const file = await resolveFactory(rawFile);
+    if (running.has(file))
+      return null;
+    running.add(file);
+    try {
+      const factory = JSON.parse(await readFile11(file, "utf8"));
+      const active = factory.status === "active" || factory.tasks.some((t) => t.state !== "resolved");
+      if (!active) {
+        seen.delete(file);
+        missing.delete(file);
+        return { fixed: [], notified: [], errors: [] };
+      }
+      await import_write_file_atomic7.default(reconcilerHeartbeatFile(file), `${JSON.stringify({ pid: process.pid, at: new Date(now()).toISOString() })}
+`, { mode: 384 });
+      const { findings, errors } = await sweep(file);
+      const missingBefore = missing.get(file) ?? new Set;
+      missing.set(file, new Set(findings.filter((f) => f.kind === "worker-missing").map(fingerprint)));
+      const fixed = [];
+      const decisions = [];
+      for (const f of findings) {
+        try {
+          if (await fix(file, f, missingBefore))
+            fixed.push(f);
+        } catch (error) {
+          errors.push(`${f.kind} ${f.task ?? f.rule ?? ""}: ${error.message.split(`
+`)[0]}`);
+        }
+        const keptRelease = kept.get(releaseKey(file, f) ?? "");
+        if (keptRelease && handled.has(f.kind) && f.kind !== "stale-running")
+          decisions.push(keptRelease);
+        if (f.kind === "worker-missing" && !missingBefore.has(fingerprint(f)))
+          continue;
+        if (!handled.has(f.kind))
+          decisions.push(f);
+      }
+      const previous = seen.get(file) ?? new Set;
+      const current = new Set(decisions.map(fingerprint));
+      const notified = decisions.filter((f) => !previous.has(fingerprint(f)));
+      seen.set(file, current);
+      if (notified.length) {
+        await emit(file, { type: "reconcile.findings", source: findingsSource, data: { findings: notified.map(compact) } });
+      }
+      return { fixed, notified, errors };
+    } finally {
+      running.delete(file);
+    }
+  }
+  return { tick };
+}
+var import_write_file_atomic7, reconcilerSource = "reconciler", findingsSource = "server", handled, fingerprint = (f) => [f.kind, f.task ?? f.rule ?? "", f.role ?? "", f.stop_id ?? f.proposal_id ?? f.result ?? f.window ?? ""].join("|");
+var init_reconciler = __esm(() => {
+  init_broker();
+  init_reconcile();
+  init_release();
+  init_tasks();
+  import_write_file_atomic7 = __toESM(require_lib(), 1);
+  handled = new Set(["stale-running", "open-window", "rule-worker-done", "merged-worktree", "no-waiter", "rex-session-missing"]);
+});
+
 // plugins/factory/skills/lifecycle/session-metrics.ts
 var exports_session_metrics = {};
 __export(exports_session_metrics, {
@@ -9448,7 +9593,7 @@ __export(exports_serve, {
 });
 import { createHash as createHash2, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { access, constants as fsConstants, lstat as lstat3, mkdir as mkdir4, readFile as readFile11, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
+import { access, constants as fsConstants, lstat as lstat3, mkdir as mkdir4, readFile as readFile12, readdir as readdir5, realpath as realpath4, rename, stat as stat8, unlink as unlink2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import { dirname as dirname9, extname as extname7, join as join15, resolve as resolve10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -9507,6 +9652,15 @@ async function mapLimit2(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
   return results;
 }
+function reconcileMs2(every) {
+  if (every === undefined || every === "0")
+    return 0;
+  const match = /^([1-9]\d{0,3})(s|m)$/.exec(every);
+  const ms = match ? Number(match[1]) * (match[2] === "s" ? 1000 : 60000) : NaN;
+  if (!(ms <= 3600000))
+    throw new Error(`--reconcile-every must look like 5s or 1m (at most 1h), or 0 to turn it off, not ${JSON.stringify(every)}.`);
+  return ms;
+}
 async function serve(argv) {
   let options;
   try {
@@ -9515,9 +9669,11 @@ async function serve(argv) {
       options: {
         help: { type: "boolean", short: "h" },
         directory: { type: "string" },
-        port: { type: "string", default: "8766" }
+        port: { type: "string", default: "8766" },
+        "reconcile-every": { type: "string", default: "5s" }
       }
     }).values;
+    reconcileMs2(options["reconcile-every"]);
     if (!/^\d+$/.test(options.port) || Number(options.port) > 65535) {
       throw new Error("--port must be an integer from 0 to 65535.");
     }
@@ -9538,9 +9694,16 @@ Usage: node factory.mjs serve [--directory PATH] [--port PORT]
                     ~/.local/state/copilot-coordinator, if they exist.
                     The new directory wins when a name is in both.
   --port PORT       Port to listen on (default: 8766; 0 chooses a free port)
+  --reconcile-every DURATION
+                    Reconcile each active factory with Rex this often
+                    (default: 5s; 0 turns it off)
   -h, --help        Show this help
 
 Open the printed HTTP URL. The page lists every <owner.repo>-factory.json in the directories.
+While it runs, the server also reconciles each active factory: it closes worker
+records whose Rex pane is gone, releases finished panes and worktrees, wakes a
+coordinator with no waiter, and emits reconcile.findings for anything that needs
+a decision.
 To stop the server, press Ctrl+C. The server needs no packages.
 An invalid argument gives exit code 2. A startup failure gives exit code 1.`);
     return;
@@ -9611,7 +9774,7 @@ async function startServer(options, hooks = {}) {
     const cached = parsed.get(target);
     if (cached?.stamp === stamp)
       return cached.data;
-    const data = JSON.parse(await readFile11(target, "utf8"));
+    const data = JSON.parse(await readFile12(target, "utf8"));
     try {
       validate(data);
     } catch (error) {
@@ -10134,7 +10297,7 @@ async function startServer(options, hooks = {}) {
     send(response, 200, entry.gzip, type, { ...headers, "Content-Encoding": "gzip" });
   }
   async function sendAsset(request, response, name, type) {
-    const body = await readFile11(join15(assets, name));
+    const body = await readFile12(join15(assets, name));
     await sendBody(request, response, name, createHash2("sha1").update(body).digest("base64url"), () => body, type);
   }
   async function sendTagged(request, response, key, tag, body) {
@@ -10293,7 +10456,7 @@ async function startServer(options, hooks = {}) {
     const dir = attachmentsDirectory(target);
     await mkdir4(dir, { recursive: true, mode: 448 });
     const name = `pending-${randomBytes(8).toString("hex")}${ext}`;
-    await import_write_file_atomic7.default(join15(dir, name), buffer, { mode: 384 });
+    await import_write_file_atomic8.default(join15(dir, name), buffer, { mode: 384 });
     return { name, type: mime, size: buffer.length };
   }
   async function deleteAttachment(request, file) {
@@ -10572,7 +10735,7 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
         if (!name || !referenced) {
           throw new HttpError(403, "Artifact is not referenced by the selected factory.");
         }
-        send(response, 200, await readFile11(await briefFile(name)), "text/plain; charset=utf-8");
+        send(response, 200, await readFile12(await briefFile(name)), "text/plain; charset=utf-8");
       } else {
         throw new HttpError(404, "Not found.");
       }
@@ -10588,7 +10751,26 @@ ${absPaths.map((p) => `Attachment: ${p}`).join(`
     server.listen(Number(options.port), "127.0.0.1", () => ready(undefined));
   });
   const port = server.address().port;
+  const every = options["reconcile-every"];
+  let reconcileTimer;
+  if (every && reconcileMs2(every) > 0) {
+    const reconciler = createReconciler({ wake: (file) => wakeCoordinator(file) });
+    reconcileTimer = setInterval(() => {
+      factoryNames().then((names) => Promise.all(names.map(async (name) => {
+        try {
+          const report = await reconciler.tick(await localFile(name));
+          for (const error of report?.errors ?? [])
+            console.error(`reconcile ${name}: ${error}`);
+        } catch (error) {
+          console.error(`reconcile ${name}: ${errorMessage2(error)}`);
+        }
+      }))).catch(() => {});
+    }, reconcileMs2(every));
+    reconcileTimer.unref();
+  }
   server.on("close", () => {
+    if (reconcileTimer)
+      clearInterval(reconcileTimer);
     for (const timer of wakeTimers.values())
       clearTimeout(timer);
     wakeTimers.clear();
@@ -10607,7 +10789,7 @@ function main11(argv) {
     process.exitCode = 1;
   });
 }
-var import_write_file_atomic7, factoryFile2, maxBody = 16384, pendingAttachmentName, attachmentExtensions, errorCode4 = (error) => error.code, errorMessage2 = (error) => error.message, HttpError;
+var import_write_file_atomic8, factoryFile2, maxBody = 16384, pendingAttachmentName, attachmentExtensions, errorCode4 = (error) => error.code, errorMessage2 = (error) => error.message, HttpError;
 var init_serve = __esm(() => {
   init_factory_data();
   init_archive();
@@ -10618,10 +10800,11 @@ var init_serve = __esm(() => {
   init_tasks();
   init_proposals();
   init_sessions();
+  init_reconciler();
   init_stops();
   init_usage();
   init_state_dir();
-  import_write_file_atomic7 = __toESM(require_lib(), 1);
+  import_write_file_atomic8 = __toESM(require_lib(), 1);
   factoryFile2 = /-factory\.json$/i;
   pendingAttachmentName = /^pending-[a-f0-9]{16}\.(png|jpg|gif|webp)$/;
   attachmentExtensions = {
@@ -10841,7 +11024,7 @@ __export(exports_land, {
   main: () => main14
 });
 import { execFile as execFile4, execFileSync as execFileSync7, spawn as spawn3 } from "node:child_process";
-import { readFile as readFile12, realpath as realpath5 } from "node:fs/promises";
+import { readFile as readFile13, realpath as realpath5 } from "node:fs/promises";
 import { resolve as resolve12 } from "node:path";
 import { parseArgs as parseArgs14, promisify as promisify4 } from "node:util";
 function emitResult(result) {
@@ -11401,7 +11584,7 @@ Run with --help for usage.`);
   const file = resolve12(fileArg);
   let factory;
   try {
-    const parsed = JSON.parse(await readFile12(file, "utf8"));
+    const parsed = JSON.parse(await readFile13(file, "utf8"));
     if (!isObject(parsed))
       throw new Error("Factory file must contain a JSON object.");
     validate(parsed);
@@ -11508,7 +11691,7 @@ __export(exports_launch, {
 });
 import { execFileSync as execFileSync8 } from "node:child_process";
 import { accessSync, constants as constants2, existsSync as existsSync7, realpathSync as realpathSync3, statSync as statSync2 } from "node:fs";
-import { readFile as readFile13 } from "node:fs/promises";
+import { readFile as readFile14 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import { basename as basename10, delimiter, dirname as dirname11, isAbsolute as isAbsolute3, join as join17 } from "node:path";
 import { parseArgs as parseArgs15 } from "node:util";
@@ -11802,7 +11985,7 @@ async function launchWorker(options) {
   const resolvedFile = await resolveFactory(options.file);
   let factory;
   try {
-    factory = JSON.parse(await readFile13(resolvedFile, "utf8"));
+    factory = JSON.parse(await readFile14(resolvedFile, "utf8"));
     validate(factory);
   } catch (error) {
     throw new RefusalError2(`Invalid factory file ${resolvedFile}: ${error.message}`);
@@ -11857,7 +12040,7 @@ async function launchWorker(options) {
   if (!realInstructions) {
     throw new RefusalError2(`Cannot resolve canonical instructions path: ${paths.instructions}`);
   }
-  const briefContent = await readFile13(briefPath, "utf8");
+  const briefContent = await readFile14(briefPath, "utf8");
   validateBriefContent(briefContent, {
     id,
     role,
@@ -11869,7 +12052,7 @@ async function launchWorker(options) {
     issue: task?.issue ?? null,
     ownPr: task ? ownsPr(task) : true
   });
-  const instructionsContent = await readFile13(realInstructions, "utf8");
+  const instructionsContent = await readFile14(realInstructions, "utf8");
   validateInstructionsContent(instructionsContent, { briefPath });
   let cwd;
   let repoPath;
@@ -12248,7 +12431,7 @@ __export(exports_rename, {
   validateName: () => validateName
 });
 import { execFile as execFile5 } from "node:child_process";
-import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { join as join18 } from "node:path";
 import { parseArgs as parseArgs16, promisify as promisify5 } from "node:util";
 function validateName(value) {
@@ -12370,7 +12553,7 @@ async function renameWorker(options, deps = {}) {
   }
   let factory;
   try {
-    const raw = JSON.parse(await readFile14(options.file, "utf8"));
+    const raw = JSON.parse(await readFile15(options.file, "utf8"));
     validate(raw);
     factory = raw;
   } catch (error) {
@@ -12577,7 +12760,7 @@ async function renameWorker(options, deps = {}) {
     return fail(initialTarget.kind, initialTarget.reason, initialTarget.detail);
   let currentSessionName;
   try {
-    const yaml = await readFile14(join18(stateDir, copilotSession, "workspace.yaml"), "utf8");
+    const yaml = await readFile15(join18(stateDir, copilotSession, "workspace.yaml"), "utf8");
     currentSessionName = yamlField(yaml, "name");
   } catch {
     currentSessionName = undefined;
@@ -13838,7 +14021,7 @@ async function run3() {
   if (input.notification_type === undefined) {
     const note = observe(input);
     if (note)
-      import_write_file_atomic8.default.sync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 384 });
+      import_write_file_atomic9.default.sync(noteFile(who.session), JSON.stringify({ ...note, at: now }), { mode: 384 });
     return;
   }
   if (typeof input.notification_type !== "string" || !PROMPTS.has(input.notification_type))
@@ -13861,13 +14044,13 @@ async function main18(_argv) {
     await run3();
   } catch {}
 }
-var import_write_file_atomic8, MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
+var import_write_file_atomic9, MAX_TEXT = 2000, MAX_OPTIONS = 20, MAX_OPTION = 200, NOTE_TTL_MS = 30000, clip2 = (value, max) => String(value).slice(0, max), noteFile = (session) => join20(process.env.TMPDIR || tmpdir3(), `factory-attention-${session.replace(/[^\w-]/g, "_")}.json`), seenFile = (session, input) => {
   const digest = createHash3("sha256").update([session, String(input.notification_type ?? ""), String(input.timestamp ?? ""), String(input.message ?? "")].join("\x00")).digest("hex").slice(0, 16);
   return join20(process.env.TMPDIR || tmpdir3(), `factory-attention-seen-${digest}.lock`);
 }, PROMPTS;
 var init_attention2 = __esm(() => {
   init_gate();
-  import_write_file_atomic8 = __toESM(require_lib(), 1);
+  import_write_file_atomic9 = __toESM(require_lib(), 1);
   PROMPTS = new Set(["permission_prompt", "elicitation_dialog"]);
 });
 
@@ -13940,7 +14123,7 @@ async function blockOnce(statePath, session, keys, reason) {
   const hash = blockHash(session, keys);
   if (readHash(statePath) === hash)
     return;
-  await import_write_file_atomic9.default(statePath, `${hash}
+  await import_write_file_atomic10.default(statePath, `${hash}
 `, { mode: 384 });
   block(reason);
 }
@@ -13982,11 +14165,11 @@ async function main19(_argv) {
     await run4();
   } catch {}
 }
-var import_write_file_atomic9, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
+var import_write_file_atomic10, lifecycle, maxReason = 4000, informationalKinds, skippedStopClasses, skippedStaleBlockedClasses, hashFile = (file) => join21(dirname13(file), `${basename12(file, extname8(file))}-stop-hook.hash`);
 var init_stop_hook = __esm(() => {
   init_broker();
   init_gate();
-  import_write_file_atomic9 = __toESM(require_lib(), 1);
+  import_write_file_atomic10 = __toESM(require_lib(), 1);
   lifecycle = dirname13(fileURLToPath5(import.meta.url));
   informationalKinds = new Set(["attention-stale", "rex-session-missing"]);
   skippedStopClasses = new Set(["user-decision", "approval"]);

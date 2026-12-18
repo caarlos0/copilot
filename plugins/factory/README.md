@@ -76,6 +76,13 @@ The dashboard shows an animated flowchart. You can move a task to an earlier
 state, unblock it, or resolve it, with a comment for the factory. The dashboard
 does not stop workers. It does not merge or grant authority.
 
+The server also reconciles every active factory with Rex every 5 seconds
+(`--reconcile-every`, `0` turns it off). It closes worker records whose pane is
+gone (after two sweeps in a row), releases panes and worktrees of finished
+work, and wakes a coordinator that has no waiter. Anything that needs a
+decision reaches the coordinator once, as a `reconcile.findings` event. While
+the server runs, the broker skips its 5-minute `reconcile.due` backstop.
+
 ## Skills
 
 The `lifecycle` skill holds the procedure of the factory. The agent preloads

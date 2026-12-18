@@ -688,6 +688,32 @@ test("--due returns reconcile.due after the injected interval while the run is a
   assert.ok(Date.now() - second >= 140);
 });
 
+test("the coordinator wakes for server findings but not for the reconciler's own fixes", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.factory, JSON.stringify({ status: "active", rules: [], tasks: [] }));
+  const { coordinatorExcludeSources, emit, waitForEvents } = await import("./broker.ts");
+  const pending = waitForEvents(f.factory, { since: 0, exclude: [...coordinatorExcludeSources], timeout: 5 });
+  await emit(f.factory, { type: "task.updated", task: "t1", source: "reconciler", data: { revision: 2 } });
+  await emit(f.factory, { type: "reconcile.findings", source: "server", data: { findings: [{ kind: "stop" }] } });
+  const out = await pending;
+  assert.deepEqual(out.events.map(({ type, source }) => [type, source]), [["reconcile.findings", "server"]]);
+});
+
+test("reconcile.due stays quiet while the server reconciler heartbeat is fresh", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.factory, JSON.stringify({ status: "active", rules: [], tasks: [{ id: "t1", state: "implementation" }] }));
+  const { reconcilerHeartbeatFile, waitForEvents } = await import("./broker.ts");
+  await writeFile(reconcilerHeartbeatFile(f.factory), JSON.stringify({ pid: 1, at: new Date().toISOString() }));
+  let out = await waitForEvents(f.factory, { due: true, reconcile: 50, timeout: 0.3 });
+  assert.equal(out.timeout, true);
+  assert.deepEqual(out.events, []);
+
+  // A stale heartbeat means the server stopped, so the broker backstop fires again.
+  await writeFile(reconcilerHeartbeatFile(f.factory), JSON.stringify({ pid: 1, at: new Date(Date.now() - 120_000).toISOString() }));
+  out = await waitForEvents(f.factory, { due: true, reconcile: 50, timeout: 5 });
+  assert.deepEqual(out.events.map(({ type }) => type), ["reconcile.due"]);
+});
+
 test("reconcile.due does not fire while paused, idle, or without --due, and resumes when active work exists", async (t) => {
   const f = await fixture(t);
   const { waitForEvents } = await import("./broker.ts");

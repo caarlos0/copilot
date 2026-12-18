@@ -28,8 +28,20 @@ const factoryScript = join(dirname(fileURLToPath(import.meta.url)), "factory.mjs
 
 const closes = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)/gi;
 
+// The server sweeps every few seconds, so GitHub answers are kept for a while.
+const closedIssuesTTL = 5 * 60_000;
+const closedIssuesCache = new Map<string, { at: number; urls: Promise<string[]> }>();
+
 // The issue URLs a PR closes, from GitHub. Without gh, or when it fails, the PR closes none.
-async function closedIssues(pr: string): Promise<string[]> {
+function closedIssues(pr: string): Promise<string[]> {
+  const cached = closedIssuesCache.get(pr);
+  if (cached && Date.now() - cached.at < closedIssuesTTL) return cached.urls;
+  const urls = fetchClosedIssues(pr);
+  closedIssuesCache.set(pr, { at: Date.now(), urls });
+  return urls;
+}
+
+async function fetchClosedIssues(pr: string): Promise<string[]> {
   try {
     const { stdout } = await promisify(execFile)("gh", ["pr", "view", pr, "--json", "closingIssuesReferences,body"], { timeout: 10_000 });
     const { closingIssuesReferences, body } = JSON.parse(stdout);
@@ -112,7 +124,9 @@ async function quietMinutes(worker: Worker | null | undefined, resultTime: numbe
   return Math.floor((Date.now() - event.at) / 60_000);
 }
 
-async function reconcile(file: string, branchOverride?: string, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")) {
+export type Reconciled = { findings: Finding[]; errors: string[] };
+
+export async function reconcile(file: string, branchOverride?: string, blockedAfter = intervalMs("24h"), attentionAfter = intervalMs("30m")): Promise<Reconciled> {
   const factory: Factory = JSON.parse(await readFile(file, "utf8"));
   const directory = dirname(file);
   const findings: Finding[] = [];
