@@ -126,3 +126,41 @@ test("a release that keeps its pane is retried after a pause, not every tick", a
   await reconciler.tick(file);
   assert.equal(calls, 4, "after a release succeeds, the next finding is tried at once");
 });
+
+test("a one-shot review of someone else's PR is applied and released without the coordinator", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "reconciler-once-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "owner.repo-factory.json");
+  const pr = "https://github.com/owner/repo/pull/7";
+  const review = (id: string, extra: Record<string, unknown>) => ({ ...task(id, "review", { review: { status: "running" } }), ...extra });
+  await writeFile(file, JSON.stringify({
+    format, id: "owner.repo-factory", project: "owner/repo", goal: "Goal", status: "active", updated_at: at,
+    rex_session: "session:work", rules: [], limits: { investigation: 3, implementation: 3 }, budget: { max_parallel_workers: 10 },
+    tasks: [
+      review("theirs", { pr }),
+      review("chatty", { pr: `${pr}0`, review_session: "interactive" }),
+      { ...review("ours", { pr: `${pr}1` }), workers: { implementation: { status: "idle" }, review: { status: "running" } } },
+    ],
+  }));
+  const applied: string[] = [];
+  const released: unknown[] = [];
+  const reconciler = createReconciler({
+    sweep: async () => ({
+      findings: ["theirs", "chatty", "ours"].map((id) => ({ kind: "unprocessed-result", task: id, role: "review", result: `${id}.json` })),
+      errors: [],
+    }),
+    apply: (async ({ taskId }: { taskId: string }) => {
+      applied.push(taskId);
+      return { exitCode: 0, output: { status: "applied", state: "resolved" } };
+    }) as never,
+    release: (async (parsed: { selector: unknown }) => {
+      released.push(parsed.selector);
+      return { output: { status: "released" }, exitCode: 0 };
+    }) as never,
+  });
+  const report = await reconciler.tick(file);
+  assert.deepEqual(report?.errors, []);
+  assert.deepEqual(applied, ["theirs"]);
+  assert.deepEqual(released, [{ kind: "task", id: "theirs" }]);
+  assert.deepEqual(report?.notified.map((f) => f.task), ["chatty", "ours"], "interactive and owned reviews still go to the coordinator");
+});

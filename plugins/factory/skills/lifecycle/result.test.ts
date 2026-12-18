@@ -854,6 +854,31 @@ test("review apply resolves a review-only PR only after a completed review", asy
   assert.equal(state.reviewed_head, shaB);
 });
 
+test("review apply keeps following someone else's PR when asked to keep reviewing", async (t) => {
+  const f = await setupFixture(t, { ghResponse: { headRefOid: shaB, state: "OPEN", mergeCommit: null } });
+  await f.writeFactoryFile({
+    tasks: [
+      makeTask({
+        id: "t-follow",
+        state: "review",
+        pr: "https://github.com/owner/repo/pull/11",
+        review_session: "follow",
+        history: [{ state: "review", at: "2026-12-08T10:00:00Z", note: null }],
+        workers: { review: { status: "running", result: "t-follow-review.json" } },
+      }),
+    ],
+  });
+  const input = join(f.dir, "follow.json");
+  await writeFile(input, JSON.stringify(baseTaskResult({ head: shaB, review_disposition: "clean", summary: "Clean", updated_at: "2026-12-08T10:01:00Z" })));
+  assert.equal(f.run("result", "publish", f.factory, "--task", "t-follow", "--role", "review", "--input", input).status, 0);
+  const app = f.run("result", "apply", f.factory, "--task", "t-follow", "--role", "review");
+  assert.equal(app.status, 0, app.stderr);
+  const state = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  assert.equal(state.state, "review");
+  assert.equal(state.reviewed_head, shaB);
+  assert.equal(state.next_action, "Review clean; following new PR heads");
+});
+
 test("edge cases: collisions, resolution_hint, blocker policy, working/waiting, stale summary_at, resolved guard, PR/review mismatches", async (t) => {
   const f = await setupFixture(t, { ghResponse: { headRefOid: shaA, state: "OPEN", mergeCommit: null } });
   const prUrl = "https://github.com/owner/repo/pull/10";

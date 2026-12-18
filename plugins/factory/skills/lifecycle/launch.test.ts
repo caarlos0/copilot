@@ -350,6 +350,35 @@ test("stale sibling anchor falls back to rex window new", async (t) => {
   assert.deepEqual(rexArgs.slice(0, 2), ["window", "new"]);
 });
 
+test("a review of someone else's PR runs copilot -p unless interactive or follow was asked for", async (t) => {
+  for (const [session, flag] of [[undefined, "-p"], ["interactive", "-i"], ["follow", "-i"]] as const) {
+    const f = await setupFixture(t, {
+      factory: {
+        tasks: [{
+          ...BASE_TASK,
+          id: "fix-login",
+          title: "Fix login redirect",
+          state: "review",
+          history: [{ state: "review", at: "2026-05-01T12:00:00Z", note: null }],
+          pr: "https://github.com/acme/proj/pull/42",
+          worktree: { path: "", created_by_run: true },
+          ...(session ? { review_session: session } : {}),
+          workers: {},
+        }],
+      },
+    });
+    const data = JSON.parse(await readFile(f.factoryFile, "utf8"));
+    data.tasks[0].worktree.path = f.wt;
+    await writeFile(f.factoryFile, JSON.stringify(data, null, 2));
+    const { instructions } = await f.createBrief("--task", "fix-login", "review");
+    const res = await f.runLaunch([f.factoryFile, "--task", "fix-login", "--role", "review"], instructions);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const rexArgs = (await readFile(f.rexLog, "utf8")).trim().split("\n");
+    assert.equal(rexArgs.at(-2), flag, String(session));
+    assert.ok(!rexArgs.includes("--keep-open"), "Rex closes the tab when copilot exits");
+  }
+});
+
 test("improve launches with yolo and no sandbox, adds session-state dir and strips FACTORY_TASK", async (t) => {
   const f = await setupFixture(t);
   const { instructions } = await f.createBrief("--rule", "improve", "improve");

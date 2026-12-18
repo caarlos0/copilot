@@ -106,6 +106,7 @@ export type Task = {
   workers: Partial<Record<WorkerRole, Worker | null>>;
   worktree?: Worktree | null;
   details?: Record<string, unknown> | null;
+  review_session?: ReviewSession | null;
 };
 export type Rule = {
   id: string;
@@ -398,6 +399,19 @@ export function cyclesOf(task: Task) {
 // worked it, so it has the local branch. Any other PR is review-only.
 export const ownsPr = (task: Pick<Task, "workers">) => task.workers?.implementation != null;
 
+// How a review worker runs on a PR. `once` (the default for a PR the factory
+// does not own) runs `copilot -p`: one review, then the factory resolves the
+// task and the tab closes. `interactive` is one review in an interactive pane.
+// `follow` runs `/pr changed` on every new head; our own PRs always follow.
+export const reviewSessions = ["once", "interactive", "follow"] as const;
+export type ReviewSession = (typeof reviewSessions)[number];
+
+export function reviewSession(task: Pick<Task, "workers" | "pr" | "review_session">): ReviewSession | null {
+  if (task.pr == null) return null;
+  if (ownsPr(task)) return "follow";
+  return task.review_session ?? "once";
+}
+
 // A task without an issue follows the local flow: it can review and merge without a PR.
 const needsPR = (task: { issue?: unknown; pr?: unknown }) => task.issue != null && task.pr == null;
 
@@ -548,6 +562,7 @@ function validateTask(task: unknown, seen: Seen) {
   }
   fullSHA(task.head, `${at} head`);
   fullSHA(task.reviewed_head, `${at} reviewed_head`);
+  if (task.review_session != null) oneOf(task.review_session, reviewSessions, `${at} review_session`);
   if (!Array.isArray(task.links)) throw new Error(`${at} links must be an array.`);
   for (const value of task.links) if (!(typeof value === "string" && advisoryURL(value))) githubURL(value, `${at} links[]`);
 

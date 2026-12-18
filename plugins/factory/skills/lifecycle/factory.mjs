@@ -642,6 +642,13 @@ function fullSHA(value, field) {
     throw new Error(`${field} must be a full 40-character lowercase commit SHA or null.`);
   }
 }
+function reviewSession(task) {
+  if (task.pr == null)
+    return null;
+  if (ownsPr(task))
+    return "follow";
+  return task.review_session ?? "once";
+}
 function operatorStates(task) {
   const open = ["initial", "investigation", "implementation", "review"];
   if (task.state === "resolved")
@@ -774,6 +781,8 @@ function validateTask(task, seen) {
   }
   fullSHA(task.head, `${at} head`);
   fullSHA(task.reviewed_head, `${at} reviewed_head`);
+  if (task.review_session != null)
+    oneOf(task.review_session, reviewSessions, `${at} review_session`);
   if (!Array.isArray(task.links))
     throw new Error(`${at} links must be an array.`);
   for (const value of task.links)
@@ -1047,7 +1056,7 @@ function countByState(tasks) {
     counts[task.state] += 1;
   return counts;
 }
-var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, workerSessionScans, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, ownsPr = (task) => task.workers?.implementation != null, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
+var format = "factory/v1", archiveFormat = "factory-archive/v1", states, transitions, runStatuses, outcomes, operatorOutcomes, mergeSources, workerRoles, workerModes, workerStatuses, workerSessionScans, ruleKinds, everyUnits, defaultLimits, maxWorkerSummary = 2000, defaultBudget, maxParallelWorkers = 100, maxRoleLimit = 100, leverSpends, leverAutonomyCaps, modelRoles, maxModelLength = 100, reasoningEfforts, ownIds = (task) => [task.issue, task.pr].map(resourceId).filter(Boolean), namedIds = (task) => new Set([...ownIds(task), ...(task.links ?? []).map(resourceId).filter(Boolean)]), stageRank, stage = (task) => task.state === "resolved" ? -1 : stageRank[task.state === "blocked" ? task.blocker.from : task.state], issueURL = (value, field = "issue") => githubKind(value, "issues", field), prURL = (value, field = "pr") => githubKind(value, "pull", field), maxTaskIdLength = 80, maxTaskTitleLength = 300, maxTaskRequestLength = 1e4, maxAttachmentBytes, maxTaskAttachments = 10, ownsPr = (task) => task.workers?.implementation != null, reviewSessions, needsPR = (task) => task.issue != null && task.pr == null, openStates, maxBlockerOptions = 8, blockerClasses, blockerOwner, maxOptionLabel = 300, stripRecommended = (label) => label.replace(/\s*[(\[]\s*recommended\s*[)\]]\s*$/i, "");
 var init_factory_data = __esm(() => {
   states = ["initial", "investigation", "implementation", "review", "blocked", "resolved"];
   transitions = {
@@ -1076,6 +1085,7 @@ var init_factory_data = __esm(() => {
   reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
   stageRank = { initial: 0, investigation: 1, implementation: 2, review: 3 };
   maxAttachmentBytes = 5 * 1024 * 1024;
+  reviewSessions = ["once", "interactive", "follow"];
   openStates = ["initial", "investigation", "implementation", "review"];
   blockerClasses = ["user-decision", "outside-action", "external-wait", "ci-infra", "approval"];
   blockerOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -2888,6 +2898,9 @@ function taskPatch(task, values) {
     if (val !== undefined)
       patch[option] = nullableObject(val, option);
   }
+  const session = str(values["review-session"]);
+  if (session !== undefined)
+    patch.review_session = nullable(session);
   if (patch.head !== undefined && patch.head !== task.head && values.merge === undefined) {
     patch.merge = null;
   }
@@ -3608,6 +3621,9 @@ Task options:
                         The record is audit evidence only. Check the Lever may_merge result
                         again before you land
   --details JSON        Merge a JSON object into the task details
+  --review-session MODE How the reviewer runs on a PR the factory does not own: once
+                        (default; copilot -p, resolve, close the tab), interactive, or
+                        follow (/pr changed on every new head); null resets it
   --task-updated-at VALUE  Explicit task and transition timestamp (ISO 8601 with timezone)
   --expected-revision N  Task revision from the latest read (a missing revision means 0).
                         Required after a dashboard move. The command rejects stale writes
@@ -3688,6 +3704,7 @@ var init_tasks = __esm(() => {
     "worktree",
     "merge",
     "details",
+    "review-session",
     "task-updated-at",
     "expected-revision",
     "feedback-id",
@@ -3700,6 +3717,7 @@ var exports_brief = {};
 __export(exports_brief, {
   INVESTIGATION_CI_BASELINE_LINE: () => INVESTIGATION_CI_BASELINE_LINE,
   INVESTIGATION_HARD_LINE: () => INVESTIGATION_HARD_LINE,
+  NON_INTERACTIVE_REVIEW_LINE: () => NON_INTERACTIVE_REVIEW_LINE,
   ONE_TIME_REVIEW_LINE: () => ONE_TIME_REVIEW_LINE,
   PATH_RULE: () => PATH_RULE,
   REX_RULES: () => REX_RULES,
@@ -4137,8 +4155,9 @@ ${JSON.stringify(input.budget, null, 2)}
       noWatcher,
       "- Emit `worker.result` after pushes and milestones, and hand off when green. Stop when the PR merges or closes. On an external merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop the `/pr` loop, and become idle."
     ], PR_RATE_LIMIT_LINE);
-  } else if (pr && role === "review" && ctx.ownPr === false) {
-    lines.push("", "## One-time review", `- ${ONE_TIME_REVIEW_LINE}`, "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).", "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.", "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result` and become idle. The factory resolves the task only after a `clean` review or recorded findings, then closes your pane. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open.", PR_RATE_LIMIT_LINE);
+  } else if (pr && role === "review" && (ctx.reviewSession === "once" || ctx.reviewSession === "interactive")) {
+    const once = ctx.reviewSession === "once";
+    lines.push("", "## One-time review", `- ${ONE_TIME_REVIEW_LINE}`, ...once ? [`- ${NON_INTERACTIVE_REVIEW_LINE}`] : [], "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).", "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.", once ? "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result`, then end your turn. The factory resolves the task only after a `clean` review or recorded findings, and your tab closes when you exit. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open." : "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result` and become idle. The factory resolves the task only after a `clean` review or recorded findings, then closes your pane. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open.", PR_RATE_LIMIT_LINE);
   } else if (pr && role === "review") {
     const tier = resolveReviewTier(input.review_mode, ctx.spend);
     const reviewCmd = `/pr changed ${prReviewPrompt(tier)}`;
@@ -4236,9 +4255,10 @@ function validateBriefContent(content, expected) {
   if (expected.role === "improve" && (!content.includes(IMPROVE_SCOPE) || !content.includes(" result publish "))) {
     throw new RefusalError("Improve brief must restrict proposals to the factory rules file and use result publish. Regenerate the brief.");
   }
-  if (expected.role === "review" && expected.pr && expected.ownPr === false) {
-    if (!content.includes(ONE_TIME_REVIEW_LINE) || /PR review loop command:/.test(content)) {
-      throw new RefusalError("Review brief for a PR the factory does not own must be a one-time review without /pr changed. Regenerate the brief.");
+  const session = expected.reviewSession;
+  if (expected.role === "review" && expected.pr && (session === "once" || session === "interactive")) {
+    if (!content.includes(ONE_TIME_REVIEW_LINE) || /PR review loop command:/.test(content) || content.includes(NON_INTERACTIVE_REVIEW_LINE) !== (session === "once")) {
+      throw new RefusalError(`Review brief does not match review session "${session}". Regenerate the brief.`);
     }
   } else if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
     throw new RefusalError("Review brief for a PR task must include the /pr changed review loop command.");
@@ -4283,7 +4303,7 @@ async function generateBrief(options) {
     let title;
     let issue = null;
     let pr = null;
-    let ownPr = true;
+    let session = null;
     let feedbackId = null;
     let existingWorker;
     if (taskId !== undefined) {
@@ -4305,7 +4325,7 @@ async function generateBrief(options) {
       title = task.title;
       issue = task.issue ?? null;
       pr = task.pr ?? null;
-      ownPr = ownsPr(task);
+      session = reviewSession(task);
       existingWorker = task.workers?.[role];
     } else {
       if (!ruleRoles.includes(role)) {
@@ -4336,7 +4356,7 @@ async function generateBrief(options) {
       title,
       issue,
       pr,
-      ownPr,
+      reviewSession: session,
       spend: factory.lever?.spend ?? null,
       feedbackId,
       briefPath: paths.brief,
@@ -4357,7 +4377,7 @@ async function generateBrief(options) {
       pr,
       issue,
       openPr: input.authority?.permissions?.open_pr,
-      ownPr
+      reviewSession: session
     });
     if (dryRun) {
       return {
@@ -4485,7 +4505,7 @@ Never use a relative path that leaves the working directory. Never use \`..\` to
 - Wrong: \`../../../../$TMPDIR/out.diff\`
 - Right: \`/var/folders/xx/T/out.diff\``, REX_RULES = `Rex rules:
 - Never rename the Rex session (\`rex session rename\`).
-- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", INVESTIGATION_CI_BASELINE_LINE = "- For test baselines, when the sandbox blocks build or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.", SLASH_COMMAND_UNAVAILABLE_NOTE = "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.", ONE_TIME_REVIEW_LINE = "This PR is not ours: review its current head once, then stop.", PR_REVIEW_COMMON_RULES = "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.", PR_RATE_LIMIT_LINE = "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
+- Never create, close, or type into Rex windows, tabs, splits, or panes. Run all commands in your own shell tool.`, INVESTIGATION_HARD_LINE = "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.", INVESTIGATION_CI_BASELINE_LINE = "- For test baselines, when the sandbox blocks build or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.", SLASH_COMMAND_UNAVAILABLE_NOTE = "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.", ONE_TIME_REVIEW_LINE = "This PR is not ours: review its current head once, then stop.", NON_INTERACTIVE_REVIEW_LINE = "You run non-interactively (`copilot -p`): nobody can answer a question, so never ask one; decide with the defaults in this brief.", PR_REVIEW_COMMON_RULES = "Post findings only as a comment-only GitHub PR review on the exact current head; skip draft PRs unless explicitly requested; skip duplicate findings already posted on the PR; stay silent when clean; never approve, request changes, edit code, push, merge, or relay findings outside the PR.", PR_RATE_LIMIT_LINE = "- On a GitHub rate-limit error, do not block and do not emit `worker.blocked`. Save a `waiting` result with the reset time, emit `worker.result`, and wait before resuming.", defaultFactoryScript = () => join5(dirname4(fileURLToPath(import.meta.url)), "factory.mjs"), usage3 = `Generate a worker brief and private worker instructions.
 
 Usage:
   node factory.mjs brief FILE (--task ID | --rule ID) --role ROLE --input ABS_JSON [--dry-run]
@@ -5098,7 +5118,8 @@ var init_owner = __esm(() => {
 var exports_result = {};
 __export(exports_result, {
   inspectUnprocessedTaskResult: () => inspectUnprocessedTaskResult,
-  main: () => main6
+  main: () => main6,
+  runApply: () => runApply
 });
 import { execFileSync as execFileSync3 } from "node:child_process";
 import { lstat as lstat2, readFile as readFile8 } from "node:fs/promises";
@@ -6006,7 +6027,8 @@ function planTaskApply(factory, task, role, worker, result) {
     throw new ResultError(1, "review-commit-mismatch", `Posted review.commit ${result.review.commit} does not match head ${result.head}.`);
   }
   values.head = liveHead;
-  if (task.pr != null && !ownsPr(task)) {
+  const session = reviewSession(task);
+  if (session === "once" || session === "interactive") {
     if (disposition === "findings" && !result.review?.url) {
       throw new ResultError(1, "missing-review", `Review-only task ${task.id} has findings but no posted review; record the review (id, url, commit) before applying.`);
     }
@@ -6022,7 +6044,7 @@ function planTaskApply(factory, task, role, worker, result) {
     values.merge = "null";
     values.note = result.summary;
     if (task.pr != null) {
-      values["next-action"] = "Waiting for new PR head via /pr loop";
+      values["next-action"] = ownsPr(task) ? "Waiting for new PR head via /pr loop" : "Waiting for the author's next PR head";
       return { unchanged: false, values };
     }
     values.state = "implementation";
@@ -6030,7 +6052,7 @@ function planTaskApply(factory, task, role, worker, result) {
     return { unchanged: false, values };
   }
   values["reviewed-head"] = liveHead;
-  values["next-action"] = "Review clean; ready to merge when authorized";
+  values["next-action"] = task.pr != null && !ownsPr(task) ? "Review clean; following new PR heads" : "Review clean; ready to merge when authorized";
   return { unchanged: false, values };
 }
 async function runApply(args) {
@@ -8810,6 +8832,7 @@ function compact(f) {
 function createReconciler(deps = {}) {
   const sweep = deps.sweep ?? ((file) => reconcile(file));
   const release = deps.release ?? runRelease2;
+  const apply = deps.apply ?? runApply;
   const now = deps.now ?? Date.now;
   const seen = new Map;
   const missing = new Map;
@@ -8851,6 +8874,21 @@ function createReconciler(deps = {}) {
         }
         return done;
       }
+      case "unprocessed-result": {
+        if (f.role !== "review" || !f.task)
+          return false;
+        const factory = JSON.parse(await readFile11(file, "utf8"));
+        const task = factory.tasks.find((t) => t.id === f.task);
+        if (!task || reviewSession(task) !== "once")
+          return false;
+        const applied = await apply({ file, taskId: f.task, role: "review", dryRun: false });
+        if (applied.exitCode !== 0)
+          throw new Error(applied.errorMessage ?? applied.output.reason ?? "result apply failed");
+        if (applied.output.state === "resolved") {
+          await release({ help: false, file, selector: { kind: "task", id: f.task }, roles: [], forceClose: false, dryRun: false });
+        }
+        return true;
+      }
       case "no-waiter":
         deps.wake?.(file);
         return true;
@@ -8891,6 +8929,8 @@ function createReconciler(deps = {}) {
           decisions.push(keptRelease);
         if (f.kind === "worker-missing" && !missingBefore.has(fingerprint(f)))
           continue;
+        if (f.kind === "unprocessed-result" && fixed.at(-1) === f)
+          continue;
         if (!handled.has(f.kind))
           decisions.push(f);
       }
@@ -8911,8 +8951,10 @@ function createReconciler(deps = {}) {
 var import_write_file_atomic7, reconcilerSource = "reconciler", findingsSource = "server", handled, fingerprint = (f) => [f.kind, f.task ?? f.rule ?? "", f.role ?? "", f.stop_id ?? f.proposal_id ?? f.result ?? f.window ?? ""].join("|");
 var init_reconciler = __esm(() => {
   init_broker();
+  init_factory_data();
   init_reconcile();
   init_release();
+  init_result();
   init_tasks();
   import_write_file_atomic7 = __toESM(require_lib(), 1);
   handled = new Set(["stale-running", "open-window", "rule-worker-done", "merged-worktree", "no-waiter", "rex-session-missing"]);
@@ -11948,7 +11990,7 @@ function buildLaunchEnv(instructionsDir, role, resolvedFactoryFile, taskId) {
   return { childEnv, envArgs };
 }
 function buildCopilotArgs(options) {
-  const { copilotBin, factory, role, name, addDirs, briefPath } = options;
+  const { copilotBin, factory, role, name, addDirs, briefPath, oneShot = false } = options;
   const args = [copilotBin, "--agent", "coding:caarlos0"];
   const model = factory.models?.[role];
   if (model)
@@ -11956,7 +11998,7 @@ function buildCopilotArgs(options) {
   const effort = factory.efforts?.[role];
   if (effort)
     args.push("--reasoning-effort", effort);
-  args.push("--name", name, "--yolo", sandboxFlag(role), ...addDirs.flatMap((dir) => ["--add-dir", dir]), ...WORKER_DENY_FLAGS, "-i", `Read ${briefPath} and do it.`);
+  args.push("--name", name, "--yolo", sandboxFlag(role), ...addDirs.flatMap((dir) => ["--add-dir", dir]), ...WORKER_DENY_FLAGS, oneShot ? "-p" : "-i", `Read ${briefPath} and do it.`);
   return args;
 }
 async function launchWorker(options) {
@@ -12050,7 +12092,7 @@ async function launchWorker(options) {
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null,
     issue: task?.issue ?? null,
-    ownPr: task ? ownsPr(task) : true
+    reviewSession: task ? reviewSession(task) : null
   });
   const instructionsContent = await readFile14(realInstructions, "utf8");
   validateInstructionsContent(instructionsContent, { briefPath });
@@ -12150,7 +12192,8 @@ async function launchWorker(options) {
     role,
     name,
     addDirs,
-    briefPath
+    briefPath,
+    oneShot: role === "review" && task != null && reviewSession(task) === "once"
   });
   const rexArgs = placement.kind === "split" ? [
     "split",

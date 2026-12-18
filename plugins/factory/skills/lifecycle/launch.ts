@@ -13,7 +13,7 @@ import {
 import {
   artifactName, defaultLimits, githubURL, modelRoles, validate,
   type Factory, type Rule, type Task, type Worker, type WorkerRole,
-  ownsPr,
+  reviewSession,
 } from "./factory-data.ts";
 import { update } from "./tasks.ts";
 import { workerName } from "./worker-name.ts";
@@ -379,8 +379,9 @@ function buildCopilotArgs(options: {
   name: string;
   addDirs: string[];
   briefPath: string;
+  oneShot?: boolean;
 }) {
-  const { copilotBin, factory, role, name, addDirs, briefPath } = options;
+  const { copilotBin, factory, role, name, addDirs, briefPath, oneShot = false } = options;
   const args: string[] = [copilotBin, "--agent", "coding:caarlos0"];
   const model = factory.models?.[role];
   if (model) args.push("--model", model);
@@ -392,7 +393,8 @@ function buildCopilotArgs(options: {
     sandboxFlag(role),
     ...addDirs.flatMap((dir) => ["--add-dir", dir]),
     ...WORKER_DENY_FLAGS,
-    "-i", `Read ${briefPath} and do it.`,
+    // A one-shot worker exits when done, and Rex closes its tab.
+    oneShot ? "-p" : "-i", `Read ${briefPath} and do it.`,
   );
   return args;
 }
@@ -502,7 +504,7 @@ export async function launchWorker(options: {
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null,
     issue: task?.issue ?? null,
-    ownPr: task ? ownsPr(task) : true,
+    reviewSession: task ? reviewSession(task) : null,
   });
 
   const instructionsContent = await readFile(realInstructions, "utf8");
@@ -619,6 +621,7 @@ export async function launchWorker(options: {
     name,
     addDirs,
     briefPath,
+    oneShot: role === "review" && task != null && reviewSession(task) === "once",
   });
   const rexArgs = placement.kind === "split"
     ? [

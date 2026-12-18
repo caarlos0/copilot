@@ -95,6 +95,11 @@ with `--yolo --no-sandbox` but is proposal-only: it cannot authorize changes
 to the plugin or factory settings. New PRs are ready for review by default,
 subject to Lever authority; drafts require an explicit operator request.
 
+A review of a PR the factory did not open runs once, as `copilot -p`. The
+dashboard server applies the result and resolves the task, and the tab closes
+when the reviewer exits. Ask for an interactive reviewer, or for it to keep
+reviewing new heads, to change that (`--review-session interactive|follow`).
+
 ## Develop
 
 The code is TypeScript. Users need only Node. From this directory:

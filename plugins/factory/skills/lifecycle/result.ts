@@ -34,6 +34,7 @@ import {
   type Worker,
   type WorkerRole,
   ownsPr,
+  reviewSession,
 } from "./factory-data.ts";
 import { previewTaskUpdate, update } from "./tasks.ts";
 
@@ -1130,8 +1131,9 @@ function planTaskApply(
   }
 
   values.head = liveHead;
-  if (task.pr != null && !ownsPr(task)) {
-    // A PR the factory does not own gets one review; resolve it only once that
+  const session = reviewSession(task);
+  if (session === "once" || session === "interactive") {
+    // A one-time review of a PR the factory does not own; resolve it only once that
     // review is done. Findings count as done only when the posted review is recorded.
     if (disposition === "findings" && !result.review?.url) {
       throw new ResultError(1, "missing-review", `Review-only task ${task.id} has findings but no posted review; record the review (id, url, commit) before applying.`);
@@ -1148,7 +1150,7 @@ function planTaskApply(
     values.merge = "null";
     values.note = result.summary;
     if (task.pr != null) {
-      values["next-action"] = "Waiting for new PR head via /pr loop";
+      values["next-action"] = ownsPr(task) ? "Waiting for new PR head via /pr loop" : "Waiting for the author's next PR head";
       return { unchanged: false, values };
     }
     values.state = "implementation";
@@ -1158,11 +1160,13 @@ function planTaskApply(
 
   // disposition === "clean" | "noop"
   values["reviewed-head"] = liveHead;
-  values["next-action"] = "Review clean; ready to merge when authorized";
+  values["next-action"] = task.pr != null && !ownsPr(task)
+    ? "Review clean; following new PR heads"
+    : "Review clean; ready to merge when authorized";
   return { unchanged: false, values };
 }
 
-async function runApply(args: {
+export async function runApply(args: {
   file: string;
   taskId: string;
   role: string;

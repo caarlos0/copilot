@@ -130,8 +130,13 @@ and `--split=right` placement.
   while `/pr` addresses the review and pushes a new head; local-only tasks (no
   PR) still return to `implementation` on findings. Keep its pane open until
   `resolved`. On any other PR, it reviews the current head once on a detached
-  checkout, without `/pr changed`; `result apply` then resolves the task
-  (`completed`) and `release` closes the pane and removes the worktree.
+  checkout, without `/pr changed`, and runs as `copilot -p`: the dashboard
+  server applies its result, resolves the task (`completed`), and releases the
+  worktree, and the tab closes when the reviewer exits. Only when the operator
+  asks to talk to the reviewer, set `--review-session interactive` on the task
+  (one review in an interactive pane); only when they ask to keep reviewing,
+  set `--review-session follow` (`/pr changed` on every new head, task stays
+  open).
 
 ### Never park a worker-fixable task
 

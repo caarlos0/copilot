@@ -4,9 +4,10 @@
 import { readFile } from "node:fs/promises";
 import writeFileAtomic from "write-file-atomic";
 import { emit, reconcilerHeartbeatFile, resolveFactory } from "./broker.ts";
-import type { Factory } from "./factory-data.ts";
+import { reviewSession, type Factory } from "./factory-data.ts";
 import { reconcile, type Reconciled } from "./reconcile.ts";
 import { runRelease } from "./release.ts";
+import { runApply } from "./result.ts";
 import { update } from "./tasks.ts";
 
 type Finding = Record<string, unknown> & { kind: string; task?: string; rule?: string; role?: string };
@@ -34,6 +35,7 @@ function compact(f: Finding) {
 export type ReconcilerDeps = {
   sweep?: (file: string) => Promise<Reconciled>;
   release?: typeof runRelease;
+  apply?: typeof runApply;
   wake?: (file: string) => void;
   now?: () => number;
 };
@@ -43,6 +45,7 @@ export type TickReport = { fixed: Finding[]; notified: Finding[]; errors: string
 export function createReconciler(deps: ReconcilerDeps = {}) {
   const sweep = deps.sweep ?? ((file: string) => reconcile(file));
   const release = deps.release ?? runRelease;
+  const apply = deps.apply ?? runApply;
   const now = deps.now ?? Date.now;
   const seen = new Map<string, Set<string>>();
   const missing = new Map<string, Set<string>>();
@@ -85,6 +88,20 @@ export function createReconciler(deps: ReconcilerDeps = {}) {
         }
         return done;
       }
+      case "unprocessed-result": {
+        // A one-shot review of someone else's PR needs no decision: apply it,
+        // and once that resolves the task, release its worktree and tab.
+        if (f.role !== "review" || !f.task) return false;
+        const factory: Factory = JSON.parse(await readFile(file, "utf8"));
+        const task = factory.tasks.find((t) => t.id === f.task);
+        if (!task || reviewSession(task) !== "once") return false;
+        const applied = await apply({ file, taskId: f.task, role: "review", dryRun: false });
+        if (applied.exitCode !== 0) throw new Error(applied.errorMessage ?? applied.output.reason ?? "result apply failed");
+        if (applied.output.state === "resolved") {
+          await release({ help: false, file, selector: { kind: "task", id: f.task }, roles: [], forceClose: false, dryRun: false });
+        }
+        return true;
+      }
       case "no-waiter":
         deps.wake?.(file);
         return true;
@@ -121,6 +138,7 @@ export function createReconciler(deps: ReconcilerDeps = {}) {
         const keptRelease = kept.get(releaseKey(file, f) ?? "");
         if (keptRelease && handled.has(f.kind) && f.kind !== "stale-running") decisions.push(keptRelease);
         if (f.kind === "worker-missing" && !missingBefore.has(fingerprint(f))) continue;
+        if (f.kind === "unprocessed-result" && fixed.at(-1) === f) continue;
         if (!handled.has(f.kind)) decisions.push(f);
       }
 

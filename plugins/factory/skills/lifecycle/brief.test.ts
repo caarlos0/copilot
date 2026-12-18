@@ -20,6 +20,7 @@ import {
   standingCostLines,
   validateBriefContent,
   validateInstructionsContent,
+  NON_INTERACTIVE_REVIEW_LINE,
   ONE_TIME_REVIEW_LINE,
   type BriefRole,
 } from "./brief.ts";
@@ -471,19 +472,29 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and reject pr-w
   const missingReviewLoopBrief = sampleReviewBrief.replace(/PR review loop command:[^\n]+/, "Review the PR.");
   assert.throws(() => validateBriefContent(missingReviewLoopBrief, reviewExpected), /\/pr changed/);
 
-  // A PR the factory does not own gets a one-time review, never /pr changed.
-  const oneTimeBrief = renderBrief({
+  // A PR the factory does not own gets a one-time review, never /pr changed:
+  // non-interactive by default, interactive on request, and /pr changed only to follow it.
+  const sessionBrief = (reviewSession: "once" | "interactive" | "follow") => renderBrief({
     ...baseCtx,
     role: "review",
-    ownPr: false,
+    reviewSession,
     briefPath: reviewPaths.brief,
     resultPath: reviewPaths.result,
     resultName: reviewPaths.resultName,
     input: baseInput,
   });
-  assert.ok(oneTimeBrief.includes(ONE_TIME_REVIEW_LINE));
-  assert.match(oneTimeBrief, /detached checkout/);
-  assert.doesNotMatch(oneTimeBrief, /PR review loop command:/);
-  assert.doesNotThrow(() => validateBriefContent(oneTimeBrief, { ...reviewExpected, ownPr: false }));
-  assert.throws(() => validateBriefContent(sampleReviewBrief, { ...reviewExpected, ownPr: false }), /one-time review/);
+  const once = sessionBrief("once");
+  const interactive = sessionBrief("interactive");
+  for (const brief of [once, interactive]) {
+    assert.ok(brief.includes(ONE_TIME_REVIEW_LINE));
+    assert.match(brief, /detached checkout/);
+    assert.doesNotMatch(brief, /PR review loop command:/);
+  }
+  assert.ok(once.includes(NON_INTERACTIVE_REVIEW_LINE));
+  assert.ok(!interactive.includes(NON_INTERACTIVE_REVIEW_LINE));
+  assert.match(sessionBrief("follow"), /PR review loop command: `\/pr changed /);
+  assert.doesNotThrow(() => validateBriefContent(once, { ...reviewExpected, reviewSession: "once" }));
+  assert.doesNotThrow(() => validateBriefContent(interactive, { ...reviewExpected, reviewSession: "interactive" }));
+  assert.throws(() => validateBriefContent(interactive, { ...reviewExpected, reviewSession: "once" }), /review session "once"/);
+  assert.throws(() => validateBriefContent(sampleReviewBrief, { ...reviewExpected, reviewSession: "once" }), /review session "once"/);
 });

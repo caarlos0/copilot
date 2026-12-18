@@ -232,6 +232,8 @@ function taskPatch(task: Task, values: Values) {
     const val = str(values[option]);
     if (val !== undefined) patch[option] = nullableObject(val, option);
   }
+  const session = str(values["review-session"]);
+  if (session !== undefined) patch.review_session = nullable(session);
   if (patch.head !== undefined && patch.head !== task.head && values.merge === undefined) {
     patch.merge = null;
   }
@@ -853,7 +855,7 @@ export async function update(
 
 const taskOptions = [
   "title", "issue", "pr", "head", "reviewed-head", "state", "note", "next-action", "blocker",
-  "resolution", "links", "workers", "worktree", "merge", "details", "task-updated-at",
+  "resolution", "links", "workers", "worktree", "merge", "details", "review-session", "task-updated-at",
   "expected-revision", "feedback-id", "ack-feedback",
 ];
 
@@ -1022,6 +1024,9 @@ Task options:
                         The record is audit evidence only. Check the Lever may_merge result
                         again before you land
   --details JSON        Merge a JSON object into the task details
+  --review-session MODE How the reviewer runs on a PR the factory does not own: once
+                        (default; copilot -p, resolve, close the tab), interactive, or
+                        follow (/pr changed on every new head); null resets it
   --task-updated-at VALUE  Explicit task and transition timestamp (ISO 8601 with timezone)
   --expected-revision N  Task revision from the latest read (a missing revision means 0).
                         Required after a dashboard move. The command rejects stale writes

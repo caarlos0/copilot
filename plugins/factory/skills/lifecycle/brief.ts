@@ -8,7 +8,8 @@ import { resolveFactory } from "./broker.ts";
 import {
   artifactName, isObject, modelRoles, validate,
   type Factory, type LeverSpend, type Rule, type Task, type Worker, type WorkerRole,
-  ownsPr,
+  reviewSession,
+  type ReviewSession,
 } from "./factory-data.ts";
 import { withWriteLock } from "./tasks.ts";
 
@@ -41,6 +42,7 @@ export const INVESTIGATION_CI_BASELINE_LINE =
 export const SLASH_COMMAND_UNAVAILABLE_NOTE =
   "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.";
 export const ONE_TIME_REVIEW_LINE = "This PR is not ours: review its current head once, then stop.";
+export const NON_INTERACTIVE_REVIEW_LINE = "You run non-interactively (`copilot -p`): nobody can answer a question, so never ask one; decide with the defaults in this brief.";
 
 export type ReviewTier = "standard" | "precision" | "panel";
 
@@ -381,7 +383,7 @@ export type RenderContext = {
   title: string;
   issue: string | null;
   pr: string | null;
-  ownPr?: boolean;
+  reviewSession?: ReviewSession | null;
   spend?: LeverSpend | null;
   feedbackId: string | null;
   briefPath: string;
@@ -635,14 +637,18 @@ export function renderBrief(ctx: RenderContext) {
           ]),
       PR_RATE_LIMIT_LINE,
     );
-  } else if (pr && role === "review" && ctx.ownPr === false) {
+  } else if (pr && role === "review" && (ctx.reviewSession === "once" || ctx.reviewSession === "interactive")) {
+    const once = ctx.reviewSession === "once";
     lines.push(
       "",
       "## One-time review",
       `- ${ONE_TIME_REVIEW_LINE}`,
+      ...(once ? [`- ${NON_INTERACTIVE_REVIEW_LINE}`] : []),
       "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).",
       "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.",
-      "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result` and become idle. The factory resolves the task only after a `clean` review or recorded findings, then closes your pane. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open.",
+      once
+        ? "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result`, then end your turn. The factory resolves the task only after a `clean` review or recorded findings, and your tab closes when you exit. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open."
+        : "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result` and become idle. The factory resolves the task only after a `clean` review or recorded findings, then closes your pane. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open.",
       PR_RATE_LIMIT_LINE,
     );
   } else if (pr && role === "review") {
@@ -743,7 +749,7 @@ export function validateBriefContent(
     pr: string | null;
     issue?: string | null;
     openPr?: boolean;
-    ownPr?: boolean;
+    reviewSession?: ReviewSession | null;
   },
 ) {
   if (!content.startsWith(PATH_RULE)) {
@@ -800,9 +806,11 @@ export function validateBriefContent(
   if (expected.role === "improve" && (!content.includes(IMPROVE_SCOPE) || !content.includes(" result publish "))) {
     throw new RefusalError("Improve brief must restrict proposals to the factory rules file and use result publish. Regenerate the brief.");
   }
-  if (expected.role === "review" && expected.pr && expected.ownPr === false) {
-    if (!content.includes(ONE_TIME_REVIEW_LINE) || /PR review loop command:/.test(content)) {
-      throw new RefusalError("Review brief for a PR the factory does not own must be a one-time review without /pr changed. Regenerate the brief.");
+  const session = expected.reviewSession;
+  if (expected.role === "review" && expected.pr && (session === "once" || session === "interactive")) {
+    if (!content.includes(ONE_TIME_REVIEW_LINE) || /PR review loop command:/.test(content) ||
+        content.includes(NON_INTERACTIVE_REVIEW_LINE) !== (session === "once")) {
+      throw new RefusalError(`Review brief does not match review session "${session}". Regenerate the brief.`);
     }
   } else if (expected.role === "review" && expected.pr && !/PR review loop command:\s*`\/pr changed /.test(content)) {
     throw new RefusalError("Review brief for a PR task must include the /pr changed review loop command.");
@@ -858,7 +866,7 @@ export async function generateBrief(options: {
     let title: string;
     let issue: string | null = null;
     let pr: string | null = null;
-    let ownPr = true;
+    let session: ReviewSession | null = null;
     let feedbackId: string | null = null;
     let existingWorker: Worker | null | undefined;
 
@@ -880,7 +888,7 @@ export async function generateBrief(options: {
       title = task.title;
       issue = task.issue ?? null;
       pr = task.pr ?? null;
-      ownPr = ownsPr(task);
+      session = reviewSession(task);
       existingWorker = task.workers?.[role as WorkerRole];
     } else {
       if (!ruleRoles.includes(role)) {
@@ -912,7 +920,7 @@ export async function generateBrief(options: {
       title,
       issue,
       pr,
-      ownPr,
+      reviewSession: session,
       spend: factory.lever?.spend ?? null,
       feedbackId,
       briefPath: paths.brief,
@@ -934,7 +942,7 @@ export async function generateBrief(options: {
       pr,
       issue,
       openPr: input.authority?.permissions?.open_pr,
-      ownPr,
+      reviewSession: session,
     });
 
     if (dryRun) {
