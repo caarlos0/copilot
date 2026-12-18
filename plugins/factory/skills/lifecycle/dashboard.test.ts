@@ -2140,33 +2140,18 @@ test("the settings dialog shows one tab at a time, supports keyboard navigation,
   assert.equal(ui.document.activeElement, budget);
 });
 
-test("the delegate-always rule is present in the agent and skill", () => {
-  const plugin = join(import.meta.dirname, "..", "..");
-  for (const file of [
-    join(plugin, "agents", "general.agent.md"),
-    join(import.meta.dirname, "SKILL.md"),
-  ]) {
-    const text = readFileSync(file, "utf8");
-    assert.match(text, /never do(es)? (actual )?work or investigation/i, file);
-    assert.match(text, /git rebase main/, file);
-    assert.match(text, /git merge --ff-only/, file);
-    assert.doesNotMatch(text, /git merge --no-ff/, file);
-    assert.doesNotMatch(text, /claude-sonnet-5\.5/, file);
-    assert.match(text, /never use `git stash`|never to use `git stash`/i, file);
-    assert.match(text, /never\s+waits?\s+on\s+another\s+task/i, file);
-    assert.match(text, /only\s+for\s+a\s+user\s+decision/i, file);
-    assert.match(text, /never\s+uses?\s+the\s+`task`,\s+`read_agent`,?\s+or\s+`write_agent`\s+tools/i, file);
-    assert.match(text, /Copilot\s+session\s+in\s+a\s+Rex\s+tab/, file);
-  }
-});
-
-test("the agent and skill say the coordinator never exceeds the budget", () => {
-  const plugin = join(import.meta.dirname, "..", "..");
-  for (const file of [join(plugin, "agents", "general.agent.md"), join(import.meta.dirname, "SKILL.md")]) {
-    const text = readFileSync(file, "utf8");
-    assert.match(text, /budget\.max_parallel_workers/, file);
-    assert.match(text, /never\s+exceeds?\s+(it|the\s+budget)/i, file);
-  }
+test("the preloaded lifecycle defines coordinator and worker boundaries", () => {
+  const text = readFileSync(join(import.meta.dirname, "SKILL.md"), "utf8");
+  assert.match(text, /never does work or investigation/i);
+  assert.match(text, /git rebase main/);
+  assert.match(text, /git merge --ff-only/);
+  assert.doesNotMatch(text, /git merge --no-ff/);
+  assert.doesNotMatch(text, /claude-sonnet-5\.5/);
+  assert.match(text, /never use `git stash`/i);
+  assert.match(text, /never\s+waits?\s+on\s+another\s+task/i);
+  assert.match(text, /only\s+for\s+a\s+user\s+decision/i);
+  assert.match(text, /never\s+uses?\s+the\s+`task`,\s+`read_agent`,?\s+or\s+`write_agent`\s+tools/i);
+  assert.match(text, /Copilot\s+session\s+in\s+a\s+Rex\s+tab/);
 });
 
 test("the skill and dashboard say only the user's click answers an attention prompt", () => {

@@ -419,5 +419,14 @@ test("enforces dry-run, wrong session, caps, and instruction discovery preflight
   await writeFile(f.factoryFile, JSON.stringify(data, null, 2));
   const capped = await f.runLaunch([f.factoryFile, "--task", "fix-login", "--role", "implementation"], instructions);
   assert.notEqual(capped.status, 0);
-  assert.match(capped.stdout + capped.stderr, /limit|cap|implementation/i);
+  assert.match(capped.stdout + capped.stderr, /Role limit for implementation reached/);
+
+  data.limits.implementation = 2;
+  data.budget = { max_parallel_workers: 1 };
+  await writeFile(f.factoryFile, JSON.stringify(data, null, 2));
+  const full = await f.runLaunch([f.factoryFile, "--task", "fix-login", "--role", "implementation"], instructions);
+  assert.notEqual(full.status, 0);
+  assert.match(full.stdout + full.stderr, /Parallel worker budget reached \(1\/1\)/);
+  assert.deepEqual(JSON.parse(await readFile(f.factoryFile, "utf8")), data);
+  await assert.rejects(readFile(f.rexLog, "utf8"), { code: "ENOENT" });
 });

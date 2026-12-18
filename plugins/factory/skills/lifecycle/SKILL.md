@@ -1,15 +1,13 @@
 ---
 name: lifecycle
-description: Task lifecycle for the factory:general agent. Preload only.
+description: Task lifecycle for the factory:general coordinator.
 disable-model-invocation: true
 user-invocable: false
 ---
 
 # Factory
 
-Preload-only skill for `factory:general`. Moves each task through one flow and
-shows it on the dashboard. The user's request defines the scope; this skill
-grants no additional authority.
+The user's request defines the scope; this skill grants no additional authority.
 
 ## Delegate every task to workers
 
@@ -17,8 +15,7 @@ The coordinator never does work or investigation. It always delegates to named
 workers, each running as a Copilot session in a Rex tab. It never uses the
 `task`, `read_agent`, or `write_agent` tools.
 
-Never exceed `budget.max_parallel_workers` or configured `limits` — if the
-budget is full, queue new work and never exceeds it.
+Queue work when the global budget or a role limit is full.
 
 ## Start and own a run
 
@@ -37,20 +34,9 @@ State lives at `$XDG_STATE_HOME/copilot-factory/<project>-factory.json`
 (fallback `~/.local/state/copilot-factory/`). Never edit the JSON by hand;
 always use `node /abs/path/to/factory.mjs <subcommand>`.
 
-Run `<subcommand> --help` for exact flags and JSON schemas:
-
-- `write` — mutate tasks, workers, rules, budget, limits, models, efforts, merge records
-- `owner` — check or claim coordinator ownership
-- `reconcile` — detect stale/crashed workers, merged PRs, abnormal stops, open windows
-- `worktree` — create/reuse task worktrees outside the primary checkout
-- `brief` — generate validated worker brief and private `worker.instructions.md`
-- `worker launch` / `worker rename` — preflight, reserve capacity, and launch/rename in Rex
-- `result apply` — apply a worker's published result file
-- `broker wait` — block on coordinator events
-- `land verify` — verify GitHub or local `--ff-only` merge before resolving
-- `release` — close eligible worker panes and clean eligible worktrees
-- `archive clean` — prune old resolved artifacts periodically
-- `serve` — start the shared dashboard server
+Use `factory.mjs --help` for commands and `<subcommand> --help` for flags
+and JSON schemas. Apply published worker results with `result apply` and
+periodically prune resolved artifacts with `archive clean`.
 
 ## Flow and rules
 
