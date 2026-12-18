@@ -4124,7 +4124,7 @@ ${JSON.stringify(input.budget, null, 2)}
       "- Emit `worker.result` after pushes and milestones, and hand off when green. Stop when the PR merges or closes. On an external merge, save the final result (`merged: true`), emit `worker.result`, emit `pr.merged`, stop the `/pr` loop, and become idle."
     ], PR_RATE_LIMIT_LINE);
   } else if (pr && role === "review" && ctx.ownPr === false) {
-    lines.push("", "## One-time review", `- ${ONE_TIME_REVIEW_LINE}`, "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).", "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.", "- Save the result with the reviewed `head` and `review_disposition`, emit `worker.result`, and become idle. The factory resolves the task and closes your pane.", PR_RATE_LIMIT_LINE);
+    lines.push("", "## One-time review", `- ${ONE_TIME_REVIEW_LINE}`, "- Your worktree is a detached checkout of the PR head. Never create a branch, run `/pr changed` or any other `/pr` loop, or watch CI (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling).", "- Post actionable findings as comment-only GitHub PR review feedback on that exact head. Never approve, request changes, edit code, push, or merge.", "- Save the result with the reviewed `head`, `review_disposition`, and, for findings, the posted `review` (`id`, `url`, `event`, `commit`); emit `worker.result` and become idle. The factory resolves the task only after a `clean` review or recorded findings, then closes your pane. If you could not review, use `skipped`, `failed`, or `blocked` so the task stays open.", PR_RATE_LIMIT_LINE);
   } else if (pr && role === "review") {
     const tier = resolveReviewTier(input.review_mode, ctx.spend);
     const reviewCmd = `/pr changed ${prReviewPrompt(tier)}`;
@@ -5993,6 +5993,9 @@ function planTaskApply(factory, task, role, worker, result) {
   }
   values.head = liveHead;
   if (task.pr != null && !ownsPr(task)) {
+    if (disposition === "findings" && !result.review?.url) {
+      throw new ResultError(1, "missing-review", `Review-only task ${task.id} has findings but no posted review; record the review (id, url, commit) before applying.`);
+    }
     values["reviewed-head"] = liveHead;
     values.state = "resolved";
     values.resolution = "completed";

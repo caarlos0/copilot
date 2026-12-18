@@ -1131,7 +1131,11 @@ function planTaskApply(
 
   values.head = liveHead;
   if (task.pr != null && !ownsPr(task)) {
-    // A PR the factory does not own gets one review; resolve it.
+    // A PR the factory does not own gets one review; resolve it only once that
+    // review is done. Findings count as done only when the posted review is recorded.
+    if (disposition === "findings" && !result.review?.url) {
+      throw new ResultError(1, "missing-review", `Review-only task ${task.id} has findings but no posted review; record the review (id, url, commit) before applying.`);
+    }
     values["reviewed-head"] = liveHead;
     values.state = "resolved";
     values.resolution = "completed";

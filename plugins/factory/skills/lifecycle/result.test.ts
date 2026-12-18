@@ -798,7 +798,7 @@ test("review apply handles skipped/failed, new head clearing merge, clean, findi
   assert.equal(localState.merge, null);
 });
 
-test("review apply resolves a review-only PR after one review", async (t) => {
+test("review apply resolves a review-only PR only after a completed review", async (t) => {
   const f = await setupFixture(t, { ghResponse: { headRefOid: shaB, state: "OPEN", mergeCommit: null } });
   const prUrl = "https://github.com/owner/repo/pull/9";
   await f.writeFactoryFile({
@@ -812,17 +812,43 @@ test("review apply resolves a review-only PR after one review", async (t) => {
       }),
     ],
   });
-  const findings = join(f.dir, "ext-findings.json");
-  await writeFile(findings, JSON.stringify(baseTaskResult({
+  let n = 0;
+  const apply = async (result: Record<string, unknown>) => {
+    const input = join(f.dir, `ext-${++n}.json`);
+    await writeFile(input, JSON.stringify(baseTaskResult({ updated_at: `2026-12-08T10:0${n}:00Z`, ...result })));
+    assert.equal(f.run("result", "publish", f.factory, "--task", "t-ext", "--role", "review", "--input", input).status, 0);
+    return f.run("result", "apply", f.factory, "--task", "t-ext", "--role", "review");
+  };
+  const taskState = async () => JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+
+  // A review that did not complete never resolves the task.
+  for (const result of [
+    { head: shaB, review_disposition: "skipped", summary: "Rate limited" },
+    { head: shaB, review_disposition: "failed", summary: "Review crashed" },
+    { outcome: "blocked", blocker: "gh auth expired", worker_fixable: true, summary: "Blocked" },
+  ]) {
+    const app = await apply(result);
+    assert.equal(app.status, 0, app.stderr);
+    const state = await taskState();
+    assert.equal(state.state, "review", JSON.stringify(result));
+    assert.equal(state.resolution ?? null, null);
+    assert.equal(state.reviewed_head ?? null, null);
+  }
+
+  // Findings without a recorded posted review are refused.
+  const unposted = await apply({ head: shaB, review_disposition: "findings", summary: "Found 2 issues" });
+  assert.equal(unposted.status, 1);
+  assert.equal(JSON.parse(unposted.stdout).reason, "missing-review");
+  assert.equal((await taskState()).state, "review");
+
+  const app = await apply({
     head: shaB,
     review_disposition: "findings",
+    review: { id: "r1", url: `${prUrl}#pullrequestreview-1`, event: "COMMENT", commit: shaB },
     summary: "Posted 2 findings",
-    updated_at: "2026-12-08T10:01:00Z",
-  })));
-  assert.equal(f.run("result", "publish", f.factory, "--task", "t-ext", "--role", "review", "--input", findings).status, 0);
-  const app = f.run("result", "apply", f.factory, "--task", "t-ext", "--role", "review");
+  });
   assert.equal(app.status, 0, app.stderr);
-  const state = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  const state = await taskState();
   assert.equal(state.state, "resolved");
   assert.equal(state.resolution.outcome, "completed");
   assert.equal(state.reviewed_head, shaB);
