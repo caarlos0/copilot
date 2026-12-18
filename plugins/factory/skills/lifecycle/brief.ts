@@ -34,6 +34,12 @@ export const REX_RULES = `Rex rules:
 export const INVESTIGATION_HARD_LINE =
   "You are an investigation worker. Do not change anything. You are forbidden to write anywhere except the result path and `$TMPDIR`: no product file edits, no commits, no pushes, no PR, no branch, no worktree, no fix.";
 
+export const INVESTIGATION_CI_BASELINE_LINE =
+  "- For test baselines, when the sandbox blocks Bazel or package downloads (TLS proxy), loopback TCP, or process inspection, take the baseline from exact-HEAD CI runs (`gh run list --commit <sha>`, `gh run view --log-failed`) instead of retrying locally, and record which suites had no CI run.";
+
+export const SLASH_COMMAND_UNAVAILABLE_NOTE =
+  "publish a `waiting` result naming the exact unavailable command, then stop and become idle without retrying it yourself: a slash command can only be invoked by the coordinator sending it into your pane, not by you writing it in your own turn, so wait for the coordinator to resend it.";
+
 export type ReviewTier = "standard" | "precision" | "panel";
 
 export function resolveReviewTier(reviewMode?: string, spend?: LeverSpend | null): ReviewTier {
@@ -531,6 +537,7 @@ export function renderBrief(ctx: RenderContext) {
       `- Primary checkout (read-only): \`${input.cwd}\`.`,
       `- Writable paths: \`${resultPath}\` and \`$TMPDIR\` only.`,
       "- Keep file discovery inside the checkout and its descendants. Pass this boundary to subagents.",
+      INVESTIGATION_CI_BASELINE_LINE,
     );
   } else if (role === "review") {
     lines.push(
@@ -606,7 +613,7 @@ export function renderBrief(ctx: RenderContext) {
   }
 
   if (canOpenPr && role === "implementation") {
-    const noWatcher = `- Never watch CI or run a substitute watcher (\`gh pr checks --watch\`, \`gh run watch\`, \`gh event listen\`, \`gh wait\`, \`factory.mjs pr-watch\`, or polling). If \`${implementationLoop}\` is unavailable or stops abnormally, publish a \`waiting\` or \`blocked\` result rather than starting a watcher.`;
+    const noWatcher = `- Never watch CI or run a substitute watcher (\`gh pr checks --watch\`, \`gh run watch\`, \`gh event listen\`, \`gh wait\`, \`factory.mjs pr-watch\`, or polling). If \`${implementationLoop}\` is unavailable or stops abnormally, publish a \`waiting\` or \`blocked\` result rather than starting a watcher. If \`${implementationLoop}\` is unavailable, ${SLASH_COMMAND_UNAVAILABLE_NOTE}`;
     lines.push(
       "",
       "## PR monitoring",
@@ -632,7 +639,7 @@ export function renderBrief(ctx: RenderContext) {
       "",
       "## PR monitoring",
       `- PR review loop command: \`${reviewCmd}\``,
-      "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher.",
+      "- Run ONLY `/pr changed <review prompt>` to watch for new PR heads and review each head automatically. Never watch CI or run a substitute watcher (`gh event listen`, `gh wait`, `gh run watch`, `gh pr checks --watch`, `factory.mjs pr-watch`, or polling). If `/pr changed` is unavailable or stops abnormally, publish a `waiting` or `blocked` result rather than starting a watcher. If `/pr changed` is unavailable, " + SLASH_COMMAND_UNAVAILABLE_NOTE,
       "- Post actionable findings directly as comment-only GitHub PR review feedback on that exact head so the implementer's `/pr auto` or `/pr agentmerge` loop picks them up automatically. Never approve, request changes, edit code, push, merge, or message, nudge, or relay findings to the implementer or coordinator.",
       "- After each reviewed head, save the result and emit `worker.result`. Stay in `/pr changed` until the PR merges or closes, then stop and become idle.",
       PR_RATE_LIMIT_LINE,
