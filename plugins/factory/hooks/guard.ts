@@ -7,6 +7,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { defaultFactoryScript } from "../skills/lifecycle/brief.ts";
 import { isCoordinator, isWorker, readHookInput, workerRole } from "../skills/lifecycle/gate.ts";
 import { splitShell, tokenizeShell } from "./shell.ts";
 
@@ -558,7 +559,7 @@ function improveSegment(seg: string, state: { curDir: string }): Decision | null
     // preload other code. A copy under $TMPDIR is not trusted.
     const [script, sub, action] = args;
     const trusted = script && !script.dynamic && !script.value.startsWith("-") &&
-      real(resolve(state.curDir, expandLeadingVar(script.value))) === real(resolve(process.argv[1] ?? ""));
+      real(resolve(state.curDir, expandLeadingVar(script.value))) === real(defaultFactoryScript());
     if (trusted && sub?.value === "result" && action?.value === "publish") return null;
     return improveDeny("node may only run the plugin's factory.mjs result publish.");
   }

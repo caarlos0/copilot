@@ -13406,7 +13406,7 @@ function improveSegment(seg, state) {
   }
   if (cmd === "node" || cmd === "bun") {
     const [script, sub, action] = args;
-    const trusted = script && !script.dynamic && !script.value.startsWith("-") && real4(resolve13(state.curDir, expandLeadingVar(script.value))) === real4(resolve13(process.argv[1] ?? ""));
+    const trusted = script && !script.dynamic && !script.value.startsWith("-") && real4(resolve13(state.curDir, expandLeadingVar(script.value))) === real4(defaultFactoryScript());
     if (trusted && sub?.value === "result" && action?.value === "publish")
       return null;
     return improveDeny("node may only run the plugin's factory.mjs result publish.");
@@ -13515,6 +13515,7 @@ function main17(_argv) {
 }
 var DENIED_TOOLS, WRITE_TOOLS, PATH_TOOLS, isCopilot = (c) => /^copilot\s/.test(c), CMD_PREFIX, PARENT_SEG, KNOWN_VAR, LEADING_VAR, NON_PATH_CMDS, SKIP_VALUE_FLAGS, FACTORY_TEXT_FLAGS, TWO_ARG_SKIP_FLAGS, PATTERN_CMDS, PATTERN_GIVEN_FLAGS, GH_VALUE_FLAGS, NODE_VALUE_FLAGS, NODE_EVAL_FLAGS, GIT_STASH_RULE, WORKER_BASH_RULES, PR_WORKER_BASH_RULES, BASH_RULES, IMPROVE_READ_CMDS, IMPROVE_UNSAFE_FLAGS, IMPROVE_SCRATCH_CMDS, IMPROVE_KEYWORDS, IMPROVE_ENDS, FIND_WRITES, GIT_READS, GH_READS;
 var init_guard = __esm(() => {
+  init_brief();
   init_gate();
   DENIED_TOOLS = ["task", "read_agent", "write_agent", "run_dynamic_workflow"];
   WRITE_TOOLS = ["edit", "create", "str_replace_editor", "apply_patch"];
