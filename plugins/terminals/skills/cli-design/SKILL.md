@@ -1,7 +1,6 @@
 ---
 name: cli-design
 description: Design and review CLI commands, flags, help, output, and exit codes.
-user_invocable: true
 ---
 
 # CLI Design
@@ -350,24 +349,8 @@ are not part of the contract. Use `writing-tests` for determinism and process
 testing guidance, and `change-impact-auditor` when changing defaults,
 configuration, protocols, or shared output models.
 
-## Review failures
-
-Flag these as defects unless the project documents a deliberate exception:
-
-- scripts must parse decorative human tables or prose;
-- result data and diagnostics share the same stream;
-- JSON or plain output contains progress, prompts, or ANSI sequences;
-- an error or partial operation exits as full success;
-- a command prompts without a non-interactive path;
-- redirected output changes operation semantics rather than presentation;
-- secrets appear in argv, logs, diagnostics, or generated commands;
-- untrusted text is interpolated into shell commands;
-- configuration precedence or merge behavior is undefined;
-- malformed configuration silently falls back;
-- completion performs mutations, prompts, or unbounded network work;
-- structured-output schemas change without compatibility consideration;
-- aliases, defaults, exit codes, or parsing behavior break without migration;
-- a guessed command is executed after a typo.
+For reviews, flag contract violations unless the project documents a
+deliberate exception.
 
 ## References
 

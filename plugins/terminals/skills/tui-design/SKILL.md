@@ -1,15 +1,12 @@
 ---
 name: tui-design
 description: Design and review TUIs and interactive terminal apps.
-user_invocable: true
 ---
 
 # TUI Design
 
-Design the command-line interface first. Add a full-screen TUI only when the
-task needs persistent context, fast navigation, selection, or live updates.
-A TUI owns the screen, the input, the scrollback, and the terminal state; do
-not take that cost without a reason.
+Design the non-interactive command first. A TUI takes over the screen,
+input, scrollback, and terminal state.
 
 ## Decide if a TUI is correct
 
