@@ -701,13 +701,13 @@ function validatePluginReadmeCoverage(
   }
 }
 
-function parseFrontmatterSkills(frontmatter: string): string[] {
+function parseFrontmatterList(frontmatter: string, field: "skills" | "tools"): string[] {
   const lines = frontmatter.split(/\r?\n/);
-  const idx = lines.findIndex((line) => /^skills:\s*(?:#.*)?$|^skills:\s*\[/.test(line));
+  const idx = lines.findIndex((line) => line.startsWith(`${field}:`));
   if (idx === -1) return [];
 
-  const line = lines[idx];
-  const inline = line.match(/^skills:\s*\[(.*)\]\s*(?:#.*)?$/);
+  const line = lines[idx].slice(field.length + 1).trim();
+  const inline = line.match(/^\[(.*)\]\s*(?:#.*)?$/);
   if (inline) {
     const body = inline[1].trim();
     if (!body) return [];
@@ -735,7 +735,7 @@ function validateAgentPreloads(
   const plugin = agentPath.split("/")[1];
   const companions = companionPreloads[agentPath];
   const externalSkills = Object.values(companions?.external ?? {}).flat();
-  for (const skill of parseFrontmatterSkills(fm)) {
+  for (const skill of parseFrontmatterList(fm, "skills")) {
     assert.ok(!skill.includes(":"), `${agentPath} preloads qualified skill "${skill}"`);
     const owner = shippedSkills.get(skill)?.split("/")[1];
     const expectedOwner = companions?.shipped.get(skill);
@@ -748,6 +748,52 @@ function validateAgentPreloads(
     }
   }
 }
+
+test("read-only research agents cannot run commands, edit, or delegate", () => {
+  for (const name of ["advisor", "scout"]) {
+    const path = `plugins/coding/agents/${name}.agent.md`;
+    const fm = extractFrontmatter(path, readFileSync(join(repoRoot, path), "utf8"));
+    assert.deepEqual(parseFrontmatterList(fm, "tools").sort(), ["read", "search", "web"], path);
+  }
+});
+
+test("workflow agents preload their local skills and declared companions", () => {
+  for (const [agent, workflow] of [
+    ["coding/agents/issue-auditor", "issue-validator"],
+    ["factory/agents/general", "lifecycle"],
+  ]) {
+    const path = `plugins/${agent}.agent.md`;
+    const fm = extractFrontmatter(path, readFileSync(join(repoRoot, path), "utf8"));
+    const preloads = parseFrontmatterList(fm, "skills");
+    const companions = companionPreloads[path];
+    const required = [workflow];
+    if (companions) required.push(...companions.shipped.keys(), ...Object.values(companions.external).flat());
+    for (const skill of required) assert.ok(preloads.includes(skill), `${path} must preload ${skill}`);
+  }
+});
+
+test("Factory lifecycle is private and manual coding skills stay slash-only", () => {
+  for (const path of shippedSkillPaths()) {
+    const fm = extractFrontmatter(path, readFileSync(join(repoRoot, path), "utf8"));
+    assert.doesNotMatch(fm, /^(user_invocable|disable_model_invocation):/m, `${path}: use hyphenated keys`);
+    const privateSkill = path === "plugins/factory/skills/lifecycle/SKILL.md";
+    const manual = path === "plugins/coding/skills/context-audit/SKILL.md" ||
+      path === "plugins/coding/skills/maintainer-briefing/SKILL.md";
+    if (privateSkill || manual) assert.match(fm, /^disable-model-invocation:\s+true\s*$/m, path);
+    if (privateSkill) assert.match(fm, /^user-invocable:\s+false\s*$/m, path);
+    if (manual) assert.doesNotMatch(fm, /^user-invocable:\s+false\b/m, path);
+  }
+});
+
+test("each skill links its shipped Markdown references and no missing ones", () => {
+  for (const path of shippedSkillPaths()) {
+    const file = join(repoRoot, path);
+    const markdown = readFileSync(file, "utf8");
+    const links = Array.from(markdown.matchAll(/\]\(([^\s:)#]+\.md)(?:#[^)]*)?\)/g), (match) => match[1]);
+    const references = walk(dirname(file), (rel) => rel !== "SKILL.md" && rel.endsWith(".md"));
+    assert.deepEqual(new Set(links), new Set(references), path);
+  }
+});
 
 test("agent skills: every preload resolves to its own plugin or a declared companion", () => {
   const shippedSkills = collectSkillPathsByName(shippedSkillPaths());
