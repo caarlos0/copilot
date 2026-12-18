@@ -71,23 +71,6 @@ they know what happened and what to do next?
 
 8. **Cut quotables.** If it sounds like a pull-quote, rewrite it.
 
-## Quick Checks
-
-Before delivering prose:
-
-- Any adverbs? Kill them.
-- Any passive voice? Find the actor, make them the subject.
-- Inanimate thing doing a human verb ("the decision emerges")? Name the person.
-- Sentence starts with a Wh- word? Restructure it.
-- Any "here's what/this/that" throat-clearing? Cut to the point.
-- Any "not X, it's Y" contrasts? State Y directly.
-- Three consecutive sentences match length? Break one.
-- Paragraph ends with punchy one-liner? Vary it.
-- Em-dash anywhere? Remove it.
-- Vague declarative ("The implications are significant")? Name the specific implication.
-- Narrator-from-a-distance ("Nobody designed this")? Put the reader in the scene.
-- Meta-joiners ("The rest of this essay...")? Delete. Let the essay move.
-
 ## Scoring
 
 Rate 1-10 on each dimension:
@@ -101,12 +84,6 @@ Rate 1-10 on each dimension:
 | Density | Anything cuttable? |
 
 Below 35/50: revise.
-
-## Examples
-
-See the Examples section below for before/after transformations.
-
----
 
 ## Phrases to Remove
 

@@ -1,7 +1,6 @@
 ---
 name: gh-cli
 description: Use gh for PRs, CI checks, workflow logs, reviews, and merges.
-user_invocable: true
 ---
 
 # GitHub CLI

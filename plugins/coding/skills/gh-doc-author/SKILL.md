@@ -1,7 +1,6 @@
 ---
 name: gh-doc-author
 description: Write GitHub internal docs, such as design docs, proposals, ADRs, runbooks, and status updates.
-user-invocable: true
 ---
 
 # Internal documentation

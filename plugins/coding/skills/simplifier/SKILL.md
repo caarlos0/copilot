@@ -15,14 +15,10 @@ Inspect only the current change against its base. Follow references outside the
 diff only to find reuse opportunities for changed code, remove code orphaned by
 this change, or update text made false by it.
 
-Read repository instructions and the matching guide under `languages/`:
-
-- TypeScript: `languages/typescript.md`
-- JavaScript: `languages/javascript.md`
-- Go: `languages/go.md`
-- Rust: `languages/rust.md`
-- Python: `languages/python.md`
-- CSS: `languages/css.md`
+Read repository instructions and the matching guide:
+[TypeScript](languages/typescript.md), [JavaScript](languages/javascript.md),
+[Go](languages/go.md), [Rust](languages/rust.md),
+[Python](languages/python.md), or [CSS](languages/css.md).
 
 ## Pass
 

@@ -1,7 +1,6 @@
 ---
 name: engineering
 description: Choose where to enforce a software invariant or prevent a recurring engineering failure, from code design and automated checks to agent guidance.
-user_invocable: true
 ---
 
 # Engineering

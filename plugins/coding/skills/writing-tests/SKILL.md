@@ -1,7 +1,6 @@
 ---
 name: writing-tests
 description: Write deterministic tests and fix flaky ones.
-user_invocable: true
 ---
 
 # Writing Tests

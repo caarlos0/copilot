@@ -1,7 +1,6 @@
 ---
 name: dashboard
 description: Design and review dashboards, KPI pages, monitoring boards, and chart reports.
-user_invocable: true
 ---
 
 # Dashboard
@@ -260,22 +259,6 @@ ornament:
 - Give every dashboard an owner and a review date. Track usage, merge
   duplicates, and retire dashboards nobody uses. Revisit the measures when
   priorities change.
-
-## Common pitfalls (Few's 13)
-
-1. Exceeding the boundaries of a single screen
-2. Supplying inadequate context for the data
-3. Displaying excessive detail or precision
-4. Expressing measures indirectly
-5. Choosing inappropriate media of display
-6. Introducing meaningless variety
-7. Using poorly designed display media
-8. Encoding quantitative data inaccurately
-9. Arranging the data poorly
-10. Ineffectively highlighting what's important
-11. Cluttering the screen with useless decoration
-12. Misusing or overusing color
-13. Designing an unappealing visual display
 
 ## Review checklist
 

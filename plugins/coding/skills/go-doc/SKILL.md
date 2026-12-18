@@ -5,8 +5,6 @@ description: Look up Go package docs and API signatures with `go doc`.
 
 # Go Documentation
 
-Retrieve Go package documentation using `go doc`.
-
 ## Workflow
 
 1. Check go.mod for package version (use that version, or `@latest` if not found)

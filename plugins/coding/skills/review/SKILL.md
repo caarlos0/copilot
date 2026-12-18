@@ -1,7 +1,6 @@
 ---
 name: review
 description: Review code, diffs, commits, and PRs for correctness, scope, tests, and simplicity.
-user_invocable: true
 ---
 
 # Code Review

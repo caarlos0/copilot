@@ -1,7 +1,6 @@
 ---
 name: dependabot-merge
 description: Review and merge Dependabot and Renovate PRs across goreleaser and caarlos0 repos.
-user_invocable: true
 ---
 
 # Dependabot Merge
