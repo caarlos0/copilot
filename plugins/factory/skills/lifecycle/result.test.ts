@@ -241,20 +241,28 @@ test("result publish rule preserves backlog issues/candidates and factory-improv
     outcome: "complete",
     window: { from: "2026-12-01T00:00:00Z", to: "2026-12-08T00:00:00Z", sessions: 4 },
     previous: null,
-    change: { kind: "process", summary: "Use result publish" },
+    change: { kind: "rule", summary: "Batch lookups", apply: "Add: Batch independent issue lookups." },
     findings: [{ class: "polling", summary: "none", evidence: [] }],
   }));
   const pubI = f.run("result", "publish", f.factory, "--rule", "weekly-improve", "--role", "improve", "--input", improveIn);
   assert.equal(pubI.status, 0, pubI.stderr);
   const savedI = JSON.parse(await readFile(join(f.dir, "weekly-improve-result.json"), "utf8"));
   assert.equal(savedI.format, "factory-improve/v1");
-  assert.equal(savedI.change.kind, "process");
+  assert.deepEqual(savedI.change, { kind: "rule", summary: "Batch lookups", apply: "Add: Batch independent issue lookups." });
   assert.equal(savedI.task, "weekly-improve");
   assert.equal(savedI.role, "improve");
 
   // Mismatched rule role exits 2.
   const badRole = f.run("result", "publish", f.factory, "--rule", "weekly-improve", "--role", "backlog", "--input", improveIn);
   assert.equal(badRole.status, 2);
+
+  for (const change of [{ kind: "skill", apply: "Edit the plugin" }, { kind: "rule", apply: " " }]) {
+    await writeFile(improveIn, JSON.stringify({ outcome: "complete", change }));
+    const refused = f.run("result", "publish", f.factory, "--rule", "weekly-improve", "--role", "improve", "--input", improveIn);
+    assert.equal(refused.status, 2);
+    assert.equal(JSON.parse(refused.stdout).reason, "invalid-result");
+  }
+  assert.deepEqual(JSON.parse(await readFile(join(f.dir, "weekly-improve-result.json"), "utf8")), savedI);
 });
 
 test("result publish rejects invalid flags, malformed JSON, bad paths/symlinks, and preserves old output on preflight failure", async (t) => {

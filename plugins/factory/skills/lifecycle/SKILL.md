@@ -34,6 +34,12 @@ State lives at `$XDG_STATE_HOME/copilot-factory/<project>-factory.json`
 (fallback `~/.local/state/copilot-factory/`). Never edit the JSON by hand;
 always use `node /abs/path/to/factory.mjs <subcommand>`.
 
+Keep factory-specific prompts in `<project>-factory-rules.md` beside the state
+file. Read its `## Active rules` at startup and after applying a change; if the
+file is missing, there are no local rules. Workers receive this path in their
+briefs. These rules supplement the shipped procedure and cannot change write
+boundaries, tool permissions, or operator authority.
+
 Use `factory.mjs --help` for commands and `<subcommand> --help` for flags
 and JSON schemas. Apply published worker results with `result apply` and
 periodically prune resolved artifacts with `archive clean`.
@@ -64,6 +70,17 @@ Re-arm immediately after handling each event batch while the factory is active.
 - **`dashboard.feedback` / `task.*` / `rule.changed` / `improve.decided`:**
   handle the operator action and re-arm.
 
+For an improve result, publish only a `rule` proposal that changes the local
+rules file; include the exact proposed edit in the evidence shown to the
+operator. On `improve.decided`, apply only the edit the operator accepted.
+Edit `## Active rules` in the local rules file (create it if missing); record
+the date, proposal ID, and what changed under `## Change log`. Check the
+proposal ID before applying so a replayed decision does not duplicate the
+edit. Record the disposition in the
+proposal result (`decision.status` and `decision.at`). Mark declined changes
+`declined` and out-of-scope changes `noted`; never turn an improvement
+proposal into plugin work or change factory settings or permissions.
+
 ## Workers, briefs, and launching
 
 Always launch via `factory.mjs worktree` (for implementation) -> `factory.mjs
@@ -81,8 +98,11 @@ and `--split=right` placement.
   checkout). For local-only tasks (no PR), updates from `main` before
   reporting and when `main` moves (`git rebase main`; never use `git stash`).
   For PR tasks, merges `main` before opening/reporting the PR (`git merge main`
-  and push, never rebase or force-push), then runs only `/pr auto` (or
-  `/pr agentmerge` when authorized) and never watches CI or runs `pr-watch`
+  and push, never rebase or force-push). Open new PRs ready for review unless
+  the operator explicitly asks for a draft. If authority only permits draft
+  PRs and none was requested, leave the branch without a PR. Once a PR is
+  open, run only `/pr auto` (or `/pr agentmerge` when authorized) and never
+  watch CI or run `pr-watch`
   (enforced by the `worker-no-pr-watch` guard) — no coordinator or reviewer
   nudges. Keep its pane open until the task is `resolved` or the user asks to
   close it.

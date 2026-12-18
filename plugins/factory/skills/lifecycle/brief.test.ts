@@ -100,6 +100,8 @@ test("table-driven render and validation for all 5 roles", () => {
         assert.match(brief, /primary checkout/i);
         assert.ok(brief.includes(standingCostLines(FACTORY_MJS, { prWorkflow: true })));
         assert.match(brief, /PR loop command: `\/pr auto`/);
+        assert.match(brief, /Open new PRs ready for review unless the operator explicitly asks for a draft/);
+        assert.match(brief, /If your authority only allows draft PRs and none was requested, do not open a PR/);
         assert.doesNotMatch(brief, /\/pr agentmerge/);
         assert.match(brief, /"task": "fix-login"/);
         assert.match(brief, /"pr": "https:\/\/github\.com\/acme\/proj\/pull\/42"/);
@@ -136,9 +138,11 @@ test("table-driven render and validation for all 5 roles", () => {
       id: "improve",
       checks: (brief) => {
         assert.match(brief, /"task": "improve"/);
-        assert.match(brief, /--task 'improve'/);
-        assert.match(brief, /"role":"improve"/);
+        assert.match(brief, /result publish .* --rule 'improve' --role improve/);
+        assert.doesNotMatch(brief, /broker emit/);
         assert.match(brief, /Metrics file/);
+        assert.match(brief, /Propose at most one exact edit to the Active rules/);
+        assert.match(brief, /Open PR: forbidden/);
       },
     },
   ];
@@ -175,6 +179,7 @@ test("table-driven render and validation for all 5 roles", () => {
         ...(tc.role === "review" ? { skills: ["cross-model-review"] } : {}),
         ...(tc.role === "improve"
           ? {
+              authority: { level: "L4", permissions: { edit: true, open_pr: true } },
               rule_data: {
                 window_start: "2026-05-01T00:00:00Z",
                 metrics_file: "/tmp/state/metrics.json",
@@ -196,6 +201,7 @@ test("table-driven render and validation for all 5 roles", () => {
         pr,
       }),
     );
+    assert.match(brief, /if `\/tmp\/state\/acme\.proj-factory-rules\.md` exists, read its Active rules/);
     tc.checks(brief, instructions);
   }
 });

@@ -491,8 +491,14 @@ function validateRuleResult(input: Record<string, unknown>, rule: Rule, role: "i
     if (out.blocker == null) throw new ResultError(2, "invalid-result", 'blocker is required when outcome is "blocked".');
     validateBlockerValue(out.blocker, "blocker");
   }
-  if (rule.kind === "improve" && out.format !== undefined && out.format !== "factory-improve/v1") {
-    throw new ResultError(2, "invalid-result", 'Improve rule result format must be "factory-improve/v1".');
+  if (rule.kind === "improve") {
+    if (out.format !== undefined && out.format !== "factory-improve/v1") {
+      throw new ResultError(2, "invalid-result", 'Improve rule result format must be "factory-improve/v1".');
+    }
+    if (out.change != null && (!isObject(out.change) || out.change.kind !== "rule"
+      || typeof out.change.apply !== "string" || !out.change.apply.trim())) {
+      throw new ResultError(2, "invalid-result", 'An improve change must have kind "rule" and "apply" must describe the exact factory rules edit.');
+    }
   }
   return out as ValidatedRuleResult;
 }

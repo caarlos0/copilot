@@ -231,6 +231,8 @@ test("first worker opens a new Rex tab, reserves unknown before Rex, and records
   assert.deepEqual(rexArgs.slice(0, 6), ["window", "new", "-s", "session:work", "--focus=false", "--shell=none"]);
   assert.ok(rexArgs.includes("FACTORY_TASK=fix-login"));
   assert.ok(rexArgs.includes("FACTORY_ROLE=implementation"));
+  assert.ok(rexArgs.includes("--sandbox"));
+  assert.ok(!rexArgs.includes("--no-sandbox"));
   assert.ok(rexArgs.includes(`FACTORY_FILE=${await realpath(f.factoryFile)}`));
   assert.equal(rexArgs[rexArgs.indexOf("--add-dir") + 1], f.wtRoot);
   for (const flag of WORKER_DENY_FLAGS) {
@@ -348,7 +350,7 @@ test("stale sibling anchor falls back to rex window new", async (t) => {
   assert.deepEqual(rexArgs.slice(0, 2), ["window", "new"]);
 });
 
-test("rule worker strips FACTORY_TASK and improve adds session-state dir", async (t) => {
+test("improve launches with yolo and no sandbox, adds session-state dir and strips FACTORY_TASK", async (t) => {
   const f = await setupFixture(t);
   const { instructions } = await f.createBrief("--rule", "improve", "improve");
   const res = await f.runLaunch(
@@ -362,6 +364,12 @@ test("rule worker strips FACTORY_TASK and improve adds session-state dir", async
   assert.ok(rexArgs.includes("FACTORY_TASK"));
   assert.ok(!rexArgs.some((a) => a.startsWith("FACTORY_TASK=")));
   assert.ok(rexArgs.includes("FACTORY_ROLE=improve"));
+  assert.ok(rexArgs.includes("--yolo"));
+  assert.ok(rexArgs.includes("--no-sandbox"));
+  assert.ok(!rexArgs.includes("--sandbox"));
+  const discoveryArgs = (await readFile(f.copilotArgsLog, "utf8")).trim().split("\n");
+  assert.ok(discoveryArgs.includes("--no-sandbox"));
+  assert.ok(!discoveryArgs.includes("--sandbox"));
   assert.ok(rexArgs.includes(join(f.dir, ".copilot", "session-state")));
 });
 

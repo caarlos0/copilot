@@ -448,6 +448,144 @@ function targets(tool: string, args: ToolArgs, cwd: string) {
   return rawTargets(tool, args).map((p) => resolve(cwd, p.replace(/^~(?=$|\/)/, homedir())));
 }
 
+// Self-improve runs with --no-sandbox, so its shell is held to an allowlist:
+// read-only commands, file changes only under $TMPDIR, and `factory.mjs result
+// publish` to write the result.
+const IMPROVE_READ_CMDS = new Set([
+  "cat", "head", "tail", "ls", "wc", "grep", "egrep", "fgrep", "rg", "jq", "sort", "uniq", "cut", "tr",
+  "stat", "file", "date", "echo", "printf", "true", "false", "pwd", "cd", "test", "[", "diff", "basename",
+  "dirname", "realpath", "readlink", "which", "column", "nl", "comm",
+]);
+// Flags that make an otherwise read-only command write a file or run a program.
+const IMPROVE_UNSAFE_FLAGS: Record<string, RegExp> = {
+  sort: /^(?:-o|--output)/,
+  rg: /^--pre(?:=|$)/,
+  file: /^(?:-C|--compile)$/,
+  date: /^(?:-s|--set)/,
+};
+const IMPROVE_SCRATCH_CMDS = new Set(["mkdir", "touch", "tee", "mv", "rm"]);
+const IMPROVE_KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", "!", "{"]);
+const IMPROVE_ENDS = new Set(["fi", "done", "}"]);
+const FIND_WRITES = new Set(["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"]);
+const GIT_READS = new Set(["log", "show", "diff", "status", "rev-parse", "ls-files", "blame", "grep", "cat-file"]);
+const GH_READS = new Set(["view", "list", "diff", "checks", "status"]);
+
+function improveDeny(detail: string): Decision {
+  return {
+    name: "improve-write-boundary",
+    reason: `Self-improve is proposal-only: ${detail} Read with view/grep or read-only commands, write drafts under $TMPDIR, and use factory.mjs result publish.`,
+  };
+}
+
+function inScratch(raw: string, dynamic: boolean, curDir: string) {
+  if (raw === "/dev/null" || raw === "/dev/stdout" || raw === "/dev/stderr") return true;
+  if (dynamic && !LEADING_VAR.test(raw)) return false;
+  if (dynamic && /\$/.test(raw.replace(LEADING_VAR, ""))) return false;
+  const scratch = real(resolve(process.env.TMPDIR || tmpdir()));
+  return real(resolve(curDir, expandLeadingVar(raw))).startsWith(scratch + sep);
+}
+
+function improveSegment(seg: string, state: { curDir: string }): Decision | null {
+  const tokens = tokenizeShell(seg);
+  for (const tok of tokens) {
+    const writes = tok.op && /[>]/.test(tok.op) && !(tok.skip && /^(?:\d+|-)$/.test(tok.value));
+    if (writes && !inScratch(tok.value, tok.dynamic, state.curDir)) {
+      return improveDeny(`it cannot redirect output to ${tok.value}.`);
+    }
+  }
+  let words = tokens.filter((t) => !t.redirect && !t.skip);
+  while (words.length && IMPROVE_KEYWORDS.has(words[0].value)) words = words.slice(1);
+  if (words.length === 0 || IMPROVE_ENDS.has(words[0].value)) return null;
+  if (words[0].value === "for") return null;
+  if (/^\w+=/.test(words[0].value)) {
+    return /^(?:NODE_|BUN_|DYLD_|LD_)/.test(words[0].value) ? improveDeny("it cannot set runtime loader variables.") : null;
+  }
+  if (words[0].dynamic) return improveDeny("it cannot run a command chosen by a variable.");
+  const cmd = basename(words[0].value);
+  const args = words.slice(1);
+  const values = args.map((w) => w.value);
+  const positionals = args.filter((w) => !w.value.startsWith("-"));
+
+  if (cmd === "cd") {
+    const target = positionals[0]?.value;
+    state.curDir = target && target !== "-" ? resolve(state.curDir, expandLeadingVar(target)) : resolve(homedir());
+    return null;
+  }
+  if (IMPROVE_READ_CMDS.has(cmd)) {
+    const unsafe = IMPROVE_UNSAFE_FLAGS[cmd];
+    if (unsafe && values.some((v) => unsafe.test(v))) return improveDeny(`${cmd} cannot write files or run programs.`);
+    if (cmd === "uniq" && positionals.length > 1) return improveDeny("uniq cannot write an output file.");
+    return null;
+  }
+  if (cmd === "find") {
+    return values.some((v) => FIND_WRITES.has(v)) ? improveDeny("find cannot run commands or write files.") : null;
+  }
+  if (cmd === "sed") {
+    const script = values.filter((v) => !v.startsWith("-"))[0] ?? "";
+    if (values.some((v) => /^(?:-[^-]*i|--in-place)/.test(v)) || !/^[\d,$;\spqdn]+$/.test(script)) {
+      return improveDeny("sed may only print line ranges.");
+    }
+    return null;
+  }
+  if (IMPROVE_SCRATCH_CMDS.has(cmd)) {
+    const outside = positionals.find((w) => !inScratch(w.value, w.dynamic, state.curDir));
+    return outside ? improveDeny(`${cmd} may only touch files under $TMPDIR, not ${outside.value}.`) : null;
+  }
+  if (cmd === "cp") {
+    const dest = positionals.at(-1);
+    return dest && inScratch(dest.value, dest.dynamic, state.curDir) ? null : improveDeny("cp may only copy into $TMPDIR.");
+  }
+  if (cmd === "git") {
+    let i = 0;
+    while (i < values.length && values[i].startsWith("-")) {
+      if (values[i] === "-c" || values[i].startsWith("-c")) return improveDeny("git -c is not allowed.");
+      i += values[i] === "-C" ? 2 : 1;
+    }
+    const unsafe = values.some((v) => /^(?:--output|-O|--open-files-in-pager|--ext-diff|--textconv)/.test(v));
+    if (!GIT_READS.has(values[i]) || unsafe) {
+      return improveDeny(`git ${values[i] ?? ""} is not a read-only command.`);
+    }
+    return null;
+  }
+  if (cmd === "gh") {
+    const sub = values.filter((v) => !v.startsWith("-"));
+    return ["pr", "issue", "run", "repo"].includes(sub[0]) && GH_READS.has(sub[1])
+      ? null
+      : improveDeny(`gh ${sub.slice(0, 2).join(" ")} is not a read-only command.`);
+  }
+  if (cmd === "node" || cmd === "bun") {
+    // Only the factory.mjs running this guard, with no runtime flags that could
+    // preload other code. A copy under $TMPDIR is not trusted.
+    const [script, sub, action] = args;
+    const trusted = script && !script.dynamic && !script.value.startsWith("-") &&
+      real(resolve(state.curDir, expandLeadingVar(script.value))) === real(resolve(process.argv[1] ?? ""));
+    if (trusted && sub?.value === "result" && action?.value === "publish") return null;
+    return improveDeny("node may only run the plugin's factory.mjs result publish.");
+  }
+  return improveDeny(`${cmd} is not on the self-improve command allowlist.`);
+}
+
+function improveBash(script: string, cwd: string, startDir = resolve(cwd)): Decision | null {
+  const { segs, subs } = splitShell(script);
+  for (const sub of subs) {
+    const hit = improveBash(sub, cwd, startDir);
+    if (hit) return hit;
+  }
+  const state = { curDir: startDir };
+  for (let seg of segs) {
+    seg = seg.trim();
+    const prefix = seg.match(CMD_PREFIX)?.[0] ?? "";
+    if (/(?:^|\s)(?:\w+=|env\b|sudo\b)/.test(prefix)) {
+      return improveDeny("it cannot run commands with sudo, env, or environment overrides.");
+    }
+    seg = seg.slice(prefix.length).replace(/\s&$/, "");
+    if (!seg) continue;
+    const hit = improveSegment(seg, state);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 type ToolArgs = { path?: unknown; paths?: unknown; command?: unknown };
 type Payload = { toolName?: unknown; toolArgs?: unknown; cwd?: unknown };
 
@@ -475,6 +613,10 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
     }
     const hit = bashEscape(script, cwd);
     if (hit) return hit;
+    if (role === "improve") {
+      const improveHit = improveBash(script, cwd);
+      if (improveHit) return improveHit;
+    }
   }
   if (PATH_TOOLS.includes(toolName)) {
     for (const raw of rawTargets(toolName, args)) {
@@ -492,6 +634,15 @@ function decide({ toolName: rawToolName, toolArgs, cwd: rawCwd }: Payload, coord
           reason: `${path} is outside the state directories and $TMPDIR. The coordinator never edits product files. Give the change to a worker.`,
         };
       }
+    }
+  }
+  if (role === "improve" && WRITE_TOOLS.includes(toolName)) {
+    const scratch = real(resolve(process.env.TMPDIR || tmpdir()));
+    if (targets(toolName, args, cwd).some((path) => !real(path).startsWith(scratch + sep))) {
+      return {
+        name: "improve-write-boundary",
+        reason: "Self-improve is proposal-only. Write your draft under $TMPDIR and use factory.mjs result publish.",
+      };
     }
   }
   return null;

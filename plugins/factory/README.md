@@ -81,6 +81,13 @@ does not stop workers. It does not merge or grant authority.
 The `lifecycle` skill holds the procedure of the factory. The agent preloads
 it. You cannot call it yourself.
 
+Each factory can keep its own prompts in `<project>-factory-rules.md` beside
+its state file. The coordinator and workers read `## Active rules`; the
+coordinator tracks approved edits under `## Change log`. Self-improve runs
+with `--yolo --no-sandbox` but is proposal-only: it cannot authorize changes
+to the plugin or factory settings. New PRs are ready for review by default,
+subject to Lever authority; drafts require an explicit operator request.
+
 ## Develop
 
 The code is TypeScript. Users need only Node. From this directory:

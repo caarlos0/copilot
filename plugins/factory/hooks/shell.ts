@@ -1,6 +1,6 @@
 // Shared shell command splitting and tokenization for factory hooks.
 
-export type ShellToken = { value: string; dynamic: boolean; redirect: boolean; skip: boolean };
+export type ShellToken = { value: string; dynamic: boolean; redirect: boolean; skip: boolean; op?: string };
 
 // Extracts `$(...)` and backtick substitutions from a double-quoted or unquoted
 // here-document body line.
@@ -165,11 +165,13 @@ export function tokenizeShell(cmd: string): ShellToken[] {
   let dynamic = false;
   let nextRedirect = false;
   let nextSkip = false;
+  let nextOp: string | undefined;
   let quote = "";
 
   const flush = () => {
     if (!inWord) return;
-    tokens.push({ value: cur, dynamic, redirect: nextRedirect, skip: nextSkip });
+    tokens.push({ value: cur, dynamic, redirect: nextRedirect, skip: nextSkip, ...(nextOp ? { op: nextOp } : {}) });
+    nextOp = undefined;
     cur = "";
     inWord = false;
     dynamic = false;
@@ -214,6 +216,7 @@ export function tokenizeShell(cmd: string): ShellToken[] {
         const op = redir[0];
         nextSkip = /(?:\d+)?(?:>&|<<-?|<<<)$/.test(op);
         nextRedirect = !nextSkip;
+        nextOp = op;
         i += op.length - 1;
         continue;
       }

@@ -285,16 +285,19 @@ function checkCapacityAndClaim(
   }
 }
 
+const sandboxFlag = (role: BriefRole) => role === "improve" ? "--no-sandbox" : "--sandbox";
+
 function runDiscoveryPreflight(
   copilotBin: string,
   cwd: string,
   addDirs: string[],
   env: NodeJS.ProcessEnv,
   realInstructionsFile: string,
+  role: BriefRole,
 ) {
   const args = [
     "-C", cwd,
-    "--sandbox",
+    sandboxFlag(role),
     ...addDirs.flatMap((dir) => ["--add-dir", dir]),
     "instruction", "list", "--json",
   ];
@@ -385,7 +388,7 @@ function buildCopilotArgs(options: {
   args.push(
     "--name", name,
     "--yolo",
-    "--sandbox",
+    sandboxFlag(role),
     ...addDirs.flatMap((dir) => ["--add-dir", dir]),
     ...WORKER_DENY_FLAGS,
     "-i", `Read ${briefPath} and do it.`,
@@ -536,7 +539,7 @@ export async function launchWorker(options: {
   const { childEnv, envArgs } = buildLaunchEnv(paths.instructionsDir, role, resolvedFile, task?.id);
 
   // Discovery preflight at exact cwd and env.
-  runDiscoveryPreflight(copilotBin, cwd, addDirs, childEnv, realInstructions);
+  runDiscoveryPreflight(copilotBin, cwd, addDirs, childEnv, realInstructions, role);
 
   // Check live Rex session and choose placement (split vs new window).
   const live = inspectRexSession(rexBin, rexSession);

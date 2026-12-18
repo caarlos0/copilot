@@ -150,6 +150,69 @@ test("worker-no-release denies factory.mjs release for workers and allows coordi
   assert.equal(bash(cmd), null, "coordinator may run factory.mjs release");
 });
 
+test("improve workers can write a scratch proposal but cannot edit the plugin or local rules", () => {
+  const edit = (path: string) => runWith({ FACTORY_ROLE: "improve" }, {
+    toolName: "edit", toolArgs: { path }, cwd: worktree,
+  });
+  denied(edit(join(worktree, "plugins/factory/skills/lifecycle/SKILL.md")), "improve-write-boundary");
+  denied(edit(join(home, ".local/state/copilot-factory/acme.proj-factory-rules.md")), "improve-write-boundary");
+  denied(edit(join(scratch, "link-to-state/state/copilot-factory/acme.proj-factory-rules.md")), "improve-write-boundary");
+  assert.equal(edit(join(scratch, "proposal.json")), null);
+});
+
+test("improve workers cannot change files outside $TMPDIR from bash", () => {
+  const sh = (command: string) => runWith({ FACTORY_ROLE: "improve" }, {
+    toolName: "bash", toolArgs: { command }, cwd: worktree,
+  });
+  const skill = join(worktree, "plugins/factory/skills/lifecycle/SKILL.md");
+  const rules = join(home, ".local/state/copilot-factory/acme.proj-factory-rules.md");
+  for (const command of [
+    `echo x > ${skill}`,
+    `printf x >> ${rules}`,
+    `cat a | tee ${skill}`,
+    `sed -i 's/a/b/' ${skill}`,
+    `perl -pi -e 's/a/b/' ${skill}`,
+    `python3 -c 'open("x","w")'`,
+    `sh -c 'echo x > ${skill}'`,
+    `rm ${skill}`,
+    `mv $TMPDIR/x ${skill}`,
+    `cp $TMPDIR/x ${skill}`,
+    `git checkout -- .`,
+    `git -c core.pager=sh log`,
+    `git diff --output=${skill}`,
+    `find . -name x -delete`,
+    `sort -o ${skill} a`,
+    `rg --pre ./x foo`,
+    `gh pr create --fill`,
+    `node -e 'require("fs").writeFileSync("x","")'`,
+    `echo "$(touch ${skill})"`,
+    `$CMD x`,
+    `cd plugins && echo x > factory/README.md`,
+    `cp ${factory} $TMPDIR/factory.mjs && node $TMPDIR/factory.mjs result publish x`,
+    `node ${join(scratch, "factory.mjs")} result publish x`,
+    `node --require ${join(scratch, "x.js")} ${factory} result publish x`,
+    `node --import=${join(scratch, "x.mjs")} ${factory} result publish x`,
+    `NODE_OPTIONS=--require=${join(scratch, "x.js")} node ${factory} result publish x`,
+    `env NODE_OPTIONS=x node ${factory} result publish x`,
+    `export NODE_OPTIONS=x`,
+    `node ${factory} hook guard`,
+  ]) {
+    denied(sh(command), "improve-write-boundary");
+  }
+  for (const command of [
+    `cat ${rules} | jq . > /dev/null 2>&1`,
+    `sed -n '1,80p' ${skill}`,
+    `grep -n foo ${skill} | head`,
+    `git log --oneline -5`,
+    `mkdir -p $TMPDIR/improve && jq . a > "$TMPDIR/improve/draft.json"`,
+    `echo x > ${join(scratch, "draft.json")}`,
+    `node ${factory} result publish ${rules} --rule improve --role improve --input ${join(scratch, "draft.json")}`,
+    `for f in a b; do wc -l $f; done`,
+  ]) {
+    assert.equal(sh(command), null, command);
+  }
+});
+
 test("allows unrelated tools and fails open on bad input", () => {
   assert.equal(run({ toolName: "view", toolArgs: { path: "/etc/hosts" }, cwd: home }), null);
   assert.equal(run({ toolName: "bash", toolArgs: {}, cwd: home }), null);
