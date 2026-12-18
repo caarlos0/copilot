@@ -33,6 +33,7 @@ import {
   type Task,
   type Worker,
   type WorkerRole,
+  ownsPr,
 } from "./factory-data.ts";
 import { previewTaskUpdate, update } from "./tasks.ts";
 
@@ -1129,6 +1130,15 @@ function planTaskApply(
   }
 
   values.head = liveHead;
+  if (task.pr != null && !ownsPr(task)) {
+    // A PR the factory does not own gets one review; resolve it.
+    values["reviewed-head"] = liveHead;
+    values.state = "resolved";
+    values.resolution = "completed";
+    values.note = result.summary;
+    values["next-action"] = "Task resolved";
+    return { unchanged: false, values };
+  }
   if (disposition === "findings") {
     values["reviewed-head"] = "null";
     values.merge = "null";

@@ -20,6 +20,7 @@ import {
   standingCostLines,
   validateBriefContent,
   validateInstructionsContent,
+  ONE_TIME_REVIEW_LINE,
   type BriefRole,
 } from "./brief.ts";
 
@@ -469,4 +470,20 @@ test("PR implementation briefs select /pr auto vs /pr agentmerge and reject pr-w
   assert.throws(() => validateBriefContent(ghEventReviewBrief, reviewExpected), /pr-watch|gh event/);
   const missingReviewLoopBrief = sampleReviewBrief.replace(/PR review loop command:[^\n]+/, "Review the PR.");
   assert.throws(() => validateBriefContent(missingReviewLoopBrief, reviewExpected), /\/pr changed/);
+
+  // A PR the factory does not own gets a one-time review, never /pr changed.
+  const oneTimeBrief = renderBrief({
+    ...baseCtx,
+    role: "review",
+    ownPr: false,
+    briefPath: reviewPaths.brief,
+    resultPath: reviewPaths.result,
+    resultName: reviewPaths.resultName,
+    input: baseInput,
+  });
+  assert.ok(oneTimeBrief.includes(ONE_TIME_REVIEW_LINE));
+  assert.match(oneTimeBrief, /detached checkout/);
+  assert.doesNotMatch(oneTimeBrief, /PR review loop command:/);
+  assert.doesNotThrow(() => validateBriefContent(oneTimeBrief, { ...reviewExpected, ownPr: false }));
+  assert.throws(() => validateBriefContent(sampleReviewBrief, { ...reviewExpected, ownPr: false }), /one-time review/);
 });

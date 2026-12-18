@@ -48,7 +48,8 @@ periodically prune resolved artifacts with `archive clean`.
 
 - **States:** `initial -> investigation -> implementation -> review -> resolved`
   (or `blocked`). One active task per issue or PR; deduplicate before creating.
-- External PRs given for review enter `review` directly.
+- External PRs given for review enter `review` directly, in a detached
+  worktree (`worktree create review-pr-N --pr N --detach`).
 - Never skip `investigation` unless a verified plan/brief or PR already exists.
 - **Rules (`backlog`, `improve`):** honor enabled state, schedule, and limits.
   See [improve.md](improve.md) for the `improve` workflow.
@@ -112,15 +113,18 @@ and `--split=right` placement.
   findings; max or requested: `cross-model-review` panel mode, 2-3 blind
   independent models, at most 5 agreed/proof-checked findings). Launched beside
   the implementation worker with `--split=right` (or in its own tab for
-  external PRs). For PR tasks, runs only `/pr changed <review prompt>` to watch
-  and review each new PR head automatically (never `pr-watch`, `gh event
-  listen`, or CI watchers — enforced by `worker-no-pr-watch`), posting
-  comment-only GitHub PR review feedback without approving, requesting changes,
-  editing, pushing, merging, or relaying findings to the implementation worker
-  or coordinator. PR review findings keep the task in `review` (clearing
-  `reviewed_head` and `merge`) while `/pr` addresses the review and pushes a
-  new head; local-only tasks (no PR) still return to `implementation` on
-  findings. Keep its pane open until `resolved`.
+  external PRs). On our own PRs (the task has an implementation worker), runs
+  only `/pr changed <review prompt>` to watch and review each new PR head
+  automatically (never `pr-watch`, `gh event listen`, or CI watchers —
+  enforced by `worker-no-pr-watch`), posting comment-only GitHub PR review
+  feedback without approving, requesting changes, editing, pushing, merging,
+  or relaying findings to the implementation worker or coordinator. PR review
+  findings keep the task in `review` (clearing `reviewed_head` and `merge`)
+  while `/pr` addresses the review and pushes a new head; local-only tasks (no
+  PR) still return to `implementation` on findings. Keep its pane open until
+  `resolved`. On any other PR, it reviews the current head once on a detached
+  checkout, without `/pr changed`; `result apply` then resolves the task
+  (`completed`) and `release` closes the pane and removes the worktree.
 
 ### Never park a worker-fixable task
 

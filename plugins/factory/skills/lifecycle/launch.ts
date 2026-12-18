@@ -13,6 +13,7 @@ import {
 import {
   artifactName, defaultLimits, githubURL, modelRoles, validate,
   type Factory, type Rule, type Task, type Worker, type WorkerRole,
+  ownsPr,
 } from "./factory-data.ts";
 import { update } from "./tasks.ts";
 import { workerName } from "./worker-name.ts";
@@ -501,6 +502,7 @@ export async function launchWorker(options: {
     feedbackId: task?.feedback?.id ?? null,
     pr: task?.pr ?? null,
     issue: task?.issue ?? null,
+    ownPr: task ? ownsPr(task) : true,
   });
 
   const instructionsContent = await readFile(realInstructions, "utf8");

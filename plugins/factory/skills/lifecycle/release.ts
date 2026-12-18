@@ -6,7 +6,7 @@ import { parseArgs, promisify } from "node:util";
 import { openAttention, sessionWakeState } from "./attention.ts";
 import { readEventLog } from "./broker.ts";
 import { defaultBranch } from "./default-branch.ts";
-import { isObject, validate, type Factory, type Rule, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
+import { isObject, ownsPr, validate, type Factory, type Rule, type Task, type Worker, type WorkerRole } from "./factory-data.ts";
 import { lockOwner, lockPath } from "./gate.ts";
 import { sessionID } from "./sessions.ts";
 import { saveFactory, withWriteLock } from "./tasks.ts";
@@ -213,7 +213,7 @@ export type ReleaseDeps = {
   preflightWorktree?: (
     projectCwd: string,
     targetPath: string,
-    options: { mergedPr?: string; exactMergedPrTip?: boolean; callerCwd?: string },
+    options: { mergedPr?: string; exactMergedPrTip?: boolean; detachedReview?: boolean; callerCwd?: string },
   ) => WorktreePreflightResult;
   executeWorktree?: (plan: WorktreePreflightOk) => { path: string; branch: string | null; removed: true; branch_deleted: boolean };
   gitCheckCleanAndReachable?: (worktreePath: string) => { ok: true } | { ok: false; reason: string; detail: string };
@@ -946,6 +946,7 @@ async function planRelease(
         const pre = deps.preflightWorktree(projectCwd, wtPath, {
           mergedPr: task.resolution?.outcome === "merged" && task.pr ? task.pr : undefined,
           exactMergedPrTip: true,
+          detachedReview: task.pr != null && !ownsPr(task),
           callerCwd: deps.cwd,
         });
         if (pre.ok) {

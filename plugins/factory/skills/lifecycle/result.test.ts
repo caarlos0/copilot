@@ -655,7 +655,10 @@ test("review apply handles skipped/failed, new head clearing merge, clean, findi
           head: shaA,
         },
         history: [{ state: "review", at: "2026-12-08T10:00:00Z", note: null }],
-        workers: { review: { status: "running", result: "t-rev-review.json" } },
+        workers: {
+          implementation: { status: "closed", result: "t-rev-implementation.json" },
+          review: { status: "running", result: "t-rev-review.json" },
+        },
       }),
     ],
   });
@@ -793,6 +796,36 @@ test("review apply handles skipped/failed, new head clearing merge, clean, findi
   const localState = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
   assert.equal(localState.reviewed_head, null);
   assert.equal(localState.merge, null);
+});
+
+test("review apply resolves a review-only PR after one review", async (t) => {
+  const f = await setupFixture(t, { ghResponse: { headRefOid: shaB, state: "OPEN", mergeCommit: null } });
+  const prUrl = "https://github.com/owner/repo/pull/9";
+  await f.writeFactoryFile({
+    tasks: [
+      makeTask({
+        id: "t-ext",
+        state: "review",
+        pr: prUrl,
+        history: [{ state: "review", at: "2026-12-08T10:00:00Z", note: null }],
+        workers: { review: { status: "running", result: "t-ext-review.json" } },
+      }),
+    ],
+  });
+  const findings = join(f.dir, "ext-findings.json");
+  await writeFile(findings, JSON.stringify(baseTaskResult({
+    head: shaB,
+    review_disposition: "findings",
+    summary: "Posted 2 findings",
+    updated_at: "2026-12-08T10:01:00Z",
+  })));
+  assert.equal(f.run("result", "publish", f.factory, "--task", "t-ext", "--role", "review", "--input", findings).status, 0);
+  const app = f.run("result", "apply", f.factory, "--task", "t-ext", "--role", "review");
+  assert.equal(app.status, 0, app.stderr);
+  const state = JSON.parse(await readFile(f.factory, "utf8")).tasks[0];
+  assert.equal(state.state, "resolved");
+  assert.equal(state.resolution.outcome, "completed");
+  assert.equal(state.reviewed_head, shaB);
 });
 
 test("edge cases: collisions, resolution_hint, blocker policy, working/waiting, stale summary_at, resolved guard, PR/review mismatches", async (t) => {

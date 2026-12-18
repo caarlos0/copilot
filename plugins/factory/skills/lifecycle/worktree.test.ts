@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { preflightRemoveByPath } from "./worktree.ts";
 
 const script = join(import.meta.dirname, "factory.mjs");
 
@@ -201,7 +202,7 @@ async function stubGh(f: Awaited<ReturnType<typeof fixture>>, url: string) {
   await writeFile(join(bin, "gh"), `#!/bin/sh
 if [ "$1 $2" = "pr view" ]; then echo '{"url":"${url}"}'; exit 0; fi
 echo "$PWD $*" >> "${calls}"
-git checkout -q -b "$5"
+if [ "$4" = "--branch" ]; then git checkout -q -b "$5"; fi
 `);
   await chmod(join(bin, "gh"), 0o755);
   return { env: { ...f.env, PATH: `${bin}${delimiter}${process.env.PATH}` }, calls };
@@ -217,6 +218,37 @@ test("--pr checks the PR out in a new worktree through gh", async (t) => {
   assert.equal(json.path, join(f.root, "wts", "proj", "pr-12"));
   assert.equal(json.created_by_run, true);
   assert.equal(await readFile(gh.calls, "utf8"), `${json.path} pr checkout 12 --branch pr-12 --force\n`);
+});
+
+test("--pr --detach checks the PR head out without a branch", async (t) => {
+  const f = await fixture(t);
+  f.git(f.repo, "remote", "add", "origin", "git@github.com:acme/proj.git");
+  const gh = await stubGh(f, "https://github.com/acme/proj/pull/12");
+  const args = [script, "worktree", "create", "review-pr-12", "--pr", "12", "--detach"];
+  const result = spawnSync(process.execPath, args, { cwd: f.repo, encoding: "utf8", env: gh.env });
+  assert.equal(result.status, 0, result.stderr);
+  const json = JSON.parse(result.stdout);
+  assert.equal(json.branch, null);
+  assert.equal(json.created_by_run, true);
+  assert.equal(await readFile(gh.calls, "utf8"), `${json.path} pr checkout 12 --detach --force\n`);
+
+  const again = spawnSync(process.execPath, args, { cwd: f.repo, encoding: "utf8", env: gh.env });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(again.stdout).created_by_run, false);
+  assert.equal(await readFile(gh.calls, "utf8"), `${json.path} pr checkout 12 --detach --force\n`.repeat(2));
+
+  assert.equal(f.helper(f.repo, "create", "x", "--detach").status, 1);
+});
+
+test("release may remove a clean detached review checkout of an unmerged head", async (t) => {
+  const f = await fixture(t);
+  const path = join(f.root, "wts", "proj", "review-pr-12");
+  f.git(f.repo, "worktree", "add", "-q", "--detach", path);
+  f.git(path, "commit", "-q", "--allow-empty", "-m", "pr head");
+  assert.equal(preflightRemoveByPath(f.repo, path, { callerCwd: f.root }).ok, false);
+  assert.equal(preflightRemoveByPath(f.repo, path, { detachedReview: true, callerCwd: f.root }).ok, true);
+  await writeFile(join(path, "dirty"), "x");
+  assert.equal(preflightRemoveByPath(f.repo, path, { detachedReview: true, callerCwd: f.root }).ok, false);
 });
 
 test("--pr refuses a PR from another repository", async (t) => {

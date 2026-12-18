@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { defaultBranch } from "./default-branch.ts";
 
 const usage = `Usage:
-  node factory.mjs worktree create NAME [--pr N] [--base REF] [-- CMD...]
+  node factory.mjs worktree create NAME [--pr N [--detach]] [--base REF] [-- CMD...]
   node factory.mjs worktree delete NAME [--force] [--default-branch NAME] [--merged-pr URL_OR_NUMBER]
   node factory.mjs worktree path NAME
 
@@ -22,6 +22,9 @@ the path is ~/Developer/worktrees/{repo}/{branch}.
 create fetches and branches from origin's default branch (origin/main or
 origin/master) when origin exists, falling back to local HEAD (or uses
 --base REF). If a worktree already has the branch, create uses that worktree.
+--pr N --detach checks out the PR head on a detached HEAD, for review-only
+PRs; NAME only names the path, and an existing detached worktree there is
+updated to the current PR head.
 delete removes a clean worktree whose tip is in the default branch or in a
 remote branch. --force skips both checks. A squash-merged branch is in neither.
 For that case, use --merged-pr. Then delete asks gh if the PR is merged and if
@@ -164,6 +167,13 @@ function repoSlug(cwd: string) {
   return url.replace(/\.git$/, "").split(/[:/]/).slice(-2).join("/");
 }
 
+function checkPrRepo(ctx: Context, pr: string) {
+  const info = JSON.parse(run("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
+  if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
+    throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
+  }
+}
+
 function resolveCreateBase(cwd: string, explicitBase?: string): string {
   if (explicitBase !== undefined) return explicitBase;
   if (!gitOk(cwd, "remote", "get-url", "origin")) return "HEAD";
@@ -193,9 +203,14 @@ function resolveCreateBase(cwd: string, explicitBase?: string): string {
   return "HEAD";
 }
 
-function create(ctx: Context, name: string, { pr, base: explicitBase }: { pr?: string; base?: string }) {
+function create(ctx: Context, name: string, { pr, detach, base: explicitBase }: { pr?: string; detach?: boolean; base?: string }) {
   const path = templatePath(ctx, name);
   const existing = find(ctx, name, path);
+  if (existing && detach && existing.branch == null) {
+    checkPrRepo(ctx, pr!);
+    run("gh", ["pr", "checkout", pr!, "--detach", "--force"], existing.path);
+    return { path: existing.path, branch: null, created_by_run: false };
+  }
   if (existing) {
     if (existing.branch !== name) {
       throw new Fail("refused", `${existing.path} is a worktree of ${existing.branch ?? "a detached HEAD"}, not ${name}.`);
@@ -205,18 +220,15 @@ function create(ctx: Context, name: string, { pr, base: explicitBase }: { pr?: s
   if (existsSync(path)) throw new Fail("refused", `${path} exists and is not a worktree of ${name}.`);
 
   if (pr) {
-    const info = JSON.parse(run("gh", ["pr", "view", pr, "--json", "url"], ctx.cwd));
-    if (!info.url.includes(`github.com/${repoSlug(ctx.cwd)}/pull/`)) {
-      throw new Fail("refused", `PR ${pr} (${info.url}) is not in this repository.`);
-    }
+    checkPrRepo(ctx, pr);
     git(ctx.cwd, "worktree", "add", "--detach", path);
     try {
-      run("gh", ["pr", "checkout", pr, "--branch", name, "--force"], path);
+      run("gh", ["pr", "checkout", pr, ...(detach ? ["--detach"] : ["--branch", name]), "--force"], path);
     } catch (error) {
       git(ctx.cwd, "worktree", "remove", "--force", path);
       throw error;
     }
-    return { path: real(path), branch: name, created_by_run: true };
+    return { path: real(path), branch: detach ? null : name, created_by_run: true };
   }
 
   if (gitOk(ctx.cwd, "show-ref", "--verify", "--quiet", `refs/heads/${name}`)) {
@@ -277,8 +289,9 @@ export function preflightRemoveByPath(
     defaultBranch: override,
     mergedPr,
     exactMergedPrTip = false,
+    detachedReview = false,
     callerCwd = process.cwd(),
-  }: { defaultBranch?: string; mergedPr?: string; exactMergedPrTip?: boolean; callerCwd?: string } = {},
+  }: { defaultBranch?: string; mergedPr?: string; exactMergedPrTip?: boolean; detachedReview?: boolean; callerCwd?: string } = {},
 ): WorktreePreflightResult {
   const canonicalTarget = real(targetPath);
   let ctx: Context;
@@ -325,6 +338,10 @@ export function preflightRemoveByPath(
       return { ok: false, error: "refused", reason: "dirty", message: `${path} has uncommitted changes.`, path, branch };
     }
     const tip = git(path, "rev-parse", "HEAD");
+    // A review-only checkout is a detached copy of a PR head that lives on GitHub.
+    if (detachedReview && branch === null) {
+      return { ok: true, path, branch, tip, merged: false, prMerged: false, repoPath: ctx.repoPath };
+    }
     const target = defaultBranch(ctx.cwd, override);
     const merged = (target !== null && gitOk(path, "merge-base", "--is-ancestor", tip, target)) ||
       git(path, "branch", "-r", "--contains", tip) !== "";
@@ -431,6 +448,7 @@ function plan(argv: string[]): Outcome {
       allowPositionals: true,
       options: {
         pr: { type: "string" },
+        detach: { type: "boolean", default: false },
         base: { type: "string" },
         force: { type: "boolean", default: false },
         "default-branch": { type: "string" },
@@ -448,6 +466,7 @@ function plan(argv: string[]): Outcome {
   if (values["merged-pr"] !== undefined && subcommand !== "delete") throw new Fail("usage", "--merged-pr works only with delete.");
   if (command.length > 0 && subcommand !== "create") throw new Fail("usage", "-- CMD works only with create.");
   if (values.pr !== undefined && !/^\d+$/.test(values.pr)) throw new Fail("usage", "--pr needs a PR number.");
+  if (values.detach && (subcommand !== "create" || values.pr === undefined)) throw new Fail("usage", "--detach works only with create --pr.");
 
   const cwd = process.cwd();
   const ctx = context(cwd);
@@ -465,7 +484,7 @@ function plan(argv: string[]): Outcome {
       mergedPr: values["merged-pr"],
     }) };
   }
-  const result = create(ctx, name, { pr: values.pr, base: values.base });
+  const result = create(ctx, name, { pr: values.pr, detach: values.detach, base: values.base });
   return { result, command };
 }
 
