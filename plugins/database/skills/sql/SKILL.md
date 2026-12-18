@@ -5,12 +5,7 @@ description: Fix slow SQLite and PostgreSQL queries, indexes, locking, and migra
 
 # SQL
 
-Measure first. Preserve results. Change one thing at a time.
-
-Load the reference for the engine in use, relative to this skill directory:
-
-- SQLite: `sqlite.md`
-- PostgreSQL: `postgresql.md`
+Load only the matching reference: [SQLite](sqlite.md) or [PostgreSQL](postgresql.md).
 
 If the engine is unknown, find it in the driver, connection string, or
 migration files before you give engine-specific advice.
@@ -118,12 +113,6 @@ rows.
 
 ## Report
 
-For each change, give:
-
-1. The statement and the plan before the change, with the dominant cost.
-2. The change and why it addresses that cost.
-3. The plan and timing after the change, measured the same way.
-4. The write, storage, and lock cost.
-5. How you verified that results did not change.
-
-State which measurements you did not run.
+Show the statement, bottleneck, and fix. Compare plans and timings side by
+side. Include the result-equivalence check, write, storage, and lock costs,
+and any measurements you skipped.
